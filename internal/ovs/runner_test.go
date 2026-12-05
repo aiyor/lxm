@@ -54,7 +54,7 @@ func TestRunnerLocalAndSSHCommandConstruction(t *testing.T) {
 			wantName: "ssh",
 			wantArgs: []string{
 				"-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-				"-p", "2222", "ops@lab.example", "--", "ovs-vsctl", "list-br",
+				"-p", "2222", "ops@lab.example", "--", "'ovs-vsctl' 'list-br'",
 			},
 		},
 		{
@@ -64,7 +64,7 @@ func TestRunnerLocalAndSSHCommandConstruction(t *testing.T) {
 			wantName: "ssh",
 			wantArgs: []string{
 				"-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-				"lab.example", "--", "ovs-vsctl", "--version",
+				"lab.example", "--", "'ovs-vsctl' '--version'",
 			},
 		},
 	}
@@ -103,5 +103,46 @@ func TestRunnerLocalExecution(t *testing.T) {
 	}
 	if strings.TrimSpace(stdout) != "lxm-ovs" {
 		t.Errorf("stdout = %q, want lxm-ovs", stdout)
+	}
+}
+
+// TestRemoteCommandSurvivesRemoteShell is the regression test for the ssh half
+// of issue #41's NetFlow/sFlow defect: ssh joins its command arguments and runs
+// the result through the remote login shell, which used to strip the quotes
+// around a set-of-strings argument. remoteCommand must round-trip arbitrary
+// argv elements through `sh -c` unchanged.
+func TestRemoteCommandSurvivesRemoteShell(t *testing.T) {
+	t.Parallel()
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available on this host")
+	}
+	argv := []string{"printf", "[%s]\n", "10.0.0.5:2055", `targets=["a:1","b:2"]`, "it's a $HOME; test"}
+	remote := remoteCommand(argv)
+	cmd := exec.CommandContext(t.Context(), shell, "-c", remote)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("sh -c %q: %v", remote, err)
+	}
+	var want strings.Builder
+	for _, arg := range argv[2:] {
+		want.WriteString("[" + arg + "]\n")
+	}
+	if string(out) != want.String() {
+		t.Errorf("remote command round-trip = %q, want %q", out, want.String())
+	}
+}
+
+// TestRemoteCommandQuotesSSHArgv pins the exact ssh command for an argument
+// that contains the double quotes used by OVS set-of-strings values.
+func TestRemoteCommandQuotesSSHArgv(t *testing.T) {
+	t.Parallel()
+	runner := NewRunner(map[string]string{"lab": "ssh://ops@lab.example"}).(*execRunner)
+	_, args, err := runner.command("lab", []string{"ovs-vsctl", "--id=@nf", "create", "NetFlow", `targets=["10.0.0.5:2055"]`})
+	if err != nil {
+		t.Fatalf("command: %v", err)
+	}
+	if got, want := args[len(args)-1], `'ovs-vsctl' '--id=@nf' 'create' 'NetFlow' 'targets=["10.0.0.5:2055"]'`; got != want {
+		t.Errorf("remote command = %q, want %q", got, want)
 	}
 }

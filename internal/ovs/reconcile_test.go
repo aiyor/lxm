@@ -525,9 +525,29 @@ func TestPlanLocalPortDeclarationOnNewBridge(t *testing.T) {
 	if line := commandContaining(commands, "ip", "route", "replace", "0.0.0.0/0", "via", "10.90.1.254", "dev", "ovslab0"); line == "" {
 		t.Errorf("missing local-port route command: %v", commands)
 	}
+	// The local port exists with the bridge, so the summary must report an
+	// update, not a port addition (it would read ports=+1 otherwise).
+	if summary := actions["reconcile_l3"].summary; !strings.Contains(summary, "ports=+0 ~1") {
+		t.Errorf("local-port summary = %q, want ports=+0 ~1", summary)
+	}
 	// The bridge must be created before the local port is brought up/configured.
 	if indexOfKind(steps, "create_bridge") >= indexOfKind(steps, "reconcile_l3") {
 		t.Error("create_bridge must execute before reconcile_l3")
+	}
+}
+
+// TestPlanLocalPortLookAlikeStillAddsPort proves the local-port special case is
+// exact-name equality, not a prefix match: a genuine port whose name merely
+// starts with the bridge name must still get its add-port command.
+func TestPlanLocalPortLookAlikeStillAddsPort(t *testing.T) {
+	t.Parallel()
+	desired := testDesiredConfig(config.OvsBridge{
+		Name:    "ovslab0",
+		L3Ports: []config.OvsL3Port{{Name: "ovslab0-p1", IPv4: "10.90.1.1/24"}},
+	})
+	actions := computeActionMap(t, desired, testLiveState())
+	if line := commandContaining(actions["reconcile_l3"].commands, "add-port", "ovslab0", "ovslab0-p1"); line == "" {
+		t.Errorf("look-alike port must still be added: %v", actions["reconcile_l3"].commands)
 	}
 }
 
@@ -578,7 +598,7 @@ func TestPlanNetFlowAndSFlow(t *testing.T) {
 		t.Errorf("missing sFlow create command: %v", sflow.commands)
 	}
 
-	// Drift: different collector means recreate (weak reference GCs the old row).
+	// Drift: different collector means recreate (non-root table GCs the old row).
 	live.NetFlow = &NetFlowState{Targets: []string{"10.0.0.6:2055"}, ActiveTimeout: 60}
 	live.SFlow = &SFlowState{Targets: []string{"10.0.0.6:6343"}, Sampling: 400, Polling: 60}
 	actions = computeActionMap(t, desired, testBridgeState(live))

@@ -235,14 +235,26 @@ type clusterNetworkMock struct {
 	// rejectedStaged records member-targeted create requests that carried a
 	// cluster-wide or user.* key, with the offending key (issue #20).
 	rejectedStaged []string
+	// duplicateStatus/duplicateFormat model the daemon's "this member already
+	// has the pending definition" response (400 with "member" wording since
+	// LXD 5.0.1, "node" wording in 5.0.0).
+	duplicateStatus int
+	duplicateFormat string
+	// failMemberStatus/failMemberMessage override the generic staging failure.
+	failMemberStatus  int
+	failMemberMessage string
 }
 
 func newClusterNetworkMock(t *testing.T, clustered bool, failMember string) (*clusterNetworkMock, *httptest.Server) {
 	t.Helper()
 	m := &clusterNetworkMock{
-		clustered:  clustered,
-		failMember: failMember,
-		memberHas:  map[string]bool{},
+		clustered:         clustered,
+		failMember:        failMember,
+		memberHas:         map[string]bool{},
+		duplicateStatus:   http.StatusBadRequest,
+		duplicateFormat:   `The network is already defined on member %q`,
+		failMemberStatus:  http.StatusInternalServerError,
+		failMemberMessage: "failed to stage network",
 	}
 	mux := http.NewServeMux()
 
@@ -275,7 +287,7 @@ func newClusterNetworkMock(t *testing.T, clustered bool, failMember string) (*cl
 			target := r.URL.Query().Get("target")
 			if target != "" {
 				if target == m.failMember {
-					writeClusterMockError(w, http.StatusInternalServerError, "failed to stage network")
+					writeClusterMockError(w, m.failMemberStatus, m.failMemberMessage)
 					return
 				}
 				// LXD rejects cluster-wide keys — including every user.* key —
@@ -289,12 +301,17 @@ func newClusterNetworkMock(t *testing.T, clustered bool, failMember string) (*cl
 					return
 				}
 				// Real LXD maps the duplicate member-targeted definition to 400
-				// Bad Request with this message (lxd/networks.go maps
-				// ErrAlreadyDefined to response.BadRequest). A driver must
-				// attempt the create to learn this; GetNetwork is cluster-scoped
+				// Bad Request ("...on member" since 5.0.1, "...on node" in 5.0.0);
+				// against an already committed network the DB rejects it with
+				// "Network is not in pending state" (500). A driver must attempt
+				// the create to learn any of this; GetNetwork is cluster-scoped
 				// and cannot tell (issue #42).
-				if m.globalHas || m.memberHas[target] {
-					writeClusterMockError(w, http.StatusBadRequest, fmt.Sprintf("The network is already defined on member %q", target))
+				if m.globalHas {
+					writeClusterMockError(w, http.StatusInternalServerError, "Network is not in pending state")
+					return
+				}
+				if m.memberHas[target] {
+					writeClusterMockError(w, m.duplicateStatus, fmt.Sprintf(m.duplicateFormat, target))
 					return
 				}
 				m.staged = append(m.staged, post)
@@ -461,6 +478,49 @@ func TestLXDDriver_CreateNetwork_ClusterStaging(t *testing.T) {
 		}
 		if len(m.staged) != 1 {
 			t.Fatalf("expected exactly the missing node2 definition to be staged, got %d", len(m.staged))
+		}
+	})
+
+	t.Run("accepts LXD 5.0.0 node duplicate wording for an already-staged member", func(t *testing.T) {
+		m, srv := newClusterNetworkMock(t, true, "")
+		m.memberHas["node1"] = true
+		m.duplicateFormat = `The network is already defined on node %q`
+		defer srv.Close()
+		d := newLXDClusterTestDriver(t, srv)
+		if err := d.CreateNetwork(ctx, req); err != nil {
+			t.Fatalf("CreateNetwork: %v", err)
+		}
+		if len(m.staged) != 1 {
+			t.Fatalf("expected only the missing node2 definition to be staged, got %d", len(m.staged))
+		}
+	})
+
+	t.Run("does not treat an unrelated 400 as an already-staged member", func(t *testing.T) {
+		m, srv := newClusterNetworkMock(t, true, "node1")
+		m.failMemberStatus = http.StatusBadRequest
+		m.failMemberMessage = `Config key "bridge.mtu" may not be used as member-specific key`
+		defer srv.Close()
+		d := newLXDClusterTestDriver(t, srv)
+		err := d.CreateNetwork(ctx, req)
+		if err == nil || !strings.Contains(err.Error(), "may not be used as member-specific key") {
+			t.Fatalf("expected the staging error to propagate, got: %v", err)
+		}
+		if len(m.globalPosts) != 0 {
+			t.Errorf("global create must not run after a staging failure, got %d", len(m.globalPosts))
+		}
+	})
+
+	// A network committed earlier by someone else must not be mistaken for an
+	// already-staged member: the daemon's "not in pending state" failure is a
+	// real error, not idempotent success.
+	t.Run("fails when a committed network already exists", func(t *testing.T) {
+		m, srv := newClusterNetworkMock(t, true, "")
+		m.globalHas = true
+		defer srv.Close()
+		d := newLXDClusterTestDriver(t, srv)
+		err := d.CreateNetwork(ctx, req)
+		if err == nil || !strings.Contains(err.Error(), "not in pending state") {
+			t.Fatalf("expected the committed-network rejection to propagate, got: %v", err)
 		}
 	})
 

@@ -355,7 +355,7 @@ func (d *Driver) stageNetworkOnMembers(ctx context.Context, net provider.Network
 		Type: net.Type,
 	}
 	for _, m := range members {
-		if err := stageNetworkOnMember(d.client.UseTarget(m.ServerName), net.Name, post); err != nil {
+		if err := stageNetworkOnMember(d.client.UseTarget(m.ServerName), post); err != nil {
 			return fmt.Errorf("failed to stage network %q on cluster member %q: %w", net.Name, m.ServerName, err)
 		}
 	}
@@ -366,16 +366,17 @@ func (d *Driver) stageNetworkOnMembers(ctx context.Context, net provider.Network
 //
 // A member-targeted create that fails because this member already has the
 // definition (retry, concurrent apply) is success for staging. LXD maps the
-// per-member duplicate to HTTP 400 Bad Request with "The network is already
-// defined on member %q", so the message is part of the contract here; there is
-// no other reliable way to observe per-member staging through the cluster API
-// (issue #42).
-func stageNetworkOnMember(client lxd_client.InstanceServer, name string, post api.NetworksPost) error {
+// per-member duplicate to HTTP 400 Bad Request; the wording is "...already
+// defined on member %q" since 5.0.1 and "...already defined on node %q" in
+// 5.0.0, so match on the status plus the stable "already defined on " part.
+// There is no other reliable way to observe per-member staging through the
+// cluster API (issue #42).
+func stageNetworkOnMember(client lxd_client.InstanceServer, post api.NetworksPost) error {
 	err := client.CreateNetwork(post)
 	if err == nil {
 		return nil
 	}
-	if api.StatusErrorCheck(err, http.StatusBadRequest) && strings.Contains(err.Error(), "already defined on member") {
+	if api.StatusErrorCheck(err, http.StatusBadRequest) && strings.Contains(err.Error(), "already defined on ") {
 		return nil
 	}
 	return err

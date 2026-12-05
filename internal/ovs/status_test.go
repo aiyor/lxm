@@ -21,6 +21,13 @@ func statusFixtureResponder(t *testing.T) func(string, []string) (string, string
 func statusFixtureResponderWithCaps(t *testing.T, capabilities map[string]string) func(string, []string) (string, string, error) {
 	t.Helper()
 	datapathJSON := ovsdbTableJSON(t, []string{"capabilities"}, [][]any{{ovsdbMapValue(t, capabilities)}})
+	return statusFixtureResponderWithDatapathRows(t, datapathJSON)
+}
+
+// statusFixtureResponderWithDatapathRows serves the doctor command set with a
+// verbatim Datapath table JSON, so row-union behaviour can be tested.
+func statusFixtureResponderWithDatapathRows(t *testing.T, datapathJSON string) func(string, []string) (string, string, error) {
+	t.Helper()
 	bridgeJSON := ovsdbTableJSON(t, []string{"name", "fail_mode", "datapath_id", "other_config"}, [][]any{
 		{"ovslab0", "secure", "0000000000000001", ovsdbMapValue(t, map[string]string{"lxm-managed": "true"})},
 		{"incusbr0", ovsdbStringSet(), ovsdbStringSet(), ovsdbMapValue(t, map[string]string{})},
@@ -191,5 +198,197 @@ func TestStatusConntrackFromDatapathCapabilities(t *testing.T) {
 				t.Errorf("conntrack = %v, want %v (capabilities %v)", host.Conntrack, tc.want, tc.capabilities)
 			}
 		})
+	}
+}
+
+// conntrackProbeResponder serves a host with no configured Datapath capability
+// rows, so the status probe must fall back to the functional conntrack check
+// (issue #41: stock ovs-vswitchd never creates Datapath rows).
+func conntrackProbeResponder(t *testing.T, datapaths string, ctStats bool) func(string, []string) (string, string, error) {
+	t.Helper()
+	emptyDatapathRows := ovsdbTableJSON(t, []string{"capabilities"}, nil)
+	bridgeRows := ovsdbTableJSON(t, []string{"name", "fail_mode", "datapath_id", "other_config"}, nil)
+	ifaces := ovsdbTableJSON(t, []string{"name", "_uuid", "type", "ingress_policing_rate", "ingress_policing_burst", "ofport"}, nil)
+	ports := ovsdbTableJSON(t, []string{"name", "_uuid"}, nil)
+	emptyMirrors := ovsdbTableJSON(t, []string{"_uuid", "name", "select_all", "select_src_port", "select_dst_port", "output_port"}, nil)
+	emptyNetFlow := ovsdbTableJSON(t, []string{"_uuid", "targets", "active_timeout"}, nil)
+	emptySFlow := ovsdbTableJSON(t, []string{"_uuid", "agent", "targets", "sampling", "polling"}, nil)
+	return func(_ string, argv []string) (string, string, error) {
+		joined := joinArgv(argv)
+		switch {
+		case joined == "ovs-vsctl --version":
+			return "ovs-vsctl (Open vSwitch) 3.7.1\n", "", nil
+		case joined == "ovs-dpctl show":
+			return "", "", nil
+		case joined == "ovs-vsctl get Open_vSwitch . datapath_types":
+			return "[netdev, system]\n", "", nil
+		case joined == "ovs-vsctl --format=json --columns=capabilities list Datapath":
+			return emptyDatapathRows, "", nil
+		case joined == "ovs-appctl dpctl/show":
+			return datapaths, "", nil
+		case strings.HasPrefix(joined, "ovs-appctl dpctl/ct-stats-show"):
+			if !ctStats {
+				return "", "ovs-appctl: ct_dump_start: Operation not supported", errTest
+			}
+			return "Connections Stats:\n    Total: 0\n", "", nil
+		case hasArgvSuffix(joined, "list Bridge"):
+			return bridgeRows, "", nil
+		case hasArgvSuffix(joined, "list Port"):
+			return ports, "", nil
+		case hasArgvSuffix(joined, "list Interface"):
+			return ifaces, "", nil
+		case hasArgvSuffix(joined, "list Mirror"):
+			return emptyMirrors, "", nil
+		case hasArgvSuffix(joined, "list NetFlow"):
+			return emptyNetFlow, "", nil
+		case hasArgvSuffix(joined, "list sFlow"):
+			return emptySFlow, "", nil
+		}
+		return "", "", nil
+	}
+}
+
+// TestStatusConntrackFunctionalProbe covers the issue #41 acceptance criterion
+// on a stock host where no Datapath capability rows exist: conntrack must be
+// detected by probing the datapath, not silently reported false.
+func TestStatusConntrackFunctionalProbe(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		datapaths string
+		ctStats   bool
+		want      bool
+	}{
+		{
+			name:      "one datapath supports conntrack",
+			datapaths: "system@ovs-system:\n  lookups: hit:0 missed:0 lost:0\n",
+			ctStats:   true,
+			want:      true,
+		},
+		{
+			name:      "one datapath without conntrack",
+			datapaths: "system@ovs-system:\n  lookups: hit:0 missed:0 lost:0\n",
+			ctStats:   false,
+			want:      false,
+		},
+		{
+			name:      "second of two datapaths supports conntrack",
+			datapaths: "dummy@ovs-dummy:\nnetdev@ovs-netdev:\n  lookups: hit:0 missed:0 lost:0\n",
+			ctStats:   true,
+			want:      true,
+		},
+		{
+			name:      "no datapaths",
+			datapaths: "",
+			ctStats:   false,
+			want:      false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client := NewClientWithRunner(newTestRunner(conntrackProbeResponder(t, tc.datapaths, tc.ctStats)), nil)
+			status, err := client.Status(context.Background(), nil)
+			if err != nil {
+				t.Fatalf("Status: %v", err)
+			}
+			host := status.Hosts[0]
+			if !host.Available {
+				t.Fatalf("host unavailable: %s", host.Error)
+			}
+			if host.Conntrack != tc.want {
+				t.Errorf("conntrack = %v, want %v", host.Conntrack, tc.want)
+			}
+			if len(host.Warnings) != 0 {
+				t.Errorf("stock host produced warnings: %v", host.Warnings)
+			}
+		})
+	}
+}
+
+// TestStatusConntrackProbeUnavailableWarns proves an unusable ovs-appctl channel
+// (vswitchd down/missing binary/permission) is reported instead of silently
+// claiming the datapath has no conntrack support.
+func TestStatusConntrackProbeUnavailableWarns(t *testing.T) {
+	t.Parallel()
+	base := statusFixtureResponderWithDatapathRows(t, ovsdbTableJSON(t, []string{"capabilities"}, nil))
+	client := NewClientWithRunner(newTestRunner(func(host string, argv []string) (string, string, error) {
+		if strings.HasPrefix(joinArgv(argv), "ovs-appctl") {
+			return "", "ovs-appctl: cannot read pidfile", errTest
+		}
+		return base(host, argv)
+	}), nil)
+	status, err := client.Status(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	hostStatus := status.Hosts[0]
+	if hostStatus.Conntrack {
+		t.Error("conntrack = true without a working probe")
+	}
+	if len(hostStatus.Warnings) != 1 || !strings.Contains(hostStatus.Warnings[0], "conntrack probe unavailable") {
+		t.Errorf("warnings = %v, want the unavailable-probe warning", hostStatus.Warnings)
+	}
+}
+
+// TestStatusConfiguredDatapathRowsTakePrecedence proves a monitoring-provided
+// Datapath capability row is authoritative and avoids the functional probe.
+func TestStatusConfiguredDatapathRowsTakePrecedence(t *testing.T) {
+	t.Parallel()
+	capabilities := ovsdbTableJSON(t, []string{"capabilities"}, [][]any{
+		{ovsdbMapValue(t, map[string]string{"ct_state": "false", "max_vlan_headers": "2"})},
+	})
+	base := statusFixtureResponder(t)
+	probed := false
+	client := NewClientWithRunner(newTestRunner(func(host string, argv []string) (string, string, error) {
+		joined := joinArgv(argv)
+		switch {
+		case joined == "ovs-vsctl --format=json --columns=capabilities list Datapath":
+			return capabilities, "", nil
+		case strings.HasPrefix(joined, "ovs-appctl"):
+			probed = true
+		}
+		return base(host, argv)
+	}), nil)
+	status, err := client.Status(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if status.Hosts[0].Conntrack {
+		t.Error("conntrack = true, want the configured Datapath row's ct_state=false to be authoritative")
+	}
+	if probed {
+		t.Error("functional conntrack probe ran despite a configured Datapath capability row")
+	}
+}
+
+func TestParseDatapathNames(t *testing.T) {
+	t.Parallel()
+	out := "system@ovs-system:\n  lookups: hit:0 missed:0 lost:0\n  flows: 0\n  port 0: ovs-system (internal)\nnetdev@ovs-netdev:\n  lookups: hit:1 missed:2 lost:0\n"
+	if got, want := strings.Join(parseDatapathNames(out), ","), "system@ovs-system,netdev@ovs-netdev"; got != want {
+		t.Errorf("parseDatapathNames = %q, want %q", got, want)
+	}
+}
+
+// TestStatusConfiguredDatapathRowsUnionAcrossRows pins that every configured
+// Datapath row contributes: a later row advertising ct_state must be honoured,
+// and the capability keys are the sorted union (issue #41 review).
+func TestStatusConfiguredDatapathRowsUnionAcrossRows(t *testing.T) {
+	t.Parallel()
+	datapathJSON := ovsdbTableJSON(t, []string{"capabilities"}, [][]any{
+		{ovsdbMapValue(t, map[string]string{"ct_state": "false", "max_vlan_headers": "2"})},
+		{ovsdbMapValue(t, map[string]string{"ct_state": "true", "recirc": "true"})},
+	})
+	client := NewClientWithRunner(newTestRunner(statusFixtureResponderWithDatapathRows(t, datapathJSON)), nil)
+	status, err := client.Status(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	host := status.Hosts[0]
+	if !host.Conntrack {
+		t.Error("conntrack = false, want true when any Datapath row advertises ct_state")
+	}
+	if got, want := strings.Join(host.DatapathCapabilities, ","), "ct_state,max_vlan_headers,recirc"; got != want {
+		t.Errorf("datapath capabilities = %q, want sorted union %q", got, want)
 	}
 }

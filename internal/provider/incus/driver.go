@@ -364,7 +364,7 @@ func (d *Driver) stageNetworkOnMembers(ctx context.Context, net provider.Network
 		Type: net.Type,
 	}
 	for _, m := range members {
-		if err := stageNetworkOnMember(d.client.UseTarget(m.ServerName), net.Name, post); err != nil {
+		if err := stageNetworkOnMember(d.client.UseTarget(m.ServerName), post); err != nil {
 			return fmt.Errorf("failed to stage network %q on cluster member %q: %w", net.Name, m.ServerName, err)
 		}
 	}
@@ -374,16 +374,17 @@ func (d *Driver) stageNetworkOnMembers(ctx context.Context, net provider.Network
 // stageNetworkOnMember stages the network on a single member.
 //
 // A member-targeted create that fails because this member already has the
-// definition (retry, concurrent apply) is success for staging: Incus reports
-// the per-member duplicate as HTTP 409 Conflict ("Network %q is already
-// defined on member %q"). There is no other reliable way to observe per-member
-// staging through the cluster API (issue #42).
-func stageNetworkOnMember(client incus_client.InstanceServer, name string, post api.NetworksPost) error {
+// definition (retry, concurrent apply) is success for staging. Incus 6.0.3+
+// reports the per-member duplicate as HTTP 409 Conflict; earlier 6.0 releases
+// used HTTP 400 with "The network is already defined on member %q", so the
+// message is also accepted as a fallback. There is no other reliable way to
+// observe per-member staging through the cluster API (issue #42).
+func stageNetworkOnMember(client incus_client.InstanceServer, post api.NetworksPost) error {
 	err := client.CreateNetwork(post)
 	if err == nil {
 		return nil
 	}
-	if api.StatusErrorCheck(err, http.StatusConflict) || strings.Contains(err.Error(), "already defined on member") {
+	if api.StatusErrorCheck(err, http.StatusConflict) || strings.Contains(err.Error(), "already defined on ") {
 		return nil
 	}
 	return err

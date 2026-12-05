@@ -529,9 +529,21 @@ matches on error text.
    cluster-scoped and succeeds for a network staged on *any* member, so a probe-based skip leaves
    the remaining members unstaged and the phase-2 commit fails with
    `Network not defined on nodes: <member>` (issue #42). Idempotency therefore comes from the
-   create itself: a member that already has the definition answers `already defined on member`
-   (Incus: HTTP 409 Conflict; LXD: HTTP 400 Bad Request with that message), which is success for
-   staging; any other staging error aborts. This also makes retries and concurrent applies safe.
+   create itself: a member that already has the definition answers "already defined on
+   member/node", which is success for staging; any other staging error aborts. The daemon dialects
+   are: Incus 6.0.3+ HTTP 409 `Network %q is already defined on member %q`; Incus 6.0.0–6.0.2
+   HTTP 400 with the same message; LXD 5.0.1+ HTTP 400 `The network is already defined on
+   member %q`; LXD 5.0.0 HTTP 400 with "node" instead of "member". The driver matches the status
+   plus the stable `already defined on ` prefix (except that Incus' 409 is unambiguous), so an
+   unrelated 400/409 is never swallowed.
+
+   **Recovery limitation (pre-existing, #20/#23).** A network left in the `Pending` state by an
+   interrupted pre-1.9.2 apply is still visible to `plan` as an existing network, so a plain re-run
+   plans `update_vswitch`; the targetless commit then fails with `Cannot update network global
+   config when not in created state`. Delete the pending network first
+   (`incus network delete <name>` or `lxc network delete <name>`) and re-apply. Concurrent applies
+   can still race at the commit (the loser sees "The network is already created"); only the
+   staging phase is idempotent.
 2. **Phase 2 — commit cluster-wide**: one targetless create with the full config finalizes the
    network on every member; `lxm` then polls until the daemon status leaves `Pending` (§8.3
    timeout behavior).
