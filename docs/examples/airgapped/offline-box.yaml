@@ -1,0 +1,10 @@
+# Provider-local image reference: never resolved through image_remotes and
+# never fetched. The fingerprint must already exist in the provider's store.
+schema: lxm/config/v2
+name: offline-box
+image: local:afa7339f0b6f
+status: present
+include:
+  - _base.yaml
+sudo: false
+inject_ssh_keys: false

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/aiyor/lxm/internal/config"
 	"github.com/aiyor/lxm/internal/network"
@@ -78,6 +79,13 @@ func computeNetworkPlan(ctx context.Context, svc provider.Driver, loaded []*conf
 				live.ACLs[acls[i].Name] = &acls[i]
 			}
 		}
+		// Cluster shape drives the plan's two-phase staging surface
+		// (issue #23, NETWORK-SPEC §8.6). Only bridge creates need it, so it
+		// is probed lazily; discovery failures degrade to a single-node view
+		// and never fail the plan.
+		if needsClusterState(fleet, live.Networks) {
+			populateClusterState(ctx, svc, live)
+		}
 	}
 
 	np, err := netReconciler.ComputeNetworks(fleet, live)
@@ -103,4 +111,49 @@ func computeNetworkPlan(ctx context.Context, svc provider.Driver, loaded []*conf
 	warnings = append(warnings, nicWarnings...)
 
 	return np, warnings, nil
+}
+
+// needsClusterState reports whether the plan will create at least one bridge
+// vswitch. Only bridge creation performs the two-phase member staging described
+// in NETWORK-SPEC §8.6, so cluster discovery is skipped for OVN-only or already
+// provisioned fleets (issue #23).
+func needsClusterState(fleet *network.Fleet, liveNets map[string]*provider.Network) bool {
+	if fleet == nil {
+		return false
+	}
+	for _, vs := range fleet.VSwitches {
+		if vs.Status == "absent" || vs.EffectiveType() == "ovn" {
+			continue
+		}
+		if _, ok := liveNets[vs.Name]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+// populateClusterState fills the plan-time cluster shape used by the two-phase
+// network staging surface (issue #23, NETWORK-SPEC §8.6). Cluster discovery is
+// advisory: a provider that cannot answer the probe, or a transient API error,
+// is treated as a single node and the plan still computes — the renderer simply
+// omits the staging lines.
+func populateClusterState(ctx context.Context, svc provider.Driver, live *plan.NetworkLiveState) {
+	if svc == nil {
+		return
+	}
+	clustered, err := svc.IsClustered(ctx)
+	if err != nil || !clustered {
+		return
+	}
+	members, err := svc.GetClusterMembers(ctx)
+	if err != nil {
+		return
+	}
+	names := make([]string, 0, len(members))
+	for _, m := range members {
+		names = append(names, m.ServerName)
+	}
+	slices.Sort(names)
+	live.Clustered = true
+	live.ClusterMembers = slices.Compact(names)
 }

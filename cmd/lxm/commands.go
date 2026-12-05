@@ -19,6 +19,7 @@ import (
 	"github.com/aiyor/lxm/internal/config"
 	"github.com/aiyor/lxm/internal/fleet"
 	"github.com/aiyor/lxm/internal/output"
+	"github.com/aiyor/lxm/internal/ovs"
 	"github.com/aiyor/lxm/internal/plan"
 	"github.com/aiyor/lxm/internal/ports"
 	"github.com/aiyor/lxm/internal/provider"
@@ -47,6 +48,9 @@ func registerCommands(rootCmd *cobra.Command, opts *cmdOptions, ctx context.Cont
 	rootCmd.AddCommand(newDiskCmd(opts, ctx, stdout, stderr, getSvc, logger))
 	rootCmd.AddCommand(newVSwitchCmd(opts, ctx, stdout, stderr, getSvc, logger))
 	rootCmd.AddCommand(newRemoteCmd(opts, ctx, stdout, stderr, logger))
+	rootCmd.AddCommand(newImageCmd(opts, ctx, stdout, stderr, getSvc, logger))
+	rootCmd.AddCommand(newVerifyCmd(opts, ctx, stdout, stderr, getSvc, logger))
+	rootCmd.AddCommand(newOvsCmd(opts, ctx, stdout, stderr, logger))
 }
 
 func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, getSvc serviceGetter, logger *slog.Logger) *cobra.Command {
@@ -180,6 +184,16 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 			combinedPlan.NetworkSteps = append(combinedPlan.NetworkSteps, netPlan.Steps...)
 			combinedPlan.Warnings = append(combinedPlan.Warnings, netWarnings...)
 
+			// Raw Open vSwitch reconciliation (OVS-SPEC §5, issue #26): the
+			// ovs: block is lxm-owned host-local state, reconciled separately
+			// from Incus-managed networks.
+			_, ovsSteps, ovsMgr, ovsErr := planOvs(ctx, loaded)
+			if ovsErr != nil {
+				return ovsErr
+			}
+			combinedPlan.OVSSteps = append(combinedPlan.OVSSteps, ovsSteps...)
+			combinedPlan.Warnings = append(combinedPlan.Warnings, ovs.CollectWarnings(ovsSteps)...)
+
 			if opts.prune && info.IsDir() && svc != nil {
 				inv, err := fleet.GetInventory(ctx, svc)
 				if err == nil && inv != nil {
@@ -209,8 +223,29 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 				combinedPlan.Warnings = append(combinedPlan.Warnings, plan.DetectListenerHandoffs(loaded, liveSnapshots, combinedPlan.Steps)...)
 			}
 
+			// Static routing/topology checks from the declared intent
+			// (ROUTING-SPEC §5.1). Advisory only: they never change the plan.
+			appendStaticChecks(combinedPlan, loaded)
+
 			combinedPlan.Summary = computePlanSummary(combinedPlan.Steps)
 			lastComputedPlan = combinedPlan
+
+			// Interactive safety gate for destructive plans (issue #25). It
+			// runs after every plan step (including prune-orphan deletes) is
+			// counted and before the executor mutates anything; scripts and
+			// JSON consumers never see a prompt.
+			if err := confirmDestructivePlan(opts, combinedPlan, stderr); err != nil {
+				return err
+			}
+
+			// Raw-OVS steps run before the instance phase (bridges/flows
+			// first); they are idempotent and a failure aborts before any
+			// instance mutation. Dry runs execute nothing.
+			if !opts.dryRun {
+				if err := applyOvs(ctx, ovsMgr, ovsSteps, stdout, opts.format); err != nil {
+					return err
+				}
+			}
 
 			executor := apply.NewExecutor(svc)
 			concurrency := opts.jobs
@@ -252,6 +287,21 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 				for _, w := range report.Warnings {
 					fmt.Fprintf(stderr, "Warning: %s\n", w)
 				}
+				if len(combinedPlan.Checks) > 0 {
+					fmt.Fprintln(stdout, "Checks:")
+					printChecks(stdout, combinedPlan.Checks)
+				}
+			}
+
+			// Live data-plane assertions (ROUTING-SPEC §5.2): run once the
+			// fleet has converged. They are observations, not rollbacks — a
+			// failure fails the command (exit 1) but leaves the applied state
+			// in place, and `lxm verify` re-runs them without touching
+			// anything. Dry runs make no probes.
+			if !opts.dryRun {
+				if err := runLiveChecks(ctx, svc, loaded, combinedPlan, stdout, opts.format); err != nil {
+					return err
+				}
 			}
 
 			return nil
@@ -263,6 +313,8 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 	cmd.Flags().BoolVar(&opts.prune, "prune", false, "Garbage-collect orphaned managed containers (deletes containers with user.lxm.managed=true missing from target dir)")
 	cmd.Flags().BoolVar(&opts.noStart, "no-start", false, "Do not start stopped containers after apply")
 	cmd.Flags().IntVarP(&opts.jobs, "jobs", "j", 5, "Number of concurrent container operations")
+	cmd.Flags().BoolVarP(&opts.autoApprove, "yes", "y", false, "Approve the plan without the interactive confirmation gate (destructive plans only); equivalent to --auto-approve")
+	cmd.Flags().BoolVar(&opts.autoApprove, "auto-approve", false, "Approve the plan without the interactive confirmation gate (alias of --yes)")
 	return cmd
 }
 
@@ -393,6 +445,14 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 			combinedPlan.NetworkSteps = append(combinedPlan.NetworkSteps, netPlan.Steps...)
 			combinedPlan.Warnings = append(combinedPlan.Warnings, netWarnings...)
 
+			// Raw Open vSwitch reconciliation (OVS-SPEC §5, issue #26).
+			_, ovsSteps, _, ovsErr := planOvs(ctx, loaded)
+			if ovsErr != nil {
+				return ovsErr
+			}
+			combinedPlan.OVSSteps = append(combinedPlan.OVSSteps, ovsSteps...)
+			combinedPlan.Warnings = append(combinedPlan.Warnings, ovs.CollectWarnings(ovsSteps)...)
+
 			if opts.prune && info.IsDir() && svc != nil {
 				inv, err := fleet.GetInventory(ctx, svc)
 				if err == nil && inv != nil {
@@ -422,6 +482,12 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 				combinedPlan.Warnings = append(combinedPlan.Warnings, plan.DetectListenerHandoffs(loaded, liveSnapshots, combinedPlan.Steps)...)
 			}
 
+			// Static routing/topology checks from the declared intent
+			// (ROUTING-SPEC §5.1). Advisory: they never change the plan or the
+			// exit code; they exist to surface topology-shaped failures before
+			// apply.
+			appendStaticChecks(combinedPlan, loaded)
+
 			combinedPlan.Summary = computePlanSummary(combinedPlan.Steps)
 			lastComputedPlan = combinedPlan
 
@@ -432,10 +498,21 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 					fmt.Fprintf(stdout, "Network: %d step(s)\n", len(combinedPlan.NetworkSteps))
 					for _, step := range combinedPlan.NetworkSteps {
 						fmt.Fprintf(stdout, "  %s %s\n", step.Kind, step.Name)
+						if len(step.StageMembers) > 0 {
+							fmt.Fprintf(stdout, "      stage on %s (pending, member-specific config)\n", strings.Join(step.StageMembers, ", "))
+						}
+						if len(step.ClusterWide) > 0 {
+							fmt.Fprintf(stdout, "      commit cluster-wide: %s\n", formatKeyValues(step.ClusterWide))
+						}
 					}
 				}
+				printOvsSteps(stdout, combinedPlan.OVSSteps)
 				for _, w := range combinedPlan.Warnings {
 					fmt.Fprintf(stderr, "Warning: %s\n", w)
+				}
+				if len(combinedPlan.Checks) > 0 {
+					fmt.Fprintf(stdout, "Checks: %d static\n", len(combinedPlan.Checks))
+					printChecks(stdout, combinedPlan.Checks)
 				}
 			}
 
@@ -1832,19 +1909,41 @@ func newDoctorCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 				}
 
 				if hasOVNSupport(svc) {
-					checks = append(checks, "[OK] provider network_ovn extension")
+					// The extension only proves the daemon was built with OVN
+					// compiled in — not that a chassis is configured or
+					// running (issue #22).
+					checks = append(checks, "[INFO] provider reports OVN support (compiled in; does not mean OVN is running)")
 
-					// Functional throwaway OVN switch probe to verify OVS/OVN database connectivity (Design §9.3)
+					// Functional throwaway OVN switch probe to verify OVS/OVN
+					// database connectivity (Design §9.3). On a host with no
+					// OVN chassis the probe can only fail with a misleading
+					// uplink-route error, so gate it on positive chassis
+					// evidence: a live network of type "ovn" (works for remote
+					// daemons), or — for a local provider — an active
+					// ovn-controller on this host.
 					uplinkParent := ""
+					hasOVNNetwork := false
 					if nets, err := svc.GetNetworks(ctx); err == nil {
 						for _, n := range nets {
-							if n.Type == "bridge" && n.Config["ipv4.address"] != "" && n.Config["ipv4.address"] != "none" {
+							if n.Type == "ovn" {
+								hasOVNNetwork = true
+							}
+							if uplinkParent == "" && n.Type == "bridge" && n.Config["ipv4.address"] != "" && n.Config["ipv4.address"] != "none" {
 								uplinkParent = n.Name
-								break
 							}
 						}
 					}
-					if uplinkParent != "" {
+					localChassis := false
+					if opts.remote == "" {
+						localChassis = ovnChassisActive(ctx)
+					}
+					switch {
+					case !hasOVNNetwork && !localChassis:
+						checks = append(checks, "[SKIP] provider OVN chassis capability (OVN not installed or no chassis detected)")
+					case uplinkParent == "":
+						// No IPv4-bearing bridge to derive a throwaway switch
+						// from; the probe is omitted (as before).
+					default:
 						probeOVN := fmt.Sprintf("lxm-probe-ovn-%d", os.Getpid())
 						_ = svc.DeleteNetwork(ctx, probeOVN)
 						err := svc.CreateNetwork(ctx, provider.NetworkCreateRequest{
@@ -1866,6 +1965,12 @@ func newDoctorCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 						}
 						delErr := svc.DeleteNetwork(ctx, probeOVN)
 						switch {
+						case err != nil && isOVNUplinkRouteError(err):
+							// The daemon refuses the logical switch because the
+							// uplink has no OVN route: compiled-in support but
+							// no chassis is serving the cluster.
+							warnings = append(warnings, fmt.Sprintf("OVN is compiled into the provider but no OVN chassis appears to be running on the cluster: %v", err))
+							checks = append(checks, "[WARN] provider OVN chassis capability (no chassis detected)")
 						case err != nil:
 							warnings = append(warnings, fmt.Sprintf("OVN throwaway network probe create failed: %v", err))
 							checks = append(checks, "[WARN] provider OVN chassis capability (probe failed)")
@@ -1878,6 +1983,14 @@ func newDoctorCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 					}
 				} else {
 					checks = append(checks, "[INFO] provider network_ovn extension not present (OVN vswitches unavailable)")
+				}
+
+				// Raw Open vSwitch diagnostics (OVS-SPEC §10, issue #26): only
+				// when the manifests under targetDir declare ovs: state.
+				// Manifest read failures are ignored: doctor inspects, it does
+				// not validate.
+				if ovsCfg, ovsLoadErr := ovsConfigFromDir(targetDir, logger); ovsLoadErr == nil && ovsCfg != nil && len(ovsCfg.Bridges) > 0 {
+					runOvsDoctor(ctx, svc, ovsCfg, &checks, &warnings)
 				}
 			} else {
 				checks = append(checks, "[SKIP] Remote LXD socket check skipped")
@@ -1917,13 +2030,14 @@ func newDoctorCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 				checks = append(checks, "[WARN] Kernel idmapped mounts support")
 			}
 
-			// Check /dev/kvm accessibility
-			if file, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0); err == nil {
-				_ = file.Close()
-				checks = append(checks, "[OK] KVM hardware virtualization (/dev/kvm accessible)")
-			} else {
-				warnings = append(warnings, "KVM hardware virtualization (/dev/kvm) not accessible; VMs will run without hardware acceleration or fail to launch")
-				checks = append(checks, "[WARN] KVM hardware virtualization")
+			// Check /dev/kvm accessibility (issue #22): distinguish an absent
+			// device (the kvm module is not loaded) from a present-but-
+			// unreadable one (missing kvm group membership). Collapsing the
+			// two made the old single warning impossible to act on.
+			kvmCheck, kvmWarning := checkKVMAccess("/dev/kvm")
+			checks = append(checks, kvmCheck)
+			if kvmWarning != "" {
+				warnings = append(warnings, kvmWarning)
 			}
 
 			// Check un-migrated configs and sensitive path mounts
@@ -1977,6 +2091,70 @@ func newDoctorCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 	cmd.Flags().BoolVar(&opts.skipRemote, "skip-remote", false, "Skip remote checks")
 	cmd.Flags().StringVar(&opts.format, "format", "text", "Output format (text|json)")
 	return cmd
+}
+
+// ovnChassisActive reports whether this host runs an active OVN controller —
+// the local half of the evidence doctor needs before it runs a functional OVN
+// probe (issue #22). It is a package-level variable so tests can stub the
+// host probe and keep doctor hermetic.
+var ovnChassisActive = detectOVNChassis
+
+// detectOVNChassis cheaply probes the local host for a running
+// ovn-controller. Every failure mode — no systemd, no binary, inactive unit,
+// timeout — is "no chassis detected": the probe is an optimisation gate, never
+// an error source. A remote daemon's chassis shows up instead as a live OVN
+// network, which doctor checks separately.
+func detectOVNChassis(ctx context.Context) bool {
+	systemctlCtx, cancelSystemctl := context.WithTimeout(ctx, 2*time.Second)
+	out, err := exec.CommandContext(systemctlCtx, "systemctl", "is-active", "ovn-controller").Output()
+	cancelSystemctl()
+	if err == nil && strings.TrimSpace(string(out)) == "active" {
+		return true
+	}
+	// Hosts without systemd (or with a differently named unit) can still have
+	// the controller process running.
+	pgrepCtx, cancelPgrep := context.WithTimeout(ctx, 2*time.Second)
+	err = exec.CommandContext(pgrepCtx, "pgrep", "-x", "ovn-controller").Run()
+	cancelPgrep()
+	return err == nil
+}
+
+// isOVNUplinkRouteError matches the daemon's no-chassis failure: an OVN
+// logical switch cannot be created until an OVN chassis advertises the
+// throwaway network's route on the uplink.
+func isOVNUplinkRouteError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "Uplink network doesn't contain")
+}
+
+// kvmAccessStatus classifies the outcome of opening /dev/kvm into a doctor
+// check line and an optional actionable warning (issue #22). A missing device
+// means the KVM module is not loaded (or VT-x/AMD-V is off); a permission
+// error means the device exists but the user is not in the kvm group.
+func kvmAccessStatus(openErr error) (status, warning string) {
+	switch {
+	case openErr == nil:
+		return "[OK] KVM hardware virtualization (/dev/kvm accessible)", ""
+	case os.IsNotExist(openErr):
+		return "[WARN] KVM hardware virtualization (/dev/kvm missing)",
+			"KVM hardware virtualization: /dev/kvm is missing — check the kvm module (kvm_intel/kvm_amd) and VT-x/AMD-V in BIOS"
+	case os.IsPermission(openErr):
+		return "[WARN] KVM hardware virtualization (permission denied)",
+			"/dev/kvm is present but not accessible — add your user to the kvm group: sudo usermod -aG kvm $USER (then log in again)"
+	default:
+		return "[WARN] KVM hardware virtualization",
+			fmt.Sprintf("KVM hardware virtualization (/dev/kvm) not accessible: %v; VMs will run without hardware acceleration or fail to launch", openErr)
+	}
+}
+
+// checkKVMAccess opens device read/write and classifies the result with
+// kvmAccessStatus. The device path is a parameter so tests can point it at a
+// path that does not exist.
+func checkKVMAccess(device string) (status, warning string) {
+	f, err := os.OpenFile(device, os.O_RDWR, 0)
+	if err == nil {
+		_ = f.Close()
+	}
+	return kvmAccessStatus(err)
 }
 
 // planComputeError maps a reconciler.Compute error to its exit code. A missing

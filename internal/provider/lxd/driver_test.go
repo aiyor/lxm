@@ -232,6 +232,9 @@ type clusterNetworkMock struct {
 	globalHas   bool
 	staged      []api.NetworksPost
 	globalPosts []api.NetworksPost
+	// rejectedStaged records member-targeted create requests that carried a
+	// cluster-wide or user.* key, with the offending key (issue #20).
+	rejectedStaged []string
 }
 
 func newClusterNetworkMock(t *testing.T, clustered bool, failMember string) (*clusterNetworkMock, *httptest.Server) {
@@ -275,6 +278,16 @@ func newClusterNetworkMock(t *testing.T, clustered bool, failMember string) (*cl
 					writeClusterMockError(w, http.StatusInternalServerError, "failed to stage network")
 					return
 				}
+				// LXD rejects cluster-wide keys — including every user.* key —
+				// in a --target request (issue #20). Enforcing that here makes
+				// the staging test genuinely regression-proof: a driver that
+				// regresses to staging the full config fails with the same
+				// daemon error instead of silently passing.
+				if key := forbiddenMemberSpecificKey(post.Config); key != "" {
+					m.rejectedStaged = append(m.rejectedStaged, key)
+					writeClusterMockError(w, http.StatusBadRequest, fmt.Sprintf("Config key %q may not be used as member-specific key", key))
+					return
+				}
 				m.staged = append(m.staged, post)
 				m.memberHas[target] = true
 			} else {
@@ -312,6 +325,20 @@ func writeClusterMockError(w http.ResponseWriter, code int, msg string) {
 	fmt.Fprintf(w, `{"type":"error","error":%q,"error_code":%d}`, msg, code)
 }
 
+// forbiddenMemberSpecificKey mimics the Incus/LXD cluster rule from issue #20: a
+// member-targeted create request may not carry cluster-wide keys or any user.*
+// key. It returns the first offending key, if any.
+func forbiddenMemberSpecificKey(cfg map[string]string) string {
+	for key := range cfg {
+		for _, prefix := range []string{"user.", "bridge.", "ipv4.", "ipv6.", "dns.", "security."} {
+			if strings.HasPrefix(key, prefix) {
+				return key
+			}
+		}
+	}
+	return ""
+}
+
 func newLXDClusterTestDriver(t *testing.T, srv *httptest.Server) *lxd.Driver {
 	t.Helper()
 	d, err := lxd.NewRemoteDriver(srv.URL, &lxd_client.ConnectionArgs{InsecureSkipVerify: true})
@@ -324,10 +351,17 @@ func newLXDClusterTestDriver(t *testing.T, srv *httptest.Server) *lxd.Driver {
 func TestLXDDriver_CreateNetwork_ClusterStaging(t *testing.T) {
 	ctx := t.Context()
 	req := provider.NetworkCreateRequest{
-		Name: "testbr0",
-		Type: "bridge",
+		Name:        "testbr0",
+		Type:        "bridge",
+		Description: "lxm managed vswitch (group vms)",
 		Config: map[string]string{
+			"bridge.driver":    "openvswitch",
+			"bridge.mtu":       "1442",
 			"ipv4.address":     "10.30.0.1/24",
+			"ipv4.nat":         "false",
+			"ipv4.dhcp":        "true",
+			"ipv6.address":     "none",
+			"dns.domain":       "lxd",
 			"user.lxm.managed": "true",
 		},
 	}
@@ -337,26 +371,59 @@ func TestLXDDriver_CreateNetwork_ClusterStaging(t *testing.T) {
 		Config: map[string]string{"network": "lxdbr0", "ipv4.address": "10.60.0.1/24"},
 	}
 
-	t.Run("stages every member with the full payload then creates globally", func(t *testing.T) {
+	t.Run("stages every member with only the member-specific config then commits cluster-wide", func(t *testing.T) {
 		m, srv := newClusterNetworkMock(t, true, "")
 		defer srv.Close()
 		d := newLXDClusterTestDriver(t, srv)
 		if err := d.CreateNetwork(ctx, req); err != nil {
 			t.Fatalf("CreateNetwork: %v", err)
 		}
+		if len(m.rejectedStaged) != 0 {
+			t.Fatalf("member staging carried cluster-wide keys (issue #20 regression): %v", m.rejectedStaged)
+		}
 		if len(m.staged) != 2 {
 			t.Fatalf("expected 2 member staging creates, got %d", len(m.staged))
 		}
 		for _, s := range m.staged {
-			if s.Type != "bridge" || s.Config["ipv4.address"] != "10.30.0.1/24" || s.Config["user.lxm.managed"] != "true" {
-				t.Errorf("member staging payload incomplete: %+v", s)
+			if s.Name != req.Name || s.Type != req.Type || s.Description != req.Description {
+				t.Errorf("member staging request lost name/type/description: %+v", s)
+			}
+			if s.Config == nil {
+				t.Errorf("member staging request must carry an empty config map, got nil")
+			}
+			if len(s.Config) != 0 {
+				t.Errorf("member staging payload must be empty (all lxm vswitch keys are cluster-wide), got %v", s.Config)
 			}
 		}
 		if len(m.globalPosts) != 1 {
 			t.Fatalf("expected 1 global create, got %d", len(m.globalPosts))
 		}
-		if got := m.globalPosts[0].Config["ipv4.address"]; got != "10.30.0.1/24" {
-			t.Errorf("global create payload lost config: %+v", m.globalPosts[0])
+		global := m.globalPosts[0]
+		if global.Name != req.Name || global.Type != req.Type || global.Description != req.Description {
+			t.Errorf("global create request lost name/type/description: %+v", global)
+		}
+		for key, want := range req.Config {
+			if got := global.Config[key]; got != want {
+				t.Errorf("global create payload lost %q: got %q want %q", key, got, want)
+			}
+		}
+	})
+
+	t.Run("mock rejects cluster-wide keys in member-targeted requests", func(t *testing.T) {
+		_, srv := newClusterNetworkMock(t, true, "")
+		defer srv.Close()
+		client, err := lxd_client.ConnectLXD(srv.URL, &lxd_client.ConnectionArgs{InsecureSkipVerify: true})
+		if err != nil {
+			t.Fatalf("ConnectLXD: %v", err)
+		}
+		client = client.UseProject("default").UseTarget("node1")
+		err = client.CreateNetwork(api.NetworksPost{
+			NetworkPut: api.NetworkPut{Config: map[string]string{"user.lxm.managed": "true"}},
+			Name:       "badbr0",
+			Type:       "bridge",
+		})
+		if err == nil || !strings.Contains(err.Error(), `Config key "user.lxm.managed" may not be used as member-specific key`) {
+			t.Fatalf("mock must reproduce the LXD member-specific rejection, got: %v", err)
 		}
 	})
 
@@ -378,8 +445,8 @@ func TestLXDDriver_CreateNetwork_ClusterStaging(t *testing.T) {
 		defer srv.Close()
 		d := newLXDClusterTestDriver(t, srv)
 		err := d.CreateNetwork(ctx, req)
-		if err == nil || !strings.Contains(err.Error(), "node1") {
-			t.Fatalf("expected staging error mentioning node1, got: %v", err)
+		if err == nil || !strings.Contains(err.Error(), `network "testbr0"`) || !strings.Contains(err.Error(), `member "node1"`) {
+			t.Fatalf("expected staging error attributing network testbr0 and member node1, got: %v", err)
 		}
 		if len(m.globalPosts) != 0 {
 			t.Errorf("global create must not run after a staging failure, got %d", len(m.globalPosts))
@@ -399,6 +466,9 @@ func TestLXDDriver_CreateNetwork_ClusterStaging(t *testing.T) {
 		if len(m.globalPosts) != 1 {
 			t.Errorf("expected 1 global create, got %d", len(m.globalPosts))
 		}
+		if got := m.globalPosts[0].Config["network"]; got != "lxdbr0" {
+			t.Errorf("OVN global create lost config: %+v", m.globalPosts[0])
+		}
 	})
 
 	t.Run("does not stage on a non-clustered server", func(t *testing.T) {
@@ -413,6 +483,11 @@ func TestLXDDriver_CreateNetwork_ClusterStaging(t *testing.T) {
 		}
 		if len(m.globalPosts) != 1 {
 			t.Errorf("expected 1 global create, got %d", len(m.globalPosts))
+		}
+		for key, want := range req.Config {
+			if got := m.globalPosts[0].Config[key]; got != want {
+				t.Errorf("single-node create payload lost %q: got %q want %q", key, got, want)
+			}
 		}
 	})
 }

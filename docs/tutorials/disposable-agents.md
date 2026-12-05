@@ -78,19 +78,17 @@ Point `lxm plan` at the **directory** (not one file) and it plans every manifest
 
 ```text
 $ lxm plan .
-time=2026-08-09T12:14:00.847+10:00 level=WARN msg="Skipping base config file; remove _ prefix or add 'base: true' if intended as a container" file=_base.yaml
 Plan: 2 to create, 0 to update, 0 to recreate, 0 to delete, 0 noop across 2 manifest(s)
 $ echo $?
 0
 ```
 
-Two containers to create, across two manifests. (The `WARN` line is lxm noticing the `_base.yaml` is a base file, not a container — expected.)
+Two containers to create, across two manifests. (`_base.yaml` is a base file, so it is not planned as a container; with everything correct, lxm says nothing about it — base-skip messages are debug-level.)
 
 ## 3. Apply in parallel
 
 ```text
 $ lxm apply .
-time=2026-08-09T12:14:04.814+10:00 level=WARN msg="Skipping base config file; remove _ prefix or add 'base: true' if intended as a container" file=_base.yaml
 Applied 2 step(s) across 2 container(s)
 $ echo $?
 0
@@ -129,7 +127,6 @@ EOF
 ```text
 $ lxm run . scripts/smoke.sh -g ci
 time=2026-08-09T12:14:19.332+10:00 level=INFO msg="Group filter enabled" groups=[ci]
-time=2026-08-09T12:14:19.336+10:00 level=WARN msg="Skipping base config file; remove _ prefix or add 'base: true' if intended as a container" file=_base.yaml
 $ echo $?
 0
 ```
@@ -156,7 +153,6 @@ Preview the prune without deleting anything:
 ```text
 $ lxm plan . --prune -g ci
 time=2026-08-09T12:14:34.739+10:00 level=INFO msg="Group filter enabled" groups=[ci]
-time=2026-08-09T12:14:34.739+10:00 level=WARN msg="Skipping base config file; remove _ prefix or add 'base: true' if intended as a container" file=_base.yaml
 Plan: 0 to create, 0 to update, 0 to recreate, 1 to delete, 1 noop across 1 manifest(s)
 $ echo $?
 0
@@ -169,7 +165,6 @@ $ echo $?
 ```text
 $ lxm apply . --prune -g ci
 time=2026-08-09T12:14:34.891+10:00 level=INFO msg="Group filter enabled" groups=[ci]
-time=2026-08-09T12:14:34.891+10:00 level=WARN msg="Skipping base config file; remove _ prefix or add 'base: true' if intended as a container" file=_base.yaml
 Applied 2 step(s) across 1 container(s)
 $ echo $?
 0

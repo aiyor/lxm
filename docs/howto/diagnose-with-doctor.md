@@ -16,23 +16,24 @@ Running lxm doctor diagnostic checks...
 [OK] LXD socket reachable
 [OK] provider network_acl extension
 [OK] bridge network ACL capability (probe create/delete)
-[OK] provider network_ovn extension
-[OK] provider OVN network capability (probe create/delete)
+[INFO] provider reports OVN support (compiled in; does not mean OVN is running)
+[SKIP] provider OVN chassis capability (OVN not installed or no chassis detected)
 [OK] lxd group membership
 [OK] Kernel idmapped mounts support
-[OK] KVM hardware virtualization (/dev/kvm accessible)
+[WARN] KVM hardware virtualization (permission denied)
+Warning: /dev/kvm is present but not accessible — add your user to the kvm group: sudo usermod -aG kvm $USER (then log in again)
 $ echo $?
 0
 ```
 
 * **LXD/Incus socket reachable** — lxm can talk to the provider daemon.
 * **provider network_acl extension** — the daemon supports network ACLs. `lxm` also runs a live, non-destructive probe creating and deleting a temporary throwaway ACL to verify bridge ACL support.
-* **provider network_ovn extension** — the daemon has OVN support enabled. When an active IPv4-bearing uplink bridge (e.g. `lxdbr0`/`incusbr0`) exists, `lxm doctor` creates and deletes a throwaway OVN switch to verify OVS/OVN database connectivity and chassis health without leaving dangling resources (if no IPv4 uplink bridge is present, this probe is skipped and omitted).
+* **provider reports OVN support** — the daemon binary was built with OVN. This is informational (`[INFO]`, not `[OK]`): it does not mean a chassis is configured or running. Doctor only runs a functional OVN probe when it has positive chassis evidence — an existing network of type `ovn`, or an active `ovn-controller` on this host when the provider is local. Without that evidence it prints `[SKIP] provider OVN chassis capability (OVN not installed or no chassis detected)` and leaves OVS/OVN alone. With evidence, and when an active IPv4-bearing uplink bridge (e.g. `lxdbr0`/`incusbr0`) exists, it creates and deletes a throwaway OVN switch to verify OVS/OVN database connectivity and chassis health without leaving dangling resources; that check passes as `[OK] provider OVN network capability (probe create/delete)`.
 * **lxd / incus-admin group membership** — your user is in the required group (or is root), so the daemon accepts your requests.
 * **Kernel idmapped mounts support** — `/proc/self/uid_map` exists, which idmapped host mounts need.
-* **KVM hardware virtualization** — `/dev/kvm` is accessible for hardware-accelerated VMs (`type: vm`).
+* **KVM hardware virtualization** — `/dev/kvm` is accessible for hardware-accelerated VMs (`type: vm`). Doctor separates the two failure modes instead of lumping them together: `/dev/kvm` missing (`[WARN] KVM hardware virtualization (/dev/kvm missing)`) points at the kvm kernel module and VT-x/AMD-V, while a device that exists but cannot be opened (`[WARN] KVM hardware virtualization (permission denied)`) points at kvm group membership.
 
-Every line reading `[OK]` and an `exit 0` means lxm is ready to use. Warnings do **not** change the exit code.
+Warnings do **not** change the exit code. `[SKIP]` lines never do either: they say doctor could not safely run an optional probe.
 
 ## 2. Check the manifest side
 
@@ -54,9 +55,14 @@ Use `--skip-remote` when you only want the local checks (for example, on a CI ru
 
 The warning shapes you will see, and what they actually mean:
 
-* **`[WARN] provider network_acl extension`** — provider daemon lacks the `network_acl` extension; `network_policy` (vswitches groups) will be unavailable.
-* **`[WARN] provider OVN chassis capability (probe failed)`** — OVN daemon is present but unable to initialize logical switches against the uplink (e.g. OVS/OVN database connection error).
+* **`[INFO] provider reports OVN support (compiled in; does not mean OVN is running)`** — the provider daemon has OVN compiled in. Not a problem, and not proof OVN works.
+* **`[SKIP] provider OVN chassis capability (OVN not installed or no chassis detected)`** — there is no live `ovn` network and no local `ovn-controller`, so doctor skipped the functional OVN probe. No warning is emitted.
+* **`[WARN] provider OVN chassis capability (no chassis detected)`** — OVN is compiled in but the throwaway switch failed because the uplink has no OVN route, which means no OVN chassis is serving the cluster. The warning text carries the daemon error.
+* **`[WARN] provider OVN chassis capability (probe failed)`** — a chassis was detected but the throwaway probe failed for another reason (for example an OVS/OVN database connection error).
 * **`[INFO] provider network_ovn extension not present (OVN vswitches unavailable)`** — informative note if OVN is not installed or enabled in the provider. Standard Linux bridges still work normally.
+* **`[WARN] KVM hardware virtualization (/dev/kvm missing)`** — `/dev/kvm` does not exist. Load the kvm module for your CPU (`kvm_intel` or `kvm_amd`) and make sure VT-x/AMD-V is enabled in BIOS.
+* **`[WARN] KVM hardware virtualization (permission denied)`** — `/dev/kvm` exists but your user cannot open it. Add yourself to the `kvm` group: `sudo usermod -aG kvm $USER`, then log in again.
+* **`[WARN] provider network_acl extension`** — provider daemon lacks the `network_acl` extension; `network_policy` (vswitches groups) will be unavailable.
 * **`Un-migrated config (missing schema: lxm/config/v2): <file>`** — a manifest with no `schema:` field (v1 or legacy). It loads on the v1-compat surface but skips v2 validation. Fix with `lxm compile` (see [Migrating from lxm v1](migrate-v1.md)).
 * **`Config <file> fails to load: ...`** — a manifest that declares `schema: lxm/config/v2` but does not load cleanly. The message carries the real load error.
 
@@ -72,7 +78,10 @@ What doctor deliberately does **not** warn about:
 | `Error: Failed to connect to LXD: ...` (exit 4) | LXD/Incus daemon not running or socket missing | Start provider (`snap start lxd` or `systemctl start incus`), or set `LXD_SOCKET`/`INCUS_SOCKET` if non-standard. |
 | `[WARN] lxd group membership` | Your user is not in the provider group | `sudo usermod -aG lxd "$USER"` (or `incus-admin`), then log out/in. |
 | `[WARN] Kernel idmapped mounts support` | `/proc/self/uid_map` absent | Kernel does not support idmapped mounts; older kernels (pre-5.12) are affected. |
-| `[WARN] provider OVN chassis capability` | OVS/OVN service or database unreachable | Check Open vSwitch and OVN services (`systemctl status ovn-controller ovs-vswitchd`). |
+| `[WARN] provider OVN chassis capability (no chassis detected)` | OVN is compiled in but no chassis serves the uplink | Check OVN services and chassis registration (`systemctl status ovn-controller`), or switch to `type: bridge` if you do not need OVN. |
+| `[WARN] provider OVN chassis capability (probe failed)` | OVS/OVN service or database unreachable | Check Open vSwitch and OVN services (`systemctl status ovn-controller ovs-vswitchd`). |
+| `[WARN] KVM hardware virtualization (/dev/kvm missing)` | Kernel virtualization module not loaded, or VT-x/AMD-V disabled | Load `kvm_intel`/`kvm_amd` and enable virtualization in BIOS. |
+| `[WARN] KVM hardware virtualization (permission denied)` | `/dev/kvm` exists but your user cannot open it | `sudo usermod -aG kvm "$USER"`, then log out/in. |
 | `Config ... fails to load: resolved schema validation failed` | A v2 manifest does not validate | Read the load error and fix the manifest (missing field, invalid value). |
 
 ## Next steps

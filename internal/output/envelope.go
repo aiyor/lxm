@@ -18,6 +18,8 @@ type Envelope struct {
 	Plan           PlanSummary     `json:"plan"`
 	Results        []ResultItem    `json:"results"`
 	NetworkResults []NetworkResult `json:"network_results,omitempty"`
+	Images         []ImageInfo     `json:"images,omitempty"`
+	OVSResults     []OVSResult     `json:"ovs_results,omitempty"`
 	Warnings       []string        `json:"warnings"`
 	Errors         []ErrorInfo     `json:"errors"`
 	ExitCode       int             `json:"exit_code"`
@@ -28,6 +30,8 @@ type PlanSummary struct {
 	Summary      map[string]int `json:"summary"`
 	Steps        any            `json:"steps,omitempty"`
 	NetworkSteps any            `json:"network_steps,omitempty"`
+	OVSSteps     any            `json:"ovs_steps,omitempty"`
+	Checks       any            `json:"checks,omitempty"`
 }
 
 // ResultItem represents an individual container operation result.
@@ -39,6 +43,27 @@ type ResultItem struct {
 	DurationMS       int64                     `json:"duration_ms,omitzero"`
 	PublishedPorts   []ports.PublishedPort     `json:"published_ports,omitempty"`
 	PublishedSockets []sockets.PublishedSocket `json:"published_sockets,omitempty"`
+}
+
+// OVSResult is one executed raw-Open vSwitch reconciliation step (OVS-SPEC §9).
+type OVSResult struct {
+	Kind    string `json:"kind"`
+	Bridge  string `json:"bridge"`
+	Host    string `json:"host,omitempty"`
+	Changed bool   `json:"changed"`
+	OK      bool   `json:"ok"`
+	Error   string `json:"error,omitempty"`
+}
+
+// ImageInfo describes one image present in the provider's local store
+// (lxm image list, issue #21).
+type ImageInfo struct {
+	Fingerprint  string   `json:"fingerprint"`
+	Type         string   `json:"type,omitempty"`
+	Architecture string   `json:"architecture,omitempty"`
+	Aliases      []string `json:"aliases,omitempty"`
+	OS           string   `json:"os,omitempty"`
+	Release      string   `json:"release,omitempty"`
 }
 
 // NetworkResult represents an individual network-step operation result.
@@ -95,6 +120,8 @@ func ExitCodeToErrorCode(code int) string {
 		return "EXEC_FAILED"
 	case 7:
 		return "WAIT_TIMEOUT"
+	case 8:
+		return "ASSERTION_FAILED"
 	default:
 		return "INTERNAL_ERROR"
 	}

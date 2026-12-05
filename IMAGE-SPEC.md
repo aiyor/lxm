@@ -56,6 +56,7 @@ into the local store before creating or rebuilding the instance.
 | fingerprint | `#Fingerprint` | Local only. Never fetched. Miss fails as today (exit 4). |
 | bare alias (no `:`) | `#LocalAlias` | Local only. Never fetched. Miss fails as today (exit 4). |
 | `remote:alias` (one `:`) | `#RemoteAlias` | **Remote.** Fetched on miss (§4). |
+| `local:<fingerprint|alias>` | `#ProviderLocalImageRef` | **Explicitly provider-local.** Never resolved through `image_remotes`, never fetched; the inner reference names an image already present in the managed provider's own store (§2.5, issue #21). |
 
 `ubuntu/22.04` (slash, no colon) matches neither form and is rejected at authoring time (exit 3)
 exactly as it is today. The colon form is the **only** remote form.
@@ -108,6 +109,59 @@ Locked deviations / edge notes (verified against the implementation):
 * **The port is preserved verbatim**, so `https://h:443/x` and `https://h/x` compare **unequal**
   (explicit default port vs omitted). This is intentional and conservative — a same-endpoint false
   conflict is safer than a different-endpoint false equality.
+
+### 2.5 Provider-local references (`local:`) and seeding airgapped clusters
+
+Issue #21: on a cluster with no route to the internet, every `remote:alias` fetch fails, and there
+was no *named* way to say "use the image that is already in the provider's store". The bare
+fingerprint form has always worked for that (it is a `#Fingerprint`, local-only by §7.1), but it is
+not discoverable from the spec, and `remote:alias` reads like a provider-qualified reference when it
+is in fact a simplestreams remote.
+
+The explicit provider-local form is:
+
+```yaml
+image: local:afa7339f0b6f          # fingerprint in the provider's local store
+image: local:lab-ubuntu-24.04      # local alias in the provider's local store
+image: local:images/ubuntu/24.04   # any seeded alias, nested paths allowed
+```
+
+Semantics (locked):
+
+* The `local:` prefix is **not** part of the image identity. The inner reference is used verbatim as
+  `InstanceSource.Fingerprint` when it looks like a hex fingerprint, otherwise as
+  `InstanceSource.Alias` (§5.1).
+* A provider-local reference is **never** looked up in `image_remotes`, **never** planned as
+  `ImageOp{fetch}`, and **never** fetched. A miss fails at apply with the daemon's not-found error
+  (exit 4), exactly like a bare fingerprint.
+* `local` is a **reserved remote name**: declaring `image_remotes: {local: https://…}` is rejected
+  (exit 3), so the two meanings can never collide.
+* The form is additive: bare fingerprints and bare aliases keep their existing meaning.
+
+Seeding a store deliberately is the other half. Two commands are part of this feature:
+
+```console
+$ lxm image list
+FINGERPRINT       TYPE       ARCH   OS            ALIASES
+afa7339f0b6f      container  x86_64 Ubuntu/noble  lab-ubuntu
+
+$ lxm image import images:ubuntu/24.04 --alias lab-ubuntu
+Imported images:ubuntu/24.04 from https://images.linuxcontainers.org as local alias "lab-ubuntu"
+Reference it offline as: image: local:lab-ubuntu
+```
+
+* `lxm image list` enumerates the managed provider's own image store (fingerprint, type,
+  architecture, `os/release`, aliases). Every listed fingerprint or alias is directly usable as
+  `image: local:<…>`.
+* `lxm image import <remote:alias> [--alias <name>] [--type container|virtual-machine] [--remote-url <url>]`
+  pulls once from a simplestreams remote into the provider's store. The remote name resolves against
+  the built-in remotes (or `--remote-url`); the default local alias is `<remote>/<alias>` for
+  containers and `<remote>/<alias>/vm` for VMs — the same canonical name a `remote:alias` fetch would
+  have produced (§4.2), so a later switch to `local:` is a drop-in.
+
+The intended airgapped lifecycle is therefore: import on a connected host that can reach the
+provider, then run every manifest with `local:` references. See
+[`docs/howto/airgapped-images.md`](docs/howto/airgapped-images.md).
 
 ---
 
@@ -237,6 +291,37 @@ The recorded value is not diffed (`computeDiffs` never diffs `user.lxm.*` keys),
 
 ---
 
+### 4.6 Adoption and derived image identity (issue #33 finding 3)
+
+A container launched outside lxm (e.g. by `incus launch`) has no `user.lxm.image` record, so lxm
+cannot know the reference string it was created from. For those instances, image identity is
+**derived** from the image properties the daemon recorded:
+
+```
+user.lxm.image            (lxm-created instances: authoritative, §4.5)
+  └─ image.os + ":" + image.release   (adopted instances: derived identity)
+       └─ volatile.base_image          (last resort: fingerprint)
+```
+
+Consequences for adoption, now documented:
+
+* `lxm list` reports this same identity (preferring `user.lxm.image`, then `os:release`, then the
+  base-image fingerprint), so the value to put in an adoption manifest is exactly the string
+  `lxm list` shows.
+* A manifest that instead uses the *original remote reference* (e.g. `images:ubuntu/24.04` for an
+  instance launched from `images:ubuntu/24.04` that has no alias) plans a spurious `recreate`. Use
+  the reported identity, or adopt via the launch reference only if it resolves to the same image.
+* `user:` is presence-aware for the same reason (issue #33 finding 1): a manifest that omits `user:`
+  keeps the live instance's value instead of forcing the `ubuntu` default onto an adopted
+  container. The default user is only used when *creating* a new instance. See
+  [`SPEC_MANIFEST.md`](SPEC_MANIFEST.md) §3.1.
+* An adopted instance created by a tool that records `image.os`/`image.release` under different
+  casing is compared case-insensitively (§4.5), so `Ubuntu:noble` and `ubuntu:noble` do not cause
+  drift.
+
+---
+
+
 ## 5. Reconciliation (`internal/plan`)
 
 ### 5.1 Resolved source in create/rebuild payloads
@@ -360,8 +445,10 @@ Go-side in `ValidatePostMerge`. `#ImageRef` is unchanged — the remote form is 
 ## 7. Locked Behavioral Rules
 
 ### 7.1 Local references never fetch
-`#Fingerprint` and `#LocalAlias` references are local-only, always. A miss fails at apply with LXD's
-`image not found` → exit 4 (unchanged).
+`#Fingerprint`, `#LocalAlias` and `#ProviderLocalImageRef` (`local:…`) references are local-only,
+always. A miss fails at apply with LXD's `image not found` → exit 4 (unchanged). The `local:`
+prefix is stripped before building the instance source, and `local` is a reserved `image_remotes`
+name.
 
 ### 7.2 URL validation & canonicalization (`ValidatePostMerge`, exit 3)
 Each `image_remotes` value must parse via `url.Parse` with scheme `https` (or `http` only when the

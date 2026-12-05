@@ -1,0 +1,28 @@
+schema: lxm/config/v2
+include:
+  - _base.yaml
+name: speaker-01
+status: present
+state: running
+image: ubuntu:22.04
+groups: [fabric, speaker]
+sudo: false
+inject_ssh_keys: false
+
+# Speaker: one iBGP session to the reflector, originating its own loopback.
+routing:
+  daemon: frr
+  role: speaker
+  local_as: 65000
+  router_id: 10.81.0.3
+  peers:
+    - address: 10.80.0.2
+      remote_as: 65000
+      role: reflector
+  originate:
+    - 10.255.0.2/32
+
+networks:
+  - name: eth0
+    ipv4: 10.81.0.3
+    parent: compute

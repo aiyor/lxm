@@ -1341,3 +1341,142 @@ func TestReconciler_Compute_ProviderAwareDefaultBridge(t *testing.T) {
 		}
 	}
 }
+
+// TestReconciler_Compute_AdoptionUserAbsent covers issue #33 finding 1: a
+// manifest that omits user: must not force the default onto an adopted
+// instance whose live user.lxm.user is unset, so adoption reaches a clean noop.
+func TestReconciler_Compute_AdoptionUserAbsent(t *testing.T) {
+	rec := plan.NewReconciler()
+
+	conf := &config.Config{
+		Name:       "frr-r1",
+		Image:      "Ubuntu:noble",
+		User:       "ubuntu", // materialized default
+		UserAbsent: true,     // ...but the manifest did not declare user:
+		Networks: []config.NetworkConfig{
+			{Name: "eth0", IPv4: "10.30.16.1", Parent: "fab0"},
+		},
+	}
+
+	live := map[string]*plan.InstanceSnapshot{
+		"frr-r1": {
+			Name:   "frr-r1",
+			Status: "Running",
+			Config: map[string]string{
+				// Adopted container: daemon-derived image identity, no lxm user.
+				"image.os":      "Ubuntu",
+				"image.release": "noble",
+			},
+			Devices: map[string]map[string]string{
+				"eth0": {"type": "nic", "nictype": "bridged", "parent": "fab0", "ipv4.address": "10.30.16.1"},
+			},
+		},
+	}
+
+	p, err := rec.Compute(conf, live, nil, nil, config.BuiltinImageRemotes(), false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(p.Steps) != 1 {
+		t.Fatalf("expected 1 step, got %d", len(p.Steps))
+	}
+	if p.Steps[0].Action != "noop" {
+		t.Fatalf("adopted instance should be a noop, got action %q with diffs %+v", p.Steps[0].Action, p.Steps[0].Diff)
+	}
+	for _, d := range p.Steps[0].Diff {
+		if d.Field == "user" {
+			t.Errorf("absent user: must not produce a user diff, got %+v", d)
+		}
+	}
+}
+
+// TestReconciler_Compute_ExplicitUserStillDiffs guards the other half of the
+// adoption rule: an explicitly declared user: still reconciles.
+func TestReconciler_Compute_ExplicitUserStillDiffs(t *testing.T) {
+	rec := plan.NewReconciler()
+
+	conf := &config.Config{
+		Name:  "box1",
+		Image: "ubuntu:24.04",
+		User:  "devuser", // UserAbsent=false: explicitly declared
+	}
+
+	live := map[string]*plan.InstanceSnapshot{
+		"box1": {
+			Name:   "box1",
+			Status: "Running",
+			Config: map[string]string{
+				"image.os":      "ubuntu",
+				"image.release": "24.04",
+				"user.lxm.user": "olduser",
+			},
+		},
+	}
+
+	p, err := rec.Compute(conf, live, nil, nil, config.BuiltinImageRemotes(), false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if p.Steps[0].Action != "update" {
+		t.Fatalf("expected update, got %q", p.Steps[0].Action)
+	}
+	found := false
+	for _, d := range p.Steps[0].Diff {
+		if d.Field == "user" && d.Old == "olduser" && d.New == "devuser" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected user diff olduser -> devuser, got %+v", p.Steps[0].Diff)
+	}
+	if p.Steps[0].InstancePut == nil || p.Steps[0].InstancePut.Config["user.lxm.user"] != "devuser" {
+		t.Errorf("expected user.lxm.user=devuser in update payload")
+	}
+}
+
+// TestReconciler_ProviderLocalImage covers issue #21: a local: reference is
+// never planned as a fetch and resolves to a plain fingerprint/alias source.
+func TestReconciler_ProviderLocalImage(t *testing.T) {
+	rec := plan.NewReconciler()
+
+	t.Run("fingerprint form", func(t *testing.T) {
+		conf := &config.Config{
+			Name:  "offline-box",
+			Image: "local:afa7339f0b6f",
+			User:  "ubuntu",
+		}
+		p, err := rec.Compute(conf, nil, nil, nil, config.BuiltinImageRemotes(), false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(p.Steps) != 1 || p.Steps[0].Action != "create" {
+			t.Fatalf("expected one create step, got %+v", p.Steps)
+		}
+		if len(p.Steps[0].ImageOps) != 0 {
+			t.Errorf("provider-local reference must never plan a fetch, got %+v", p.Steps[0].ImageOps)
+		}
+		src := p.Steps[0].InstancesPost.Source
+		if src.Fingerprint != "afa7339f0b6f" || src.Alias != "" || src.Server != "" {
+			t.Errorf("unexpected source for local: fingerprint: %+v", src)
+		}
+	})
+
+	t.Run("alias form", func(t *testing.T) {
+		conf := &config.Config{
+			Name:  "offline-alias",
+			Image: "local:lab/ubuntu-24.04",
+			User:  "ubuntu",
+		}
+		p, err := rec.Compute(conf, nil, nil, nil, config.BuiltinImageRemotes(), false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(p.Steps[0].ImageOps) != 0 {
+			t.Errorf("provider-local alias must never plan a fetch, got %+v", p.Steps[0].ImageOps)
+		}
+		src := p.Steps[0].InstancesPost.Source
+		if src.Alias != "lab/ubuntu-24.04" || src.Fingerprint != "" {
+			t.Errorf("unexpected source for local: alias: %+v", src)
+		}
+	})
+}

@@ -411,6 +411,9 @@ type NetworkStep struct {
     ACLPut    *api.NetworkACLPut
     NetPost   *api.NetworksPost
     NetPut    *api.NetworkPut
+    StageMembers []string          // create_vswitch, clustered bridge: members staged pending (§8.6)
+    ClusterWide  map[string]string // create_vswitch, clustered bridge: config committed targetless (§8.6)
+    MemberConfig map[string]string // member-specific staging subset (empty for today's fields, §8.6)
 }
 ```
 
@@ -472,6 +475,113 @@ rules match the pre-NAT source and R2/R4/R5 hold unchanged. The guarantee theref
 on LXD 6.9 at implementation time. Operators whose host-side policy keys on real source IPs must
 account for the gateway source address seen by destination guests. No `nat` default change or
 compiler revision was required.
+
+### 8.6 Clustered network staging (issues #20, #23)
+
+On an Incus/LXD **cluster** a managed bridge cannot be created by a single API call that carries
+the cluster-wide configuration. The network object is created in two phases, and the daemon
+**rejects cluster-wide keys — and every `user.*` key — in a member-targeted (`--target <member>`)
+request** (issue #20):
+
+```
+Error: Config key "user.lxm.managed" may not be used as member-specific key
+```
+
+The verified Incus sequence for a clustered bridge (issue #20) is:
+
+```bash
+# Phase 1 — stage a pending definition on EVERY member (no cluster-wide keys).
+for member in node1 node2 node3; do
+  incus network create vmbr0 --type=bridge --target "$member"
+done
+
+# Phase 2 — commit the cluster-wide config ONCE, targetless.
+incus network create vmbr0 --type=bridge \
+  bridge.driver=openvswitch \
+  ipv4.address=10.30.30.1/24 ipv4.nat=false ipv6.address=none \
+  dns.domain=lxd user.lxm.managed=true
+```
+
+The phase-1 request carries only the member-specific config subset; for lxm's current `vswitches:`
+field set that subset is **empty**, so the staged request is just name/type/description plus an
+empty config map. The phase-2 request carries the **full** config.
+
+**Key classification.** `provider.SplitStagedNetworkConfig` (`internal/provider/net_stage.go`)
+classifies keys by namespace; the classification encodes the daemon contract directly and never
+matches on error text.
+
+| Key namespace | Class | Notes |
+| :-- | :-- | :-- |
+| `bridge.*` — `bridge.driver`, `bridge.mtu`, … | **cluster-wide** | lxm's model: a vswitch is configured identically on every member |
+| `ipv4.*` — `ipv4.address`, `ipv4.nat`, `ipv4.dhcp` | **cluster-wide** | verified issue #20 |
+| `ipv6.*` — `ipv6.address` | **cluster-wide** | |
+| `dns.*` — `dns.domain`, `dns.nameservers` | **cluster-wide** | |
+| `security.*` — `security.acls`, `security.acls.default.*.action` | **cluster-wide** | |
+| `user.*` — `user.lxm.managed`, every other `user.*` key | **cluster-wide only** | illegal in a member-targeted request (issue #20) |
+| anything else | **member-specific** | reserved for future per-member overrides; today's field set emits none |
+
+**What lxm does.**
+
+1. **Phase 1 — stage per member** (`CreateNetwork` on a clustered provider, `type != "ovn"`):
+   list cluster members, skip members that already host the network (probe first), and target a
+   pending create at each remaining member with name/type/description and the member-specific
+   config subset only. Idempotent: if a concurrent apply stages the network between the probe and
+   the create, the create failure is re-checked against live member state and accepted; no
+   error-text matching.
+2. **Phase 2 — commit cluster-wide**: one targetless create with the full config finalizes the
+   network on every member; `lxm` then polls until the daemon status leaves `Pending` (§8.3
+   timeout behavior).
+3. **Single node** — one targetless create with the full config; no staging.
+4. **OVN exemption** — OVN networks are daemon-wide logical switches and are created with a single
+   call; no per-member staging, no staging surface.
+
+Failures are precise and attributed: a staging error names both the network and the member
+(`failed to stage network "<net>" on cluster member "<member>": …`), and a staging failure aborts
+before the global commit.
+
+**Plan surface.** `create_vswitch` steps carry the two phases additively (`lxm/plan/v1`, issue
+#23). Text output:
+
+```
+Network: 1 step(s)
+  create_vswitch vmbr0
+      stage on node1, node2, node3 (pending, member-specific config)
+      commit cluster-wide: bridge.driver=openvswitch dns.domain=lxd ipv4.address=10.30.30.1/24 ipv4.dhcp=true ipv4.nat=false ipv6.address=none user.lxm.managed=true
+```
+
+JSON envelope (`plan`):
+
+```json
+{
+  "kind": "create_vswitch",
+  "name": "vmbr0",
+  "stage_members": ["node1", "node2", "node3"],
+  "commit_config": {
+    "bridge.driver": "openvswitch",
+    "ipv4.address": "10.30.30.1/24",
+    "user.lxm.managed": "true"
+  }
+}
+```
+
+| Field | Populated when | Meaning |
+| :-- | :-- | :-- |
+| `stage_members` | clustered provider, bridge `create_vswitch` | sorted member names receiving the pending phase-1 request |
+| `commit_config` | clustered provider, bridge `create_vswitch` | cluster-wide config sent by the phase-2 targetless create |
+| `member_config` | only when the member-specific subset is non-empty | config sent per member in phase 1; **omitted today** |
+
+The fields are populated **only for `create_vswitch` steps**: `update_vswitch` mutates an existing
+network (already cluster-wide), and OVN creates have no staging phase. They are omitted entirely on
+a single node. Cluster discovery is advisory and lazy: `plan` probes `IsClustered` /
+`GetClusterMembers` only when a bridge creation is pending; if either probe fails the plan proceeds
+as a single-node plan (no staging lines) rather than failing — a cluster-discovery hiccup must never
+block a plan.
+
+Per-member overrides are **not expressible** in the manifest today. If they are added, their keys
+will classify as member-specific and appear in `member_config` without changing the two-phase
+protocol. The issue #20 Incus sequence is verified by the reporter; lxm's implementation is covered
+by unit tests against an in-memory daemon that reproduces the member-specific rejection (no live
+cluster is available in CI).
 
 ## 9. Conntrack lifecycle after policy tightening
 
@@ -571,6 +681,9 @@ false`); G8 decomposition golden (`10.0.0.0/8 \ 10.50.0.0/24` → 16 disjoint pr
 property that no reject overlaps any G1/G3/G4 destination; internal-set canonicalization;
 reconciler matrix (create/update/adopt/unmanage/detach, immutable refusal, foreign-ACL refusal,
 order-insensitive `security.acls`, `Tightened` on narrowing only, orphaned-ACL annotation);
+clustered two-phase staging (key-classification split, per-member staging excludes every
+cluster-wide/`user.*` key — enforced by a mock reproducing the Incus member-specific rejection —
+plan surface, OVN exemption, discovery-failure tolerance);
 executor ordering/phase-abort/`network_results`; host-access/ingress-grant compiler golden rules;
 `ingress_allow` canonicalization/validation matrix; ACL rule-level plan diffs and
 create/update/remove idempotency; CLI end-to-end envelope `network_steps`/`network_results`

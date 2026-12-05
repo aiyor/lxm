@@ -2649,3 +2649,170 @@ mounts:
 		t.Errorf("expected mount shift false, got %+v", conf.Mounts[0])
 	}
 }
+
+// TestLoadConfig_UserAbsentPresence covers issue #33 finding 1: presence of
+// user: is recorded before the ubuntu default is materialized, so plan can tell
+// "omitted" (leave the live value) from "explicitly ubuntu".
+func TestLoadConfig_UserAbsentPresence(t *testing.T) {
+	t.Run("omitted user is marked absent", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "app.yaml")
+		if err := os.WriteFile(path, []byte("schema: lxm/config/v2\nname: app\nimage: ubuntu:24.04\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		conf, err := LoadConfig(path)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !conf.UserAbsent {
+			t.Errorf("expected UserAbsent=true for a manifest without user:")
+		}
+		if conf.User != "ubuntu" {
+			t.Errorf("expected ubuntu default for creation, got %q", conf.User)
+		}
+	})
+
+	t.Run("explicit user is not absent", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "app.yaml")
+		if err := os.WriteFile(path, []byte("schema: lxm/config/v2\nname: app\nimage: ubuntu:24.04\nuser: deploy\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		conf, err := LoadConfig(path)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if conf.UserAbsent {
+			t.Errorf("expected UserAbsent=false for an explicit user:")
+		}
+		if conf.User != "deploy" {
+			t.Errorf("expected user deploy, got %q", conf.User)
+		}
+	})
+
+	t.Run("user inherited from a base is not absent", func(t *testing.T) {
+		dir := t.TempDir()
+		basePath := filepath.Join(dir, "_base.yaml")
+		if err := os.WriteFile(basePath, []byte("schema: lxm/config/v2\nbase: true\nuser: inherited\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		leafPath := filepath.Join(dir, "app.yaml")
+		if err := os.WriteFile(leafPath, []byte("schema: lxm/config/v2\nname: app\nimage: ubuntu:24.04\ninclude:\n  - _base.yaml\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		conf, err := LoadConfig(leafPath)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if conf.UserAbsent {
+			t.Errorf("expected an inherited user: to count as declared")
+		}
+		if conf.User != "inherited" {
+			t.Errorf("expected inherited user, got %q", conf.User)
+		}
+	})
+}
+
+// TestValidateConfig_BaseManifestHints covers the issue #24 discoverability
+// improvements: a network-only manifest fails with an actionable base hint.
+func TestValidateConfig_BaseManifestHints(t *testing.T) {
+	conf := &Config{
+		Name: "lab-ovs",
+		VSwitches: []VSwitchConfig{{
+			Name: "ovslab0",
+			Type: "bridge",
+			IPv4: "10.30.30.1/24",
+		}},
+	}
+	err := conf.Validate(t.TempDir())
+	if err == nil {
+		t.Fatal("expected an error for an instance manifest without image")
+	}
+	if !strings.Contains(err.Error(), "base: true") {
+		t.Errorf("expected the error to hint at base: true, got: %v", err)
+	}
+}
+
+// TestLoadConfig_NewFeatureBlocks proves the v2 schema accepts and validates the
+// additive feature blocks introduced for issues #26/#27–#32/#21.
+func TestLoadConfig_NewFeatureBlocks(t *testing.T) {
+	dir := t.TempDir()
+	basePath := filepath.Join(dir, "_base.yaml")
+	base := `schema: lxm/config/v2
+base: true
+vswitches:
+  - name: ovslab0
+    type: bridge
+    driver: openvswitch
+    ipv4: 10.30.30.1/24
+routing:
+  daemon: frr
+  role: speaker
+  local_as: 65001
+  router_id: 10.30.4.11
+  peers:
+    - address: 10.30.4.1
+      remote_as: 65000
+      role: reflector
+  originate:
+    - 10.30.16.0/20
+assertions:
+  - name: pod-b-reachable
+    from: r1
+    to: 10.30.32.1
+  - name: rr-prefixes
+    from: r1
+    peer: 10.30.4.1
+    min_prefixes: 1
+`
+	if err := os.WriteFile(basePath, []byte(base), 0644); err != nil {
+		t.Fatal(err)
+	}
+	leafPath := filepath.Join(dir, "r1.yaml")
+	if err := os.WriteFile(leafPath, []byte("schema: lxm/config/v2\nname: r1\nimage: local:afa7339f0b6f\ninclude:\n  - _base.yaml\nnetworks:\n  - {name: eth0, ipv4: 10.30.4.11, parent: fab0}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	conf, err := LoadConfig(leafPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if err := conf.Validate(dir); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	if conf.Routing == nil || conf.Routing.LocalAS != 65001 {
+		t.Errorf("routing block not parsed: %+v", conf.Routing)
+	}
+	if len(conf.Assertions) != 2 {
+		t.Fatalf("expected 2 assertions, got %d", len(conf.Assertions))
+	}
+	if conf.Assertions[0].Type != AssertionReachability {
+		t.Errorf("expected inferred reachability type, got %q", conf.Assertions[0].Type)
+	}
+	if conf.Assertions[1].Type != AssertionBGPPeer {
+		t.Errorf("expected inferred bgp-peer type, got %q", conf.Assertions[1].Type)
+	}
+	if !IsProviderLocalImage(conf.Image) {
+		t.Errorf("expected provider-local image form to be recognised, got %q", conf.Image)
+	}
+}
+
+// TestCollectOvs_OwnershipInvariant covers the #26 rule: a bridge may be
+// Incus-managed or lxm-managed, never both.
+func TestCollectOvs_OwnershipInvariant(t *testing.T) {
+	incusManaged := &Config{
+		Name:       "a",
+		ConfigFile: "a.yaml",
+		VSwitches:  []VSwitchConfig{{Name: "ovslab0", Type: "bridge", Driver: "openvswitch", IPv4: "10.30.30.1/24"}},
+	}
+	lxmManaged := &Config{
+		Name:       "b",
+		ConfigFile: "b.yaml",
+		Ovs:        &OvsConfig{Bridges: []OvsBridge{{Name: "ovslab0"}}},
+	}
+	if _, err := CollectOvs([]*Config{incusManaged, lxmManaged}); err == nil {
+		t.Fatal("expected an ownership conflict error")
+	} else if !strings.Contains(err.Error(), "exactly one owner") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}

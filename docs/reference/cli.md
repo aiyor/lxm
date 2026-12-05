@@ -16,9 +16,11 @@ lxm
 ├── diff        Show Plan scoped to a single container
 ├── disk        Manage storage disks and custom volumes (gc)
 ├── doctor      Run fleet and host diagnostic checks (socket, extensions, OVN probes)
+├── image       Inspect and seed the provider's local image store (list, import)
 ├── include     Add an include directive to all configs in a directory
 ├── init        Scaffold a new fleet directory with base config and template manifests
 ├── list        List fleet inventory (managed containers and live state)
+├── ovs         Inspect raw Open vSwitch state owned by lxm (plan, status)
 ├── plan        Compute and print the reconciliation Plan without mutating live state
 ├── remote      Manage Incus and LXD remote endpoints and trust authentication (add, list, remove, ...)
 ├── rollback    Restore an instance to a previous snapshot
@@ -28,6 +30,7 @@ lxm
 ├── snapshot    Manage instance snapshots (create, list, delete, gc)
 ├── ssh         Open an SSH session to a container (hardened host-key verification)
 ├── status      Show cloud-init, network, recipe, and snapshot status for a container
+├── verify      Run declared data-plane assertions against the live fleet
 └── vswitch     Manage virtual switches and network ACLs (gc)
 ```
 
@@ -91,16 +94,20 @@ Usage:
 | `--no-start` | Do not start stopped containers after apply |
 | `--prune` | Garbage-collect orphaned managed containers (deletes containers with `user.lxm.managed=true` missing from target dir) |
 | `--rename-to string` | Rename container (single-file target only) |
+| `-y, --yes` | Approve the plan without the interactive confirmation gate (destructive plans only) |
+| `--auto-approve` | Approve the plan without the interactive confirmation gate (alias of `--yes`) |
 
 **Arguments:** exactly one — a manifest file or a directory of manifests.
 
-**Exit codes:** `0` success · `1` internal · `2` `--prune` on a single file, `--rename-to` on a directory · `3` config load/validation error · `4` LXD error (including ETag conflicts) · `5` target not found or selector matches nothing · `6` recipe execution failed · `7` wait timeout.
+**Exit codes:** `0` success · `1` internal or a cancelled confirmation prompt · `2` `--prune` on a single file, `--rename-to` on a directory · `3` config load/validation error · `4` LXD error (including ETag conflicts) or raw-OVS transport failure · `5` target not found or selector matches nothing · `6` recipe execution failed · `7` wait timeout · `8` a declared data-plane assertion failed after the mutation succeeded.
 
 **Notes:**
 
 * `--prune` is only allowed on directory targets; on a single file it exits `2`. See [Prune scope](#prune-scope-rules).
 * `--rename-to` is only allowed on single-file targets; on a directory it exits `2`.
-* `apply` prints the same plan summary shape as `plan` while it works, then applies the plan.
+* `apply` prints the same plan summary shape as `plan` while it works, then applies the plan. Raw-OVS steps (`ovs:`) execute before the network/instance phases; network staging runs inside the daemon phase; recipes/targeted waits run per instance as before.
+* If the manifests declare `assertions:`, the live data-plane probes run after the fleet converges and are printed as `Data-plane checks:`. A failed `severity: error` check exits `8` (`ASSERTION_FAILED`) but does **not** roll back the applied changes — re-run `lxm verify` after fixing the topology/config.
+* Before executing a plan that deletes or recreates objects, `apply` asks for confirmation on stderr: `Plan will delete 2 object(s). Apply this plan? [y/N]: `. Only `y`/`yes` (case-insensitive) proceeds; anything else — including just Enter or EOF — cancels with exit `1` before any object is touched. The prompt only appears when stdin is an interactive terminal, so pipelines never block. It is also skipped when `--dry-run` or `--format json` is in effect, and pre-approved with `--yes`/`-y`, `--auto-approve`, or `LXM_AUTO_APPROVE=1`.
 
 Example (text):
 
@@ -603,7 +610,13 @@ Usage:
 
 **Exit codes:** `0` success (warnings do not change the exit code) · `2` invalid `--format` · `4` Provider socket unreachable when `--skip-remote` is not set.
 
-**Notes:** checks provider socket reachability, `network_acl` and `network_ovn` capability probes (with non-destructive throwaway probes to verify OVN and bridge ACL health when an IPv4 uplink bridge is present), group membership (`lxd`/`incus-admin`), kernel idmapped-mount support, KVM hardware virtualization (`/dev/kvm`), and flags un-migrated manifests. See [Diagnosing with doctor](../howto/diagnose-with-doctor.md).
+**Notes:** checks provider socket reachability, the `network_acl` and `network_ovn` extensions (plus live, non-destructive throwaway probes for bridge ACL support and, only when a chassis is detected, OVN health), group membership (`lxd`/`incus-admin`), kernel idmapped-mount support, KVM hardware virtualization (`/dev/kvm`), and flags un-migrated manifests.
+
+OVN support is reported as `[INFO] provider reports OVN support (compiled in; does not mean OVN is running)` — the extension proves the daemon was built with OVN, not that a chassis exists. The functional OVN probe only runs when there is positive chassis evidence (a live network of type `ovn`, or an active local `ovn-controller` when the provider is local) and an IPv4-bearing uplink bridge; otherwise doctor prints `[SKIP] provider OVN chassis capability (OVN not installed or no chassis detected)` and creates nothing.
+
+KVM access is classified three ways: `[OK] KVM hardware virtualization (/dev/kvm accessible)`, `[WARN] KVM hardware virtualization (/dev/kvm missing)` (the module is not loaded or VT-x/AMD-V is disabled), or `[WARN] KVM hardware virtualization (permission denied)` (the device exists but your user cannot open it — add yourself to the `kvm` group).
+
+See [Diagnosing with doctor](../howto/diagnose-with-doctor.md).
 
 Example (text):
 
@@ -613,11 +626,12 @@ Running lxm doctor diagnostic checks...
 [OK] LXD socket reachable
 [OK] provider network_acl extension
 [OK] bridge network ACL capability (probe create/delete)
-[OK] provider network_ovn extension
-[OK] provider OVN network capability (probe create/delete)
+[INFO] provider reports OVN support (compiled in; does not mean OVN is running)
+[SKIP] provider OVN chassis capability (OVN not installed or no chassis detected)
 [OK] lxd group membership
 [OK] Kernel idmapped mounts support
-[OK] KVM hardware virtualization (/dev/kvm accessible)
+[WARN] KVM hardware virtualization (permission denied)
+Warning: /dev/kvm is present but not accessible — add your user to the kvm group: sudo usermod -aG kvm $USER (then log in again)
 ```
 
 ---
@@ -680,6 +694,100 @@ Example (bash):
 ```bash
 source <(lxm completion bash)
 ```
+
+---
+
+## `lxm image`
+
+Inspect the managed provider's own image store and seed it from a simplestreams remote. Images listed here are usable offline as `image: local:<fingerprint-or-alias>` ([Image references](manifest.md#image)).
+
+```
+Usage:
+  lxm image [flags]
+  lxm image [command]
+
+Available Commands:
+  import      Pull an image from a simplestreams remote into the provider's local store
+  list        List images present in the provider's local store
+```
+
+### `lxm image list`
+
+```
+Usage:
+  lxm image list [flags]
+```
+
+Lists fingerprint, type, architecture, OS/release and aliases of every image already in the provider's store. Supports `--format json` (`images` array in the envelope).
+
+### `lxm image import`
+
+```
+Usage:
+  lxm image import <remote:alias> [flags]
+```
+
+| Flag | Description |
+|---|---|
+| `--alias <name>` | Local alias to assign (default `<remote>/<alias>`, plus `/vm` for `--type virtual-machine` — the same canonical name a `remote:alias` fetch would use). |
+| `--type container\|virtual-machine` | Image type to import (default `container`). |
+| `--remote-url <url>` | Override the simplestreams remote URL (default: the built-in remote named by `<remote>`). |
+
+The image is pulled once by the daemon into the provider's local store; after that the cluster needs no route to the image server. `--dry-run` prints the import that would happen without pulling. Exit codes: `0` success · `3` non-remote/unknown remote · `4` pull failure.
+
+---
+
+## `lxm verify`
+
+Run the declared routing/topology checks and live data-plane assertions without mutating anything ([Verifying the Data Plane](../howto/verify-data-plane.md), [`ROUTING-SPEC.md`](https://github.com/aiyor/lxm/blob/main/ROUTING-SPEC.md)).
+
+```
+Usage:
+  lxm verify <file|dir> [flags]
+```
+
+| Flag | Description |
+|---|---|
+| `--static-only` | Evaluate only the manifest-analysable topology checks (no daemon probes). |
+| `--skip-static` | Run only the declared live assertions. |
+
+Static checks run first and are advisory (`WARN`). Live probes execute inside the declared instances through the provider exec API: ICMP/TCP reachability, DF payload probes for path MTU, and FRR `vtysh` inspection (peer state and prefix counts, origination, RIB failure, path diversity). A probe that cannot run (missing `vtysh`/`ping`) reports `SKIP` with the reason — never a pass.
+
+**Exit codes:** `0` all error-severity checks pass (warnings/skips allowed) · `8` (`ASSERTION_FAILED`) at least one `severity: error` assertion drifts · `3` config error · `4` provider error.
+
+---
+
+## `lxm ovs`
+
+Inspect raw Open vSwitch state declared under the fleet-scoped `ovs:` block ([Managing Raw OVS](../howto/manage-raw-ovs.md), [`OVS-SPEC.md`](https://github.com/aiyor/lxm/blob/main/OVS-SPEC.md)). Apply happens through `lxm apply`; these subcommands are read-only.
+
+```
+Usage:
+  lxm ovs [flags]
+  lxm ovs [command]
+
+Available Commands:
+  plan        Compute the raw-OVS reconciliation plan without applying it
+  status      Report OVS version, datapath capabilities and bridge ownership
+```
+
+### `lxm ovs plan`
+
+```
+Usage:
+  lxm ovs plan <file|dir> [flags]
+```
+
+Unions the manifests' `ovs:` blocks, observes live OVS state over the declared transport (`local` or `ssh://…` per `ovs.hosts`) and prints bridges, flows, L3 ports, mirrors, QoS and telemetry steps. Flow steps reconcile by declared `id` → lxm-owned cookie; foreign flows are reported and never touched. Supports `--format json` (`plan.ovs_steps`).
+
+### `lxm ovs status`
+
+```
+Usage:
+  lxm ovs status [flags]
+```
+
+Probes each OVS host and reports daemon/datapath version, conntrack support and per-bridge ownership (`lxm-managed` when the lxm marker is present, `unmanaged` otherwise — OVS alone cannot tell whether Incus owns a bridge). **Flags:** `--hosts NAME=TARGET` (repeatable; `TARGET` is `local` or `ssh://[user@]host[:port]`).
 
 ---
 

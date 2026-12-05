@@ -1,0 +1,68 @@
+schema: lxm/config/v2
+base: true
+user: ubuntu
+
+# Raw Open vSwitch state owned outright by lxm (OVS-SPEC, issue #26).
+#
+# Ownership invariant: the bridge below is lxm-managed and MUST NOT also be
+# declared under vswitches[] with driver: openvswitch. lxm marks the bridge it
+# creates with other-config:lxm-managed=true and only ever deletes flows in its
+# own cookie range; any other flow is reported and left untouched.
+ovs:
+  cookie_prefix: "0x6c78"
+  hosts:
+    lab: local # or: ssh://ops@ovs-lab.example:22
+
+  bridges:
+    - name: lxm-lab0
+      member: lab
+      fail_mode: secure
+      datapath_id: "00000000000000a1"
+
+      # OpenFlow rules reconcile by id -> cookie; an action change is an
+      # update, not add+delete.
+      flows:
+        - id: drop-icmp
+          priority: 100
+          match: { icmp: true }
+          actions: [ drop ]
+        - id: deny-ssh
+          priority: 95
+          match: { ip_proto: 6, tcp_dst: 22 }
+          actions: [ drop ]
+        - id: default-normal
+          priority: 10
+          match: {}
+          actions: [ normal ]
+
+      # Internal ports become routed host interfaces (L3 over OVS).
+      l3_ports:
+        - name: r1
+          ipv4: 10.90.1.1/24
+          routes:
+            - to: 10.90.2.0/24
+              via: 10.90.1.2
+        - name: r2
+          ipv4: 10.90.2.1/24
+
+      # SPAN: mirror all traffic to r2. The output port must be attached to
+      # this bridge or be one of the declared l3 ports above.
+      mirrors:
+        - name: span0
+          select_all: true
+          output_port: r2
+
+      # Per-port ingress policing (kbps / kbits).
+      qos:
+        - port: r1
+          ingress_policing_rate: 1000
+          ingress_policing_burst: 100
+
+      # Telemetry exporters (one NetFlow and one sFlow configuration per bridge).
+      netflow:
+        targets: ["10.0.0.5:2055"]
+        active_timeout: 60
+      sflow:
+        targets: ["10.0.0.5:6343"]
+        sampling: 400
+        polling: 60

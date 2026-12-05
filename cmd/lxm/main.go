@@ -31,6 +31,8 @@ var (
 	lastComputedPlan   *plan.Plan
 	lastApplyReport    *apply.ApplyReport
 	lastCommandResults []output.ResultItem
+	lastImageResults   []output.ImageInfo
+	lastOvsResults     []output.OVSResult
 )
 
 type exitError struct {
@@ -63,6 +65,8 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 	lastComputedPlan = nil
 	lastApplyReport = nil
 	lastCommandResults = nil
+	lastImageResults = nil
+	lastOvsResults = nil
 
 	var opts *cmdOptions
 
@@ -168,8 +172,19 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 					"stop":     lastComputedPlan.Summary.Stop,
 					"noop":     lastComputedPlan.Summary.Noop,
 				},
-				Steps:        lastComputedPlan.Steps,
-				NetworkSteps: lastComputedPlan.NetworkSteps,
+				Steps: lastComputedPlan.Steps,
+			}
+			// Optional collections are only emitted when non-empty, so a
+			// no-network / no-OVS / no-check command produces a minimal
+			// envelope instead of explicit nulls.
+			if len(lastComputedPlan.NetworkSteps) > 0 {
+				env.Plan.NetworkSteps = lastComputedPlan.NetworkSteps
+			}
+			if len(lastComputedPlan.OVSSteps) > 0 {
+				env.Plan.OVSSteps = lastComputedPlan.OVSSteps
+			}
+			if len(lastComputedPlan.Checks) > 0 {
+				env.Plan.Checks = lastComputedPlan.Checks
 			}
 		}
 
@@ -198,6 +213,8 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 		if len(lastCommandResults) > 0 {
 			env.Results = append(env.Results, lastCommandResults...)
 		}
+		env.Images = append(env.Images, lastImageResults...)
+		env.OVSResults = append(env.OVSResults, lastOvsResults...)
 
 		if lastComputedPlan != nil && len(lastComputedPlan.Warnings) > 0 {
 			env.Warnings = append(env.Warnings, lastComputedPlan.Warnings...)

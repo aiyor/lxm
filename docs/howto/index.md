@@ -15,10 +15,13 @@ Task-oriented guides for getting a specific job done. Each guide is modular and 
 | Target groups and name patterns | [Targeting with Selectors](fleet-selectors.md) |
 | Garbage-collect orphaned containers | [Pruning Orphans](prune-orphans.md) |
 | Drive lxm from CI/CD and scripts | [Automating in CI](automate-ci.md) |
+| Run on a disconnected cluster | [Running on an airgapped cluster](airgapped-images.md) |
 | Upgrade legacy configs | [Migrating from lxm v1](migrate-v1.md) |
 | Diagnose host and fleet health | [Diagnosing with doctor](diagnose-with-doctor.md) |
 | Get a shell or SSH into a container | [Interactive Shell & SSH](interact-shell-ssh.md) |
 | Run scripts ad hoc | [Running Scripts](run-scripts.md) |
+| Verify routing and data-plane health | [Verifying the Data Plane](verify-data-plane.md) |
+| Manage raw Open vSwitch (OpenFlow, L3, SPAN, QoS) | [Managing Raw OVS](manage-raw-ovs.md) |
 
 **If you want to understand the manifest format first:** read [Authoring Manifests](author-manifests.md) and the [Manifest Reference](../reference/manifest.md).
 

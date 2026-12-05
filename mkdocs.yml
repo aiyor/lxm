@@ -100,6 +100,9 @@ nav:
       - Diagnosing with doctor: howto/diagnose-with-doctor.md
       - Interactive Shell & SSH: howto/interact-shell-ssh.md
       - Running Scripts: howto/run-scripts.md
+      - Running on an Airgapped Cluster: howto/airgapped-images.md
+      - Verifying the Data Plane: howto/verify-data-plane.md
+      - Managing Raw OVS: howto/manage-raw-ovs.md
   - Reference:
       - reference/index.md
       - CLI Reference: reference/cli.md

@@ -1,0 +1,7 @@
+# Airgapped fleet defaults (issue #21). The image store is seeded out of band
+# with `lxm image import`; every leaf references the image provider-locally.
+schema: lxm/config/v2
+base: true
+user: ubuntu
+wait:
+  cloud_init: 10m

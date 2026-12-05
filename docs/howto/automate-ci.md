@@ -56,7 +56,7 @@ The `ok` field is `true` if and only if `exit_code` is `0`, and arrays/maps are 
 
 ## 2. Branch on exit codes
 
-The categorized exit codes (0–7) are the shell contract:
+The categorized exit codes (0–8) are the shell contract:
 
 ```bash
 lxm plan config/ --format json > plan.json
@@ -98,7 +98,7 @@ lxm plan config/ --format json > plan.json
 jq -e '.plan.summary.delete == 0 and .plan.summary.recreate == 0' plan.json > /dev/null \
   || { echo "destructive changes planned; aborting"; exit 1; }
 
-lxm apply config/
+lxm apply config/ --yes
 ```
 
 `apply` also honors the global `--dry-run` flag, which computes the plan and prints the summary without mutating anything — useful as a pipeline smoke test:
@@ -106,6 +106,26 @@ lxm apply config/
 ```bash
 lxm apply config/ --dry-run
 ```
+
+### Pre-approve destructive plans with `--yes`
+
+`apply` asks for confirmation on stderr before executing a plan that deletes or recreates objects:
+
+`Plan will delete 2 object(s) and recreate 1 object(s). Apply this plan? [y/N]: `
+
+Only `y`/`yes` (case-insensitive) proceeds; anything else — including just Enter or EOF — cancels with exit `1` and no object is changed.
+
+This gate is **skipped entirely when stdin is not a terminal**, so every CI job, cron run, and piped command applies without prompting exactly as before. It is also skipped for `--dry-run` and `--format json`, and pre-approved with `--yes`/`-y`, `--auto-approve`, or `LXM_AUTO_APPROVE=1`.
+
+If a job allocates a TTY (for example `ssh -t` from a runner, or `docker run -it`), the prompt would block the job. Pass the approval explicitly instead — `lxm plan && lxm apply --yes` keeps the plan visible in the log and the approval visible on the command line:
+
+```bash
+lxm plan config/ > plan.txt
+cat plan.txt
+lxm apply config/ --yes
+```
+
+`LXM_AUTO_APPROVE=1` is the environment equivalent when you cannot change the command line. Prefer the flag so the approval intent is auditable in the job definition.
 
 ## 5. Make runs deterministic
 
@@ -157,7 +177,7 @@ jobs:
       - name: Apply
         run: |
           export LXM_WAIT_REQUIRED=true
-          lxm apply config/
+          lxm apply config/ --yes
 ```
 
 Adjust the release version to the one you install.
@@ -171,6 +191,7 @@ Adjust the release version to the one you install.
 | Exit `5` on an empty fleet | Selector matched nothing | Treat `5` as "nothing to do" or widen the selector. |
 | Envelope is `null` when a command fails | An exit path did not emit JSON | Check the command wrote to stdout; usage errors from cobra may not emit an envelope. |
 | `retryable: true` on an apply error | ETag drift (external change) | Re-run `plan` then `apply` in the same job. |
+| `apply cancelled; the plan was not executed` (exit `1`) | The destructive-plan prompt was answered with anything but `y`/`yes` (Enter and EOF also cancel) | Re-run and answer `y`, or pass `--yes` / `LXM_AUTO_APPROVE=1` when the plan is intended. |
 
 ## Next steps
 

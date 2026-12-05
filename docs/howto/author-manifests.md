@@ -346,6 +346,32 @@ Network: 4 step(s)
 
 `plan` reads every manifest in the directory, compares it against live LXD state, and prints the summary — without changing anything.
 
+## 10. Adopt existing containers
+
+You can bring hand-created (for example `incus launch`) containers under lxm management by writing a manifest that matches them. `lxm plan` discovers instances it did not create and reports `MANAGED=false` in `lxm list`; a manifest with a matching name adopts the instance instead of creating a second one.
+
+Three rules make adoption reach a clean `0 noop` instead of a permanent diff:
+
+1. **Use the image identity `lxm list` reports.** A container created outside lxm has no recorded manifest reference, so lxm derives its identity from the image properties the daemon stored (`image.os` + `image.release`, falling back to the base-image fingerprint). Put that exact string in the manifest:
+
+   ```console
+   $ lxm list
+   NAME    TYPE       STATUS   MANAGED  GROUPS  IMAGE          IP            PORTS  SOCKETS
+   frr-r1  container  Running  false    -       Ubuntu:noble   10.30.16.1    -      -
+   ```
+
+   ```yaml
+   image: Ubuntu:noble
+   ```
+
+   Using the reference you originally launched with (for example `images:ubuntu/24.04`) plans a spurious `recreate` when the cluster image has no such alias.
+
+2. **Omit `user:` if you do not want to manage it.** A manifest without `user:` keeps whatever the live instance has. The `ubuntu` default applies only when lxm *creates* a new instance. This is what lets an adopted container whose user was never set reach a no-op.
+
+3. **Declare network state you actually want to manage.** lxm can adopt an existing bridge, including one whose addressing was unmanaged (`ipv4.address: none`): declaring `ipv4:` on a bridge that has no subnet updates it in place. Renumbering an already-addressed bridge (`10.30.4.1/24` to `10.30.5.1/24`) is still refused — that is a real renumbering under running instances and belongs in a new vswitch name.
+
+After adopting, `lxm diff` shows the exact remaining differences; when it is empty, `lxm plan` reports `0 noop` and the instance is fully managed.
+
 ## When things go wrong
 
 | Error | Cause | Fix |
@@ -356,6 +382,9 @@ Network: 4 step(s)
 | `unknown top-level key` | A typo or a v1-era field in a v2 manifest | Fix or migrate the field; see [Migrating from lxm v1](migrate-v1.md). |
 | `remove.recipes: "x" matched no recipe` | A `remove` target that does not exist in the merged manifest | Remove the directive or fix the path. |
 | `duplicate mount path` / `duplicate network name` / `published by both instance` | Two mounts/networks share a key, or two manifests publish the same listener | Deduplicate; for ports, change one `listen` or remove the duplicate. |
+| `... image must be specified when status is 'present': this manifest declares fleet-scoped state ...` | Fleet-scoped state (`vswitches:`, `network_policy:`, `ovs:`, `assertions:`) was put in a normal container file | Mark the file `base: true` and `include:` it from container manifests. |
+| A permanent `user` diff on an adopted container | The manifest sets `user:` but the live instance has none (or another user). | Remove `user:` from the manifest to keep the live value, or set it to the value you want. |
+| `vswitch "x": subnet change "10.30.4.1/24" -> "10.30.5.1/24" requires migrating ...` | A real renumbering of an already-addressed bridge. | Declare the new subnet on a new vswitch name and migrate instances. |
 
 ## Next steps
 
