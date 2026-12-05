@@ -328,9 +328,17 @@ func reconcileL3(bridge config.OvsBridge, live *LiveBridge, exists bool, declare
 		created := !onBridge
 		if created {
 			added++
-			commands = append(commands,
-				[]string{"ovs-vsctl", "add-port", bridge.Name, port.Name, "--", "set", "Interface", port.Name, "type=internal"},
-				[]string{"ip", "link", "set", port.Name, "up"})
+			if port.Name == bridge.Name {
+				// The bridge's own local port already exists once the bridge
+				// does (OVS names it after the bridge, type=internal), so a
+				// declaration for it is address-only: `add-port <br> <br>` is
+				// rejected by ovs-vsctl (issue #41). Only bring it up.
+				commands = append(commands, []string{"ip", "link", "set", port.Name, "up"})
+			} else {
+				commands = append(commands,
+					[]string{"ovs-vsctl", "add-port", bridge.Name, port.Name, "--", "set", "Interface", port.Name, "type=internal"},
+					[]string{"ip", "link", "set", port.Name, "up"})
+			}
 		}
 
 		wantAddrs, err := declaredAddresses(port)

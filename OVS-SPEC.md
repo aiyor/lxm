@@ -346,6 +346,7 @@ and addresses of a declared L3 port in a declared address family.
 | declared route missing/different | `ip route replace <to> via <via> dev <port>` (IPv6: `ip -6 route replace …`) |
 | live route on the port not declared | warned/left in place — never deleted |
 | port exists but is not `type=internal` | **hard plan error**: refusing to hijack a foreign port |
+| declared port name equals the bridge name | address/route-only for the bridge's **own local port**: no `add-port` is emitted (OVS creates the local port with the bridge; `add-port <br> <br>` is rejected, issue #41), only `ip link set <br> up` + address/route reconciliation |
 | internal port on a declared lxm bridge not declared | warning `internal port "<port>" on bridge "<bridge>" is not declared; left in place`. The bridge's **own local port** (OVS always creates it with the bridge's name and `type=internal`) is switch infrastructure, not user state, and is excluded — otherwise every lxm-owned bridge would warn on every plan |
 
 Addresses are compared as host CIDRs (`10.90.1.1/24` keeps its host bits); route destinations are

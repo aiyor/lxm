@@ -492,6 +492,68 @@ func TestPlanQoSUndeclaredIsWarned(t *testing.T) {
 	}
 }
 
+// TestPlanLocalPortDeclarationOnNewBridge is the regression test for issue
+// #41: declaring the bridge's own local port as an l3_port must reconcile
+// addresses/routes only. OVS creates that port with the bridge, so emitting
+// `ovs-vsctl add-port <br> <br>` makes apply fail with
+// "cannot create a port named <br> because a bridge named <br> already exists".
+func TestPlanLocalPortDeclarationOnNewBridge(t *testing.T) {
+	t.Parallel()
+	desired := testDesiredConfig(config.OvsBridge{
+		Name:    "ovslab0",
+		L3Ports: []config.OvsL3Port{{Name: "ovslab0", IPv4: "10.90.1.1/24", Routes: []config.OvsL3Route{{To: "0.0.0.0/0", Via: "10.90.1.254"}}}},
+	})
+	steps, err := NewReconciler().Plan(desired, testLiveState())
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	l3 := findStep(steps, "reconcile_l3", "ovslab0")
+	if l3 == nil || !l3.Changed {
+		t.Fatalf("missing changed reconcile_l3 step: %+v", steps)
+	}
+	actions := computeActionMap(t, desired, testLiveState())
+	commands := actions["reconcile_l3"].commands
+	if line := commandContaining(commands, "add-port", "ovslab0", "ovslab0"); line != "" {
+		t.Errorf("local-port declaration must not emit add-port: %q", line)
+	}
+	if line := commandContaining(commands, "ip", "link", "set", "ovslab0", "up"); line == "" {
+		t.Errorf("missing local-port link-up command: %v", commands)
+	}
+	if line := commandContaining(commands, "ip", "addr", "replace", "10.90.1.1/24", "dev", "ovslab0"); line == "" {
+		t.Errorf("missing local-port address command: %v", commands)
+	}
+	if line := commandContaining(commands, "ip", "route", "replace", "0.0.0.0/0", "via", "10.90.1.254", "dev", "ovslab0"); line == "" {
+		t.Errorf("missing local-port route command: %v", commands)
+	}
+	// The bridge must be created before the local port is brought up/configured.
+	if indexOfKind(steps, "create_bridge") >= indexOfKind(steps, "reconcile_l3") {
+		t.Error("create_bridge must execute before reconcile_l3")
+	}
+}
+
+// TestPlanLocalPortDeclarationOnExistingBridge proves the declaration is a
+// no-op when the local port already carries the declared address, and that no
+// add-port is planned on the update path either.
+func TestPlanLocalPortDeclarationOnExistingBridge(t *testing.T) {
+	t.Parallel()
+	live := testLiveBridge("", "ovslab0", true)
+	live.Ports = []string{"ovslab0"}
+	live.PortTypes["ovslab0"] = "internal"
+	live.Addresses["ovslab0"] = []string{"10.90.1.1/24"}
+	live.Routes["ovslab0"] = []LiveRoute{{To: "0.0.0.0/0", Via: "10.90.1.254"}}
+	desired := testDesiredConfig(config.OvsBridge{
+		Name:    "ovslab0",
+		L3Ports: []config.OvsL3Port{{Name: "ovslab0", IPv4: "10.90.1.1/24", Routes: []config.OvsL3Route{{To: "0.0.0.0/0", Via: "10.90.1.254"}}}},
+	})
+	steps, err := NewReconciler().Plan(desired, testBridgeState(live))
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if got := countChanged(steps); got != 0 {
+		t.Fatalf("changed steps = %d, want 0 for an already-reconciled local port: %+v", got, steps)
+	}
+}
+
 func TestPlanNetFlowAndSFlow(t *testing.T) {
 	t.Parallel()
 	live := testLiveBridge("", "ovslab0", true)
