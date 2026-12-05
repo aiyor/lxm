@@ -12,7 +12,7 @@ func statusFixtureResponder(t *testing.T) func(string, []string) (string, string
 	t.Helper()
 	bridgeJSON := ovsdbTableJSON(t, []string{"name", "fail_mode", "datapath_id", "other_config"}, [][]any{
 		{"ovslab0", "secure", "0000000000000001", ovsdbMapValue(t, map[string]string{"lxm-managed": "true"})},
-		{"incusbr0", "", "", ovsdbMapValue(t, map[string]string{})},
+		{"incusbr0", ovsdbStringSet(), ovsdbStringSet(), ovsdbMapValue(t, map[string]string{})},
 	})
 	return func(host string, argv []string) (string, string, error) {
 		if host == "lab" {

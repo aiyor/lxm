@@ -8,11 +8,12 @@ import (
 	"github.com/aiyor/lxm/internal/config"
 )
 
-// TestParseOvsdbTableCanonicalColumnNames guards the bug in issue #38: OVSDB
-// JSON headings are schema column names (underscores), even when --columns was
-// spelled with a hyphen (ovs-vsctl's db-ctl-base normalises '-' to '_' when
-// matching, but list output always emits column->name). Rows must therefore be
-// keyed by the schema spelling at every lookup.
+// TestParseOvsdbTableCanonicalColumnNames guards the row-key invariant behind
+// issue #38: every row is keyed by the OVSDB schema column name, and lookups
+// must use that name. Real ovs-vsctl output already emits schema headings
+// (verified against OVS sources and the issue's live capture); the
+// hyphen-spelled heading is a deliberately fabricated defensive case proving
+// the parser cannot leak a CLI-alias key into a row.
 func TestParseOvsdbTableCanonicalColumnNames(t *testing.T) {
 	t.Parallel()
 
@@ -34,6 +35,11 @@ func TestParseOvsdbTableCanonicalColumnNames(t *testing.T) {
 		// Lookup must use the schema name regardless of the emitted spelling.
 		if got := ovsdbMap(rows[0]["other_config"])["lxm-managed"]; got != "true" {
 			t.Errorf("heading %q: row[other_config] marker = %q, want true (row keys: %v)", heading, got, rows[0])
+		}
+		// The CLI-alias spelling must never become a row key: it is the exact
+		// mistake that made the ownership lookup return nil (issue #38).
+		if _, aliasKey := rows[0]["other-config"]; aliasKey {
+			t.Errorf("heading %q: row was keyed by the CLI alias %q; only schema names are row keys", heading, "other-config")
 		}
 	}
 }
@@ -77,8 +83,10 @@ func bridgeTableFixture(t *testing.T, bridges map[string]map[string]string) stri
 	headings := []string{"name", "fail_mode", "datapath_id", "other_config", "ports", "mirrors", "netflow", "sflow"}
 	rows := make([][]any, 0, len(bridges))
 	for name, cfg := range bridges {
+		// Empty optional scalars are encoded as an empty set by ovs-vsctl,
+		// not as "" (ovsdb_datum_to_json emits ["set", []] for n == 0).
 		rows = append(rows, []any{
-			name, "", "", ovsdbMapValue(t, cfg),
+			name, ovsdbStringSet(), ovsdbStringSet(), ovsdbMapValue(t, cfg),
 			ovsdbUUIDSet(), ovsdbUUIDSet(), ovsdbUUIDSet(), ovsdbUUIDSet(),
 		})
 	}
@@ -94,7 +102,14 @@ func TestFetchStateReadsOwnershipMarker(t *testing.T) {
 		"lxmbr0":  {"lxm-managed": "true"},
 		"handbr0": {},
 	})
-	client := NewClientWithRunner(newTestRunner(ownershipResponder(t, bridgeJSON)), nil)
+	responder := ownershipResponder(t, bridgeJSON)
+	var bridgeArgv string
+	client := NewClientWithRunner(newTestRunner(func(host string, argv []string) (string, string, error) {
+		if hasArgvSuffix(joinArgv(argv), "list Bridge") {
+			bridgeArgv = joinArgv(argv)
+		}
+		return responder(host, argv)
+	}), nil)
 	desired := &config.OvsConfig{
 		CookiePrefix: testPrefix,
 		Bridges: []config.OvsBridge{
@@ -113,6 +128,11 @@ func TestFetchStateReadsOwnershipMarker(t *testing.T) {
 	foreign := state.Bridges[LiveKey("", "handbr0")]
 	if foreign == nil || foreign.Managed {
 		t.Fatalf("handbr0 managed = %v, want false without the marker (state: %+v)", foreign, foreign)
+	}
+	// Read requests use the schema spelling too, matching the row-key
+	// convention (OVS accepts either; this pins the project convention).
+	if !strings.Contains(bridgeArgv, "other_config") || strings.Contains(bridgeArgv, "other-config") {
+		t.Errorf("Bridge read command = %q, want columns requested with the schema spelling other_config", bridgeArgv)
 	}
 }
 

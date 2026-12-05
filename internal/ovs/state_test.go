@@ -58,7 +58,7 @@ func stateFixture(t *testing.T, prefix uint16) map[string]string {
 	bridges := ovsdbTableJSON(t, []string{"name", "fail_mode", "datapath_id", "other_config", "ports", "mirrors", "netflow", "sflow"}, [][]any{
 		{"ovslab0", "secure", "0000000000000001", ovsdbMapValue(t, map[string]string{"lxm-managed": "true"}),
 			ovsdbUUIDSet("u-p1", "u-r1"), ovsdbUUIDSet("u-mirror"), ovsdbUUIDRef("u-netflow"), ovsdbUUIDRef("u-sflow")},
-		{"oldlab0", "", "00000000000000ff", ovsdbMapValue(t, map[string]string{"lxm-managed": "true"}),
+		{"oldlab0", ovsdbStringSet(), "00000000000000ff", ovsdbMapValue(t, map[string]string{"lxm-managed": "true"}),
 			ovsdbUUIDSet(), ovsdbUUIDSet(), ovsdbUUIDSet(), ovsdbUUIDSet()},
 	})
 	ports := ovsdbTableJSON(t, []string{"name", "_uuid"}, [][]any{

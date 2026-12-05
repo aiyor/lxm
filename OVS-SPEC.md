@@ -416,13 +416,18 @@ the plan (exit 4). Additional `ovs.hosts` entries that declare no bridge are pro
 purely to discover lxm-managed bridges no longer declared; their failure never fails a plan.
 
 **Column-name invariant.** `ovs-vsctl --columns` accepts either spelling of a multi-word column —
-`db-ctl-base.c` normalises `-` to `_` when matching — but the JSON **headings are always the OVSDB
-schema spelling**, which is underscore-based (`other_config`, `fail_mode`, `datapath_id`, …).
-`parseOvsdbTable` canonicalises every heading to the schema spelling and every row lookup uses that
-name. Mixing the CLI alias spelling (`other-config`) into a lookup silently returns nil: that is how
-the `other_config:lxm-managed` ownership marker went unread in 1.9.0 (issue #38), leaving owned
-bridges permanently "unmanaged" in plan and status. Regression tests in
-`internal/ovs/ownership_test.go` pin both the parser invariant and the plan/status consequences.
+`db-ctl-base.c` normalises `-` to `_` when matching — but `list` emits each JSON heading as the OVSDB
+**schema column name** (`list_make_table` uses `column->name`; verified in the OVS 1.10/2.5/3.7
+sources and in the issue #38 live 3.7.1 capture). Schema identifiers cannot contain `-` (RFC 7047
+§3), so real headings are underscore-based (`other_config`, `fail_mode`, `datapath_id`, …).
+`parseOvsdbTable` canonicalises every heading to the schema spelling (defensive; a no-op for genuine
+`ovs-vsctl` output) and every row lookup uses that name. Mixing the CLI alias spelling
+(`other-config`) into a lookup silently returns nil: that is how the
+`other_config:lxm-managed` ownership marker went unread in 1.9.0 (issue #38), leaving owned bridges
+permanently "unmanaged" in plan and status. Regression tests in
+`internal/ovs/ownership_test.go` pin the parser/FetchState/plan invariants (including the read
+command's canonical column spelling) and `internal/ovs/status_test.go` pins the `Status` ownership
+consequence.
 
 ### 7.2 Step schema and execution order
 
@@ -605,6 +610,14 @@ note).
 
 The doctor rule: **only the marker distinguishes ownership.** OVS has no notion of Incus; a bridge
 without the marker is reported unmanaged/unknown, never assumed to be either.
+
+**Upgrade note (1.9.1, issue #38).** Before 1.9.1 the marker was unread, so every warning and
+observation gated on `LiveBridge.Managed` was silently suppressed. After upgrading, an already
+reconciled lxm-managed bridge is clean in `plan` (no more `update_bridge` noise), `status` reports
+`lxm-managed`, and the previously suppressed **informational** observations can appear —
+undeclared internal ports, QoS or telemetry on an lxm-owned bridge, and lxm-managed bridges no
+longer declared. All of them are `changed: false`, are never executed by `apply`, and do not change
+the never-delete/foreign-object safety rules (§2.2, §6.3).
 
 ---
 

@@ -336,12 +336,17 @@ type ovsdbRow map[string]any
 
 // canonicalOvsdbColumn maps a JSON heading to the OVSDB schema column name.
 //
-// ovs-vsctl accepts either '-' or '_' in --columns (db-ctl-base.c
-// to_lower_and_underscores treats them equivalently), but its JSON "headings"
-// always use the schema spelling, which is underscore-based (list_make_table
-// emits column->name). Rows are therefore keyed by the schema name, and every
-// lookup uses it — mixing the CLI alias spelling into a lookup silently
-// produces nil (issue #38: the ownership marker was never read).
+// `list` emits each JSON heading as the schema column name (`list_make_table`
+// uses column->name in OVS 1.10–3.7; verified against the v2.5/v3.7 sources and
+// the issue #38 live 3.7.1 capture). OVSDB schema identifiers cannot contain
+// '-' (RFC 7047 §3), so real headings are already underscore-based and this
+// function is a no-op for genuine ovs-vsctl output.
+//
+// It is deliberately kept as the single place where row keys are produced: rows
+// are keyed by canonical schema names and every lookup uses them, so a
+// consumer/producer that ever emits the CLI alias spelling cannot make a
+// lookup silently return nil (the class of bug in issue #38, where the
+// Bridge.other_config ownership marker was read as row["other-config"]).
 func canonicalOvsdbColumn(heading string) string {
 	return strings.ReplaceAll(heading, "-", "_")
 }
