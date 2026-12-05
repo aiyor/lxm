@@ -55,7 +55,7 @@ func ovsdbMapValue(t *testing.T, pairs map[string]string) []any {
 // flow table containing lxm, foreign and cookie-0 flows.
 func stateFixture(t *testing.T, prefix uint16) map[string]string {
 	t.Helper()
-	bridges := ovsdbTableJSON(t, []string{"name", "fail_mode", "datapath_id", "other-config", "ports", "mirrors", "netflow", "sflow"}, [][]any{
+	bridges := ovsdbTableJSON(t, []string{"name", "fail_mode", "datapath_id", "other_config", "ports", "mirrors", "netflow", "sflow"}, [][]any{
 		{"ovslab0", "secure", "0000000000000001", ovsdbMapValue(t, map[string]string{"lxm-managed": "true"}),
 			ovsdbUUIDSet("u-p1", "u-r1"), ovsdbUUIDSet("u-mirror"), ovsdbUUIDRef("u-netflow"), ovsdbUUIDRef("u-sflow")},
 		{"oldlab0", "", "00000000000000ff", ovsdbMapValue(t, map[string]string{"lxm-managed": "true"}),
@@ -187,7 +187,7 @@ func TestFetchStateParsesHostSnapshot(t *testing.T) {
 		t.Fatalf("bridge not observed: %+v", state.Bridges)
 	}
 	if !bridge.Managed {
-		t.Error("managed = false, want true from other-config:lxm-managed")
+		t.Error("managed = false, want true from other_config:lxm-managed")
 	}
 	if bridge.FailMode != "secure" || bridge.DatapathID != "0000000000000001" {
 		t.Errorf("fail_mode/datapath_id = %q/%q", bridge.FailMode, bridge.DatapathID)

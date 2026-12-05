@@ -104,7 +104,7 @@ func (c *Client) hostStatus(ctx context.Context, host string) HostStatus {
 	}
 
 	out, err := c.run(ctx, host, "ovs-vsctl", "--format=json",
-		"--columns=name,fail_mode,datapath_id,other-config", "list", "Bridge")
+		"--columns=name,fail_mode,datapath_id,other_config", "list", "Bridge")
 	if err != nil {
 		status.Warnings = append(status.Warnings, "listing bridges failed: "+err.Error())
 		return status
@@ -119,7 +119,7 @@ func (c *Client) hostStatus(ctx context.Context, host string) HostStatus {
 		if name == "" {
 			continue
 		}
-		managed := ovsdbMap(row["other-config"])["lxm-managed"] == "true"
+		managed := ovsdbMap(row["other_config"])["lxm-managed"] == "true"
 		bridge := BridgeStatus{
 			Name:       name,
 			Ownership:  OwnershipUnmanaged,

@@ -331,8 +331,20 @@ func anyString(value any) string {
 // OVSDB JSON parsing (ovs-vsctl --format=json list <table>)
 // ----------------------------------------------------------------------------
 
-// ovsdbRow is one OVSDB row keyed by column heading.
+// ovsdbRow is one OVSDB row keyed by canonical OVSDB column name.
 type ovsdbRow map[string]any
+
+// canonicalOvsdbColumn maps a JSON heading to the OVSDB schema column name.
+//
+// ovs-vsctl accepts either '-' or '_' in --columns (db-ctl-base.c
+// to_lower_and_underscores treats them equivalently), but its JSON "headings"
+// always use the schema spelling, which is underscore-based (list_make_table
+// emits column->name). Rows are therefore keyed by the schema name, and every
+// lookup uses it — mixing the CLI alias spelling into a lookup silently
+// produces nil (issue #38: the ownership marker was never read).
+func canonicalOvsdbColumn(heading string) string {
+	return strings.ReplaceAll(heading, "-", "_")
+}
 
 type ovsdbTable struct {
 	Data     [][]any  `json:"data"`
@@ -355,7 +367,7 @@ func parseOvsdbTable(out string) ([]ovsdbRow, error) {
 		row := make(ovsdbRow, len(table.Headings))
 		for i, heading := range table.Headings {
 			if i < len(values) {
-				row[heading] = values[i]
+				row[canonicalOvsdbColumn(heading)] = values[i]
 			}
 		}
 		rows = append(rows, row)
@@ -500,7 +512,7 @@ func (c *Client) fetchHostSnapshot(ctx context.Context, host string) (*hostSnaps
 	}
 
 	out, err := c.run(ctx, host, "ovs-vsctl", "--format=json",
-		"--columns=name,fail_mode,datapath_id,other-config,ports,mirrors,netflow,sflow",
+		"--columns=name,fail_mode,datapath_id,other_config,ports,mirrors,netflow,sflow",
 		"list", "Bridge")
 	if err != nil {
 		return nil, err
@@ -623,7 +635,7 @@ func (s *hostSnapshot) liveBridges(host string) []*LiveBridge {
 			Mirrors:     map[string]LiveMirror{},
 			QoS:         map[string]QoSState{},
 		}
-		if other := ovsdbMap(row["other-config"]); other["lxm-managed"] == "true" {
+		if other := ovsdbMap(row["other_config"]); other["lxm-managed"] == "true" {
 			live.Managed = true
 		}
 		for _, uuid := range ovsdbSet(row["ports"]) {

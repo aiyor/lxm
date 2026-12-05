@@ -10,7 +10,7 @@ import (
 // fails the ssh host, proving partial-fleet status handling.
 func statusFixtureResponder(t *testing.T) func(string, []string) (string, string, error) {
 	t.Helper()
-	bridgeJSON := ovsdbTableJSON(t, []string{"name", "fail_mode", "datapath_id", "other-config"}, [][]any{
+	bridgeJSON := ovsdbTableJSON(t, []string{"name", "fail_mode", "datapath_id", "other_config"}, [][]any{
 		{"ovslab0", "secure", "0000000000000001", ovsdbMapValue(t, map[string]string{"lxm-managed": "true"})},
 		{"incusbr0", "", "", ovsdbMapValue(t, map[string]string{})},
 	})

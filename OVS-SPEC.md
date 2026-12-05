@@ -401,7 +401,7 @@ operator-added IPv6 address on a v4-only L3 port is untouched.
 
 | Command | Purpose |
 | :-- | :-- |
-| `ovs-vsctl --format=json --columns=name,fail_mode,datapath_id,other-config,ports,mirrors,netflow,sflow list Bridge` | bridge inventory, ownership marker, attachment references |
+| `ovs-vsctl --format=json --columns=name,fail_mode,datapath_id,other_config,ports,mirrors,netflow,sflow list Bridge` | bridge inventory, ownership marker, attachment references |
 | `ovs-vsctl --format=json --columns=name,_uuid list Port` | port UUID ↔ name |
 | `ovs-vsctl --format=json --columns=name,_uuid,type,ingress_policing_rate,ingress_policing_burst,ofport list Interface` | internal-port classification, QoS, OpenFlow port numbers |
 | `ovs-vsctl --format=json --columns=_uuid,name,select_all,select_src_port,select_dst_port,output_port list Mirror` | attached mirrors |
@@ -414,6 +414,15 @@ operator-added IPv6 address on a v4-only L3 port is untouched.
 Hosts used by declared bridges are **strict**: an unreachable host or a missing `ovs-vsctl` fails
 the plan (exit 4). Additional `ovs.hosts` entries that declare no bridge are probed **best effort**
 purely to discover lxm-managed bridges no longer declared; their failure never fails a plan.
+
+**Column-name invariant.** `ovs-vsctl --columns` accepts either spelling of a multi-word column —
+`db-ctl-base.c` normalises `-` to `_` when matching — but the JSON **headings are always the OVSDB
+schema spelling**, which is underscore-based (`other_config`, `fail_mode`, `datapath_id`, …).
+`parseOvsdbTable` canonicalises every heading to the schema spelling and every row lookup uses that
+name. Mixing the CLI alias spelling (`other-config`) into a lookup silently returns nil: that is how
+the `other_config:lxm-managed` ownership marker went unread in 1.9.0 (issue #38), leaving owned
+bridges permanently "unmanaged" in plan and status. Regression tests in
+`internal/ovs/ownership_test.go` pin both the parser invariant and the plan/status consequences.
 
 ### 7.2 Step schema and execution order
 
