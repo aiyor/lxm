@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.9.1](https://github.com/aiyor/lxm/compare/v1.9.0...v1.9.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* **ovs:** read ownership marker from schema column other_config ([#39](https://github.com/aiyor/lxm/issues/39)) ([a6b813f](https://github.com/aiyor/lxm/commit/a6b813f8a7b658266387c0c3fb26b264f06da06c))
+
 ## [1.9.0](https://github.com/aiyor/lxm/compare/v1.8.0...v1.9.0) (2026-12-05)
 
 
