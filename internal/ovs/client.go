@@ -331,8 +331,25 @@ func anyString(value any) string {
 // OVSDB JSON parsing (ovs-vsctl --format=json list <table>)
 // ----------------------------------------------------------------------------
 
-// ovsdbRow is one OVSDB row keyed by column heading.
+// ovsdbRow is one OVSDB row keyed by canonical OVSDB column name.
 type ovsdbRow map[string]any
+
+// canonicalOvsdbColumn maps a JSON heading to the OVSDB schema column name.
+//
+// `list` emits each JSON heading as the schema column name (`list_make_table`
+// uses column->name in OVS 1.10–3.7; verified against the v2.5/v3.7 sources and
+// the issue #38 live 3.7.1 capture). OVSDB schema identifiers cannot contain
+// '-' (RFC 7047 §3.1), so real headings are already underscore-based and this
+// function is a no-op for genuine ovs-vsctl output.
+//
+// It is deliberately kept as the single place where row keys are produced: rows
+// are keyed by canonical schema names and every lookup uses them, so a
+// consumer/producer that ever emits the CLI alias spelling cannot make a
+// lookup silently return nil (the class of bug in issue #38, where the
+// Bridge.other_config ownership marker was read as row["other-config"]).
+func canonicalOvsdbColumn(heading string) string {
+	return strings.ReplaceAll(heading, "-", "_")
+}
 
 type ovsdbTable struct {
 	Data     [][]any  `json:"data"`
@@ -355,7 +372,7 @@ func parseOvsdbTable(out string) ([]ovsdbRow, error) {
 		row := make(ovsdbRow, len(table.Headings))
 		for i, heading := range table.Headings {
 			if i < len(values) {
-				row[heading] = values[i]
+				row[canonicalOvsdbColumn(heading)] = values[i]
 			}
 		}
 		rows = append(rows, row)
@@ -500,7 +517,7 @@ func (c *Client) fetchHostSnapshot(ctx context.Context, host string) (*hostSnaps
 	}
 
 	out, err := c.run(ctx, host, "ovs-vsctl", "--format=json",
-		"--columns=name,fail_mode,datapath_id,other-config,ports,mirrors,netflow,sflow",
+		"--columns=name,fail_mode,datapath_id,other_config,ports,mirrors,netflow,sflow",
 		"list", "Bridge")
 	if err != nil {
 		return nil, err
@@ -623,7 +640,7 @@ func (s *hostSnapshot) liveBridges(host string) []*LiveBridge {
 			Mirrors:     map[string]LiveMirror{},
 			QoS:         map[string]QoSState{},
 		}
-		if other := ovsdbMap(row["other-config"]); other["lxm-managed"] == "true" {
+		if other := ovsdbMap(row["other_config"]); other["lxm-managed"] == "true" {
 			live.Managed = true
 		}
 		for _, uuid := range ovsdbSet(row["ports"]) {

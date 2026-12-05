@@ -346,11 +346,17 @@ and addresses of a declared L3 port in a declared address family.
 | declared route missing/different | `ip route replace <to> via <via> dev <port>` (IPv6: `ip -6 route replace …`) |
 | live route on the port not declared | warned/left in place — never deleted |
 | port exists but is not `type=internal` | **hard plan error**: refusing to hijack a foreign port |
-| internal port on a declared lxm bridge not declared | warning `internal port "<port>" on bridge "<bridge>" is not declared; left in place` |
+| internal port on a declared lxm bridge not declared | warning `internal port "<port>" on bridge "<bridge>" is not declared; left in place`. The bridge's **own local port** (OVS always creates it with the bridge's name and `type=internal`) is switch infrastructure, not user state, and is excluded — otherwise every lxm-owned bridge would warn on every plan |
 
 Addresses are compared as host CIDRs (`10.90.1.1/24` keeps its host bits); route destinations are
 compared as masked prefixes. Only address families the declaration mentions are reconciled, so an
 operator-added IPv6 address on a v4-only L3 port is untouched.
+
+**VLAN fake bridges.** An OVS *fake bridge* (`ovs-vsctl add-br fake0 <parent> <vlan>`) is a
+user-created Port on the parent bridge with `fake_bridge=true`, not a Bridge row. lxm does not model
+fake bridges, so such a port appears as an undeclared internal port and is reported (warning, left in
+place) under the same rule as any other undeclared port — it is not confused with the bridge's own
+local port. Declare the fake bridge out of band or ignore the warning; lxm never deletes it.
 
 ### 6.5 `mirrors[]` — identity: name
 
@@ -401,7 +407,7 @@ operator-added IPv6 address on a v4-only L3 port is untouched.
 
 | Command | Purpose |
 | :-- | :-- |
-| `ovs-vsctl --format=json --columns=name,fail_mode,datapath_id,other-config,ports,mirrors,netflow,sflow list Bridge` | bridge inventory, ownership marker, attachment references |
+| `ovs-vsctl --format=json --columns=name,fail_mode,datapath_id,other_config,ports,mirrors,netflow,sflow list Bridge` | bridge inventory, ownership marker, attachment references |
 | `ovs-vsctl --format=json --columns=name,_uuid list Port` | port UUID ↔ name |
 | `ovs-vsctl --format=json --columns=name,_uuid,type,ingress_policing_rate,ingress_policing_burst,ofport list Interface` | internal-port classification, QoS, OpenFlow port numbers |
 | `ovs-vsctl --format=json --columns=_uuid,name,select_all,select_src_port,select_dst_port,output_port list Mirror` | attached mirrors |
@@ -414,6 +420,20 @@ operator-added IPv6 address on a v4-only L3 port is untouched.
 Hosts used by declared bridges are **strict**: an unreachable host or a missing `ovs-vsctl` fails
 the plan (exit 4). Additional `ovs.hosts` entries that declare no bridge are probed **best effort**
 purely to discover lxm-managed bridges no longer declared; their failure never fails a plan.
+
+**Column-name invariant.** `ovs-vsctl --columns` accepts either spelling of a multi-word column —
+`db-ctl-base.c` normalises `-` to `_` when matching — but `list` emits each JSON heading as the OVSDB
+**schema column name** (`list_make_table` uses `column->name`; verified in the OVS 1.10/2.5/3.7
+sources and in the issue #38 live 3.7.1 capture). Schema identifiers cannot contain `-` (RFC 7047
+§3.1), so real headings are underscore-based (`other_config`, `fail_mode`, `datapath_id`, …).
+`parseOvsdbTable` canonicalises every heading to the schema spelling (defensive; a no-op for genuine
+`ovs-vsctl` output) and every row lookup uses that name. Mixing the CLI alias spelling
+(`other-config`) into a lookup silently returns nil: that is how the
+`other_config:lxm-managed` ownership marker went unread in 1.9.0 (issue #38), leaving owned bridges
+permanently "unmanaged" in plan and status. Regression tests in
+`internal/ovs/ownership_test.go` pin the parser/FetchState/plan invariants (including the read
+command's canonical column spelling) and `internal/ovs/status_test.go` pins the `Status` ownership
+consequence.
 
 ### 7.2 Step schema and execution order
 
@@ -597,6 +617,18 @@ note).
 The doctor rule: **only the marker distinguishes ownership.** OVS has no notion of Incus; a bridge
 without the marker is reported unmanaged/unknown, never assumed to be either.
 
+**Upgrade note (1.9.1, issue #38).** Before 1.9.1 the marker was unread, so every warning and
+observation gated on `LiveBridge.Managed` was silently suppressed. After upgrading, an already
+reconciled lxm-managed bridge is classified correctly: `plan` no longer emits the spurious
+`update_bridge`, `status` reports `lxm-managed`, and `lxm doctor` reports the lxm-managed bridge
+count per host. Previously suppressed **informational** observations can now appear — undeclared
+internal ports other than the bridge's own local port (including OVS VLAN fake-bridge ports, which
+lxm does not model), QoS or telemetry on an lxm-owned bridge, and lxm-managed bridges no longer
+declared. The observations themselves add no commands and are never
+executed on their own; when the same bridge also has declared drift, the warning is attached to that
+changed step, which executes only the declared change. The never-delete/foreign-object safety rules
+are unchanged (§2.2, §6.3).
+
 ---
 
 ## 11. Security note
@@ -757,9 +789,11 @@ This change was developed on a machine without OVS. The following must be confir
    --no-stats` option position; `ovs-vsctl --id=@m create Mirror … -- add Bridge <b> mirrors @m`;
    multi-target `targets="a:1,b:2"` syntax for NetFlow/sFlow; `agent=<bridge>` on `sFlow`;
    `ingress_policing_burst=0` clearing.
-2. **`--format=json` output shape** from the installed OVS version for each requested column set
-   (the parser is defensive about set/map/UUID encodings but the shape is asserted only from the
-   OVSDB JSON specification, not from a live `ovs-vsctl`).
+2. **`--format=json` output shape** for OVS versions other than 3.7.1. The Bridge/Port/Interface/
+   Mirror/NetFlow/sFlow column sets and heading spelling used by this provider are now confirmed
+   against a live OVS 3.7.1 `ovs-vsctl` (issue #38 capture plus an independent real-daemon run, and
+   OVS 1.10/2.5/3.7 sources); other versions remain source-inspected only, and the parser stays
+   defensive about set/map/UUID encodings.
 3. **OpenFlow port-number resolution**: whether `ovs-ofctl` accepts port names in `in_port=` at all
    (the executor resolves names to `ofport` numbers precisely to avoid depending on it).
 4. **Canonical forms for less-common matches** (`vlan_vid`, `ipv6`, `icmp6`, `ct_state`) — only the
