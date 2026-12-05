@@ -378,9 +378,13 @@ local port. Declare the fake bridge out of band or ignore the warning; lxm never
 
 ### 6.7 `netflow` / `sflow` — one per bridge
 
-* Create: `ovs-vsctl --id=@netflow create NetFlow targets="…" [active_timeout=N] -- set Bridge <b> netflow=@netflow`
-  (sFlow adds `agent=<bridge>` and `sampling`/`polling`). `Bridge.netflow`/`Bridge.sflow` are weak
-  references, so replacing the reference garbage-collects the previous row.
+* Create: `ovs-vsctl --id=@netflow create NetFlow targets=["<host>:<port>", …] [active_timeout=N] -- set Bridge <b> netflow=@netflow`
+  (sFlow adds `agent=<bridge>` and `sampling`/`polling`). Collector targets are the canonical
+  `host:port` form, and the OVS CLI value parser reserves `:` for map key/value separation: the
+  `targets` argument must therefore be a quoted, bracketed set — a bare
+  `targets=10.0.0.5:2055` is rejected with `unexpected ":" parsing set of 1 or more strings`
+  (issue #41). `Bridge.netflow`/`Bridge.sflow` reference non-root tables, so replacing the reference
+  garbage-collects the previous row.
 * Drift = target set changed (order-insensitive) or a **declared** timeout/sampling/polling changed.
   Undeclared optional fields are not compared (`active_timeout` is left alone if the manifest does
   not declare it).

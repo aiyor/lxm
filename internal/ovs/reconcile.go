@@ -797,8 +797,23 @@ func reconcileQoS(bridge config.OvsBridge, live *LiveBridge, exists bool, declar
 	}, nil
 }
 
+// ovsSetOfStrings renders a set-of-strings column value for an ovs-vsctl
+// command-line argument. OVS's CLI value parser treats ':' as the map
+// key/value separator, so an unquoted collector target -- the canonical
+// host:port form -- is rejected with `unexpected ":" parsing set of 1 or more
+// strings` (issue #41). Each element is therefore quoted and the set is
+// bracketed; ovs-vsctl 3.7.1 accepts this form for one and for multiple
+// targets.
+func ovsSetOfStrings(values []string) string {
+	quoted := make([]string, len(values))
+	for i, value := range values {
+		quoted[i] = strconv.Quote(value)
+	}
+	return "[" + strings.Join(quoted, ",") + "]"
+}
+
 // reconcileNetFlow reconciles the single NetFlow exporter of a bridge
-// (OVS-SPEC §6.7). NetFlow is weak-referenced by Bridge.netflow, so replacing
+// (OVS-SPEC §6.7). Bridge.netflow references a non-root table, so replacing
 // the reference garbage-collects the previous row.
 func reconcileNetFlow(bridge config.OvsBridge, live *LiveBridge, exists bool) *action {
 	if bridge.NetFlow == nil {
@@ -828,7 +843,7 @@ func reconcileNetFlow(bridge config.OvsBridge, live *LiveBridge, exists bool) *a
 	}
 
 	argv := []string{"ovs-vsctl", "--id=@netflow", "create", "NetFlow",
-		"targets=" + strings.Join(bridge.NetFlow.Targets, ",")}
+		"targets=" + ovsSetOfStrings(bridge.NetFlow.Targets)}
 	if bridge.NetFlow.ActiveTimeout != nil {
 		argv = append(argv, "active_timeout="+strconv.Itoa(*bridge.NetFlow.ActiveTimeout))
 	}
@@ -881,7 +896,7 @@ func reconcileSFlow(bridge config.OvsBridge, live *LiveBridge, exists bool) *act
 
 	argv := []string{"ovs-vsctl", "--id=@sflow", "create", "sFlow",
 		"agent=" + bridge.Name,
-		"targets=" + strings.Join(bridge.SFlow.Targets, ",")}
+		"targets=" + ovsSetOfStrings(bridge.SFlow.Targets)}
 	if bridge.SFlow.Sampling != nil {
 		argv = append(argv, "sampling="+strconv.Itoa(*bridge.SFlow.Sampling))
 	}

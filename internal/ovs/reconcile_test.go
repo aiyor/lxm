@@ -505,14 +505,14 @@ func TestPlanNetFlowAndSFlow(t *testing.T) {
 	if netflow == nil || !netflow.changed {
 		t.Fatalf("reconcile_netflow action = %+v, want changed", netflow)
 	}
-	if line := commandContaining(netflow.commands, "--id=@netflow", "create", "NetFlow", "targets=10.0.0.5:2055", "active_timeout=60", "set", "Bridge", "ovslab0", "netflow=@netflow"); line == "" {
+	if line := commandContaining(netflow.commands, "--id=@netflow", "create", "NetFlow", `targets=["10.0.0.5:2055"]`, "active_timeout=60", "set", "Bridge", "ovslab0", "netflow=@netflow"); line == "" {
 		t.Errorf("missing NetFlow create command: %v", netflow.commands)
 	}
 	sflow := actions["reconcile_sflow"]
 	if sflow == nil || !sflow.changed {
 		t.Fatalf("reconcile_sflow action = %+v, want changed", sflow)
 	}
-	if line := commandContaining(sflow.commands, "--id=@sflow", "create", "sFlow", "agent=ovslab0", "targets=10.0.0.5:6343", "sampling=400", "polling=60", "set", "Bridge", "ovslab0", "sflow=@sflow"); line == "" {
+	if line := commandContaining(sflow.commands, "--id=@sflow", "create", "sFlow", "agent=ovslab0", `targets=["10.0.0.5:6343"]`, "sampling=400", "polling=60", "set", "Bridge", "ovslab0", "sflow=@sflow"); line == "" {
 		t.Errorf("missing sFlow create command: %v", sflow.commands)
 	}
 
@@ -525,6 +525,43 @@ func TestPlanNetFlowAndSFlow(t *testing.T) {
 	}
 	if !strings.Contains(actions["reconcile_sflow"].summary, "update targets=10.0.0.5:6343") {
 		t.Errorf("sflow summary = %q, want update", actions["reconcile_sflow"].summary)
+	}
+
+	// Multiple collectors must be rendered as a bracketed, quoted set; a bare
+	// comma-joined value is parsed by ovs-vsctl as a broken map key (issue #41).
+	multi := testDesiredConfig(config.OvsBridge{
+		Name:    "ovslab0",
+		NetFlow: &config.OvsNetFlow{Targets: []string{"10.0.0.5:2055", "10.0.0.6:2055"}},
+		SFlow:   &config.OvsSFlow{Targets: []string{"10.0.0.5:6343", "10.0.0.6:6343"}},
+	})
+	live.NetFlow = nil
+	live.SFlow = nil
+	actions = computeActionMap(t, multi, testBridgeState(live))
+	if line := commandContaining(actions["reconcile_netflow"].commands, "--id=@netflow", "create", "NetFlow", `targets=["10.0.0.5:2055","10.0.0.6:2055"]`); line == "" {
+		t.Errorf("multi-target NetFlow command missing the quoted set: %v", actions["reconcile_netflow"].commands)
+	}
+	if line := commandContaining(actions["reconcile_sflow"].commands, "--id=@sflow", "create", "sFlow", "agent=ovslab0", `targets=["10.0.0.5:6343","10.0.0.6:6343"]`); line == "" {
+		t.Errorf("multi-target sFlow command missing the quoted set: %v", actions["reconcile_sflow"].commands)
+	}
+}
+
+// TestOvsSetOfStrings pins the OVS CLI value encoding for set-of-strings
+// columns: collector targets are host:port and ':' must not be parsed as the
+// map key/value separator (issue #41).
+func TestOvsSetOfStrings(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		in   []string
+		want string
+	}{
+		{in: []string{"10.0.0.5:2055"}, want: `["10.0.0.5:2055"]`},
+		{in: []string{"10.0.0.5:2055", "10.0.0.6:2055"}, want: `["10.0.0.5:2055","10.0.0.6:2055"]`},
+		{in: []string{"[2001:db8::1]:2055"}, want: `["[2001:db8::1]:2055"]`},
+	}
+	for _, tc := range cases {
+		if got := ovsSetOfStrings(tc.in); got != tc.want {
+			t.Errorf("ovsSetOfStrings(%v) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }
 
