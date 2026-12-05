@@ -523,11 +523,15 @@ matches on error text.
 **What lxm does.**
 
 1. **Phase 1 — stage per member** (`CreateNetwork` on a clustered provider, `type != "ovn"`):
-   list cluster members, skip members that already host the network (probe first), and target a
-   pending create at each remaining member with name/type/description and the member-specific
-   config subset only. Idempotent: if a concurrent apply stages the network between the probe and
-   the create, the create failure is re-checked against live member state and accepted; no
-   error-text matching.
+   list cluster members and target a pending create at **every** member with
+   name/type/description and the member-specific config subset only.
+   A member-targeted create is the only per-member staging signal: `GetNetwork` is
+   cluster-scoped and succeeds for a network staged on *any* member, so a probe-based skip leaves
+   the remaining members unstaged and the phase-2 commit fails with
+   `Network not defined on nodes: <member>` (issue #42). Idempotency therefore comes from the
+   create itself: a member that already has the definition answers `already defined on member`
+   (Incus: HTTP 409 Conflict; LXD: HTTP 400 Bad Request with that message), which is success for
+   staging; any other staging error aborts. This also makes retries and concurrent applies safe.
 2. **Phase 2 — commit cluster-wide**: one targetless create with the full config finalizes the
    network on every member; `lxm` then polls until the daemon status leaves `Pending` (§8.3
    timeout behavior).

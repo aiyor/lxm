@@ -5,9 +5,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -340,9 +342,13 @@ func (d *Driver) CreateNetwork(ctx context.Context, net provider.NetworkCreateRe
 // config subset; for today's lxm vswitch fields that subset is EMPTY, so the
 // request holds back every cluster-wide key and every user.* key, which Incus
 // would reject with `Config key "..." may not be used as member-specific key`.
-// Members that already host the network are skipped, and a network that a
-// concurrent apply stages between our probe and create is accepted, making the
-// operation idempotent without relying on error-text matching.
+//
+// Every member is attempted unconditionally: a member-targeted create is the
+// only per-member operation that distinguishes "this member already has the
+// definition" from "another member has it". Do not probe with GetNetwork first:
+// on a cluster it is cluster-scoped and succeeds for a network staged on any
+// other member, which made the staging loop skip every member after the first
+// (issue #42).
 func (d *Driver) stageNetworkOnMembers(ctx context.Context, net provider.NetworkCreateRequest) error {
 	members, err := d.GetClusterMembers(ctx)
 	if err != nil {
@@ -365,21 +371,22 @@ func (d *Driver) stageNetworkOnMembers(ctx context.Context, net provider.Network
 	return nil
 }
 
-// stageNetworkOnMember stages the network on a single member unless it is
-// already present. If a concurrent apply creates it between the probe and our
-// create, the create failure is confirmed against the live member state and
-// treated as success.
+// stageNetworkOnMember stages the network on a single member.
+//
+// A member-targeted create that fails because this member already has the
+// definition (retry, concurrent apply) is success for staging: Incus reports
+// the per-member duplicate as HTTP 409 Conflict ("Network %q is already
+// defined on member %q"). There is no other reliable way to observe per-member
+// staging through the cluster API (issue #42).
 func stageNetworkOnMember(client incus_client.InstanceServer, name string, post api.NetworksPost) error {
-	if _, _, err := client.GetNetwork(name); err == nil {
-		return nil // already staged on this member
+	err := client.CreateNetwork(post)
+	if err == nil {
+		return nil
 	}
-	if err := client.CreateNetwork(post); err != nil {
-		if _, _, getErr := client.GetNetwork(name); getErr == nil {
-			return nil // a concurrent apply won the race
-		}
-		return err
+	if api.StatusErrorCheck(err, http.StatusConflict) || strings.Contains(err.Error(), "already defined on member") {
+		return nil
 	}
-	return nil
+	return err
 }
 
 func (d *Driver) UpdateNetwork(ctx context.Context, name string, net provider.NetworkUpdateRequest, etag string) error {
