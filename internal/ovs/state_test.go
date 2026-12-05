@@ -56,20 +56,25 @@ func ovsdbMapValue(t *testing.T, pairs map[string]string) []any {
 func stateFixture(t *testing.T, prefix uint16) map[string]string {
 	t.Helper()
 	bridges := ovsdbTableJSON(t, []string{"name", "fail_mode", "datapath_id", "other_config", "ports", "mirrors", "netflow", "sflow"}, [][]any{
+		// A real OVS bridge always carries its own local port (name == bridge,
+		// type=internal); the fixture models it so the internal port surface is
+		// faithful (issue #38 follow-up).
 		{"ovslab0", "secure", "0000000000000001", ovsdbMapValue(t, map[string]string{"lxm-managed": "true"}),
-			ovsdbUUIDSet("u-p1", "u-r1"), ovsdbUUIDSet("u-mirror"), ovsdbUUIDRef("u-netflow"), ovsdbUUIDRef("u-sflow")},
+			ovsdbUUIDSet("u-local", "u-p1", "u-r1"), ovsdbUUIDSet("u-mirror"), ovsdbUUIDRef("u-netflow"), ovsdbUUIDRef("u-sflow")},
 		{"oldlab0", ovsdbStringSet(), "00000000000000ff", ovsdbMapValue(t, map[string]string{"lxm-managed": "true"}),
 			ovsdbUUIDSet(), ovsdbUUIDSet(), ovsdbUUIDSet(), ovsdbUUIDSet()},
 	})
 	ports := ovsdbTableJSON(t, []string{"name", "_uuid"}, [][]any{
+		{"ovslab0", ovsdbUUIDRef("u-local")},
 		{"p1", ovsdbUUIDRef("u-p1")},
 		{"r1", ovsdbUUIDRef("u-r1")},
 		{"span1", ovsdbUUIDRef("u-span1")},
 	})
 	interfaces := ovsdbTableJSON(t, []string{"name", "_uuid", "type", "ingress_policing_rate", "ingress_policing_burst", "ofport"}, [][]any{
-		{"p1", ovsdbUUIDRef("u-p1"), "internal", float64(1000), float64(100), float64(1)},
-		{"r1", ovsdbUUIDRef("u-r1"), "internal", float64(0), float64(0), float64(2)},
-		{"span1", ovsdbUUIDRef("u-span1"), "", float64(0), float64(0), float64(3)},
+		{"ovslab0", ovsdbUUIDRef("u-local"), "internal", float64(0), float64(0), float64(1)},
+		{"p1", ovsdbUUIDRef("u-p1"), "internal", float64(1000), float64(100), float64(2)},
+		{"r1", ovsdbUUIDRef("u-r1"), "internal", float64(0), float64(0), float64(3)},
+		{"span1", ovsdbUUIDRef("u-span1"), "", float64(0), float64(0), float64(4)},
 	})
 	mirrors := ovsdbTableJSON(t, []string{"_uuid", "name", "select_all", "select_src_port", "select_dst_port", "output_port"}, [][]any{
 		{ovsdbUUIDRef("u-mirror"), "span0", true, ovsdbUUIDSet(), ovsdbUUIDSet(), ovsdbUUIDRef("u-span1")},
@@ -192,15 +197,15 @@ func TestFetchStateParsesHostSnapshot(t *testing.T) {
 	if bridge.FailMode != "secure" || bridge.DatapathID != "0000000000000001" {
 		t.Errorf("fail_mode/datapath_id = %q/%q", bridge.FailMode, bridge.DatapathID)
 	}
-	wantPorts := []string{"p1", "r1"}
-	if len(bridge.Ports) != 2 || bridge.Ports[0] != wantPorts[0] || bridge.Ports[1] != wantPorts[1] {
+	wantPorts := []string{"ovslab0", "p1", "r1"}
+	if len(bridge.Ports) != len(wantPorts) || bridge.Ports[0] != wantPorts[0] || bridge.Ports[1] != wantPorts[1] || bridge.Ports[2] != wantPorts[2] {
 		t.Errorf("ports = %v, want %v", bridge.Ports, wantPorts)
 	}
-	if bridge.PortTypes["p1"] != "internal" || !bridge.isInternal("r1") {
-		t.Errorf("port types = %v, want internal p1/r1", bridge.PortTypes)
+	if bridge.PortTypes["p1"] != "internal" || !bridge.isInternal("r1") || !bridge.isInternal("ovslab0") {
+		t.Errorf("port types = %v, want internal ovslab0/p1/r1", bridge.PortTypes)
 	}
-	if bridge.PortNumbers["p1"] != 1 || bridge.PortNumbers["r1"] != 2 {
-		t.Errorf("port numbers = %v, want p1=1 r1=2", bridge.PortNumbers)
+	if bridge.PortNumbers["ovslab0"] != 1 || bridge.PortNumbers["p1"] != 2 || bridge.PortNumbers["r1"] != 3 {
+		t.Errorf("port numbers = %v, want ovslab0=1 p1=2 r1=3", bridge.PortNumbers)
 	}
 	if len(bridge.Flows) != 4 {
 		t.Fatalf("flows = %d, want 4 (2 lxm + foreign + cookie0)", len(bridge.Flows))

@@ -150,6 +150,7 @@ func TestFetchStateReadsOwnershipMarker(t *testing.T) {
 		CookiePrefix: testPrefix,
 		Bridges: []config.OvsBridge{
 			{Name: "lxmbr0"}, {Name: "handbr0"}, {Name: "offbr0"}, {Name: "yesbr0"},
+			{Name: "upperbr0"}, {Name: "titlebr0"}, {Name: "onebr0"}, {Name: "emptybr0"},
 		},
 	}
 	state, bridgeArgv := fetchOwnershipState(t, desired, []fakeBridge{
@@ -157,6 +158,10 @@ func TestFetchStateReadsOwnershipMarker(t *testing.T) {
 		{name: "handbr0", other: map[string]string{}},
 		{name: "offbr0", other: map[string]string{"lxm-managed": "false"}},
 		{name: "yesbr0", other: map[string]string{"lxm-managed": "yes"}},
+		{name: "upperbr0", other: map[string]string{"lxm-managed": "TRUE"}},
+		{name: "titlebr0", other: map[string]string{"lxm-managed": "True"}},
+		{name: "onebr0", other: map[string]string{"lxm-managed": "1"}},
+		{name: "emptybr0", other: map[string]string{"lxm-managed": ""}},
 	})
 
 	owned := state.Bridges[LiveKey("", "lxmbr0")]
@@ -167,7 +172,10 @@ func TestFetchStateReadsOwnershipMarker(t *testing.T) {
 	if !owned.hasPort("lxmbr0") || !owned.isInternal("lxmbr0") {
 		t.Errorf("lxmbr0 ports = %v types = %v, want the bridge's internal local port", owned.Ports, owned.PortTypes)
 	}
-	for _, name := range []string{"handbr0", "offbr0", "yesbr0"} {
+	// Only the exact marker value "true" means lxm-owned; absence, "false",
+	// "yes", case variants, "1" and "" are all unowned (a loose predicate would
+	// silently adopt a bridge the operator explicitly un-marked).
+	for _, name := range []string{"handbr0", "offbr0", "yesbr0", "upperbr0", "titlebr0", "onebr0", "emptybr0"} {
 		bridge := state.Bridges[LiveKey("", name)]
 		if bridge == nil || bridge.Managed {
 			t.Errorf("%s managed = %v, want false (marker absent or not exactly true)", name, bridge)
@@ -186,12 +194,14 @@ func TestFetchStateReadsOwnershipMarker(t *testing.T) {
 func TestInternalPortsExcludesLocalPort(t *testing.T) {
 	t.Parallel()
 	live := &LiveBridge{
-		Name:      "lxmbr0",
-		Ports:     []string{"eth9", "lxmbr0", "p1"},
-		PortTypes: map[string]string{"lxmbr0": "internal", "eth9": "internal", "p1": "internal"},
+		Name: "lxmbr0",
+		// Only the exact local-port name is excluded: case variants and prefixes
+		// are genuine user ports and must stay visible.
+		Ports:     []string{"eth9", "lxmbr0", "LXMBR0", "lxmbr0-p1", "p1"},
+		PortTypes: map[string]string{"lxmbr0": "internal", "LXMBR0": "internal", "lxmbr0-p1": "internal", "eth9": "internal", "p1": "internal"},
 	}
 	got := live.internalPorts()
-	want := []string{"eth9", "p1"}
+	want := []string{"LXMBR0", "eth9", "lxmbr0-p1", "p1"}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("internalPorts() = %v, want %v (local port must be excluded)", got, want)
 	}
@@ -260,5 +270,10 @@ func TestPlanUndeclaredInternalPortWarns(t *testing.T) {
 	}
 	if strings.Contains(warnings, `internal port "lxmbr0"`) {
 		t.Errorf("bridges local port must not be reported as undeclared: %v", steps[0].Warnings)
+	}
+	// The observational diff count is the undeclared user-port surface only:
+	// the bridge's own local port must not inflate it.
+	if len(steps[0].Diff) != 1 || steps[0].Diff[0].Old != "1 live internal port(s)" || steps[0].Diff[0].New != "0 declared port(s)" {
+		t.Errorf("diff = %+v, want only the undeclared extra0 port counted", steps[0].Diff)
 	}
 }

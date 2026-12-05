@@ -15,6 +15,8 @@ func statusFixtureResponder(t *testing.T) func(string, []string) (string, string
 		{"incusbr0", ovsdbStringSet(), ovsdbStringSet(), ovsdbMapValue(t, map[string]string{})},
 		{"offbr0", ovsdbStringSet(), ovsdbStringSet(), ovsdbMapValue(t, map[string]string{"lxm-managed": "false"})},
 		{"yesbr0", ovsdbStringSet(), ovsdbStringSet(), ovsdbMapValue(t, map[string]string{"lxm-managed": "yes"})},
+		{"upperbr0", ovsdbStringSet(), ovsdbStringSet(), ovsdbMapValue(t, map[string]string{"lxm-managed": "TRUE"})},
+		{"onebr0", ovsdbStringSet(), ovsdbStringSet(), ovsdbMapValue(t, map[string]string{"lxm-managed": "1"})},
 	})
 	return func(host string, argv []string) (string, string, error) {
 		if host == "lab" {
@@ -75,8 +77,8 @@ func TestStatusClassifiesBridgesAndCapabilities(t *testing.T) {
 	if !local.Conntrack {
 		t.Errorf("conntrack = false, want true with ct_state/ct_zone capabilities: %v", local.DatapathCapabilities)
 	}
-	if len(local.Bridges) != 4 {
-		t.Fatalf("bridges = %+v, want 4", local.Bridges)
+	if len(local.Bridges) != 6 {
+		t.Fatalf("bridges = %+v, want 6", local.Bridges)
 	}
 	byName := make(map[string]BridgeStatus, len(local.Bridges))
 	for _, bridge := range local.Bridges {
@@ -90,7 +92,7 @@ func TestStatusClassifiesBridgesAndCapabilities(t *testing.T) {
 	}
 	// Only the exact marker value true means lxm-owned; ambiguous values must
 	// not be treated as ownership (the predicate is consciously strict).
-	for _, name := range []string{"offbr0", "yesbr0"} {
+	for _, name := range []string{"offbr0", "yesbr0", "upperbr0", "onebr0"} {
 		if bridge, ok := byName[name]; !ok || bridge.Ownership != OwnershipUnmanaged {
 			t.Errorf("%s = %+v, want unmanaged (marker is not exactly \"true\")", name, byName[name])
 		}

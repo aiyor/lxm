@@ -352,6 +352,12 @@ Addresses are compared as host CIDRs (`10.90.1.1/24` keeps its host bits); route
 compared as masked prefixes. Only address families the declaration mentions are reconciled, so an
 operator-added IPv6 address on a v4-only L3 port is untouched.
 
+**VLAN fake bridges.** An OVS *fake bridge* (`ovs-vsctl add-br fake0 <parent> <vlan>`) is a
+user-created Port on the parent bridge with `fake_bridge=true`, not a Bridge row. lxm does not model
+fake bridges, so such a port appears as an undeclared internal port and is reported (warning, left in
+place) under the same rule as any other undeclared port — it is not confused with the bridge's own
+local port. Declare the fake bridge out of band or ignore the warning; lxm never deletes it.
+
 ### 6.5 `mirrors[]` — identity: name
 
 * Create: `ovs-vsctl --id=@mirror create Mirror name=<n> select_all=…|select_src_port=<uuid>|select_dst_port=<uuid> output_port=<uuid> -- add Bridge <b> mirrors @mirror`.
@@ -616,8 +622,9 @@ observation gated on `LiveBridge.Managed` was silently suppressed. After upgradi
 reconciled lxm-managed bridge is classified correctly: `plan` no longer emits the spurious
 `update_bridge`, `status` reports `lxm-managed`, and `lxm doctor` reports the lxm-managed bridge
 count per host. Previously suppressed **informational** observations can now appear — undeclared
-internal ports other than the bridge's own local port, QoS or telemetry on an lxm-owned bridge, and
-lxm-managed bridges no longer declared. The observations themselves add no commands and are never
+internal ports other than the bridge's own local port (including OVS VLAN fake-bridge ports, which
+lxm does not model), QoS or telemetry on an lxm-owned bridge, and lxm-managed bridges no longer
+declared. The observations themselves add no commands and are never
 executed on their own; when the same bridge also has declared drift, the warning is attached to that
 changed step, which executes only the declared change. The never-delete/foreign-object safety rules
 are unchanged (§2.2, §6.3).
@@ -782,9 +789,11 @@ This change was developed on a machine without OVS. The following must be confir
    --no-stats` option position; `ovs-vsctl --id=@m create Mirror … -- add Bridge <b> mirrors @m`;
    multi-target `targets="a:1,b:2"` syntax for NetFlow/sFlow; `agent=<bridge>` on `sFlow`;
    `ingress_policing_burst=0` clearing.
-2. **`--format=json` output shape** from the installed OVS version for each requested column set
-   (the parser is defensive about set/map/UUID encodings but the shape is asserted only from the
-   OVSDB JSON specification, not from a live `ovs-vsctl`).
+2. **`--format=json` output shape** for OVS versions other than 3.7.1. The Bridge/Port/Interface/
+   Mirror/NetFlow/sFlow column sets and heading spelling used by this provider are now confirmed
+   against a live OVS 3.7.1 `ovs-vsctl` (issue #38 capture plus an independent real-daemon run, and
+   OVS 1.10/2.5/3.7 sources); other versions remain source-inspected only, and the parser stays
+   defensive about set/map/UUID encodings.
 3. **OpenFlow port-number resolution**: whether `ovs-ofctl` accepts port names in `in_port=` at all
    (the executor resolves names to `ofport` numbers precisely to avoid depending on it).
 4. **Canonical forms for less-common matches** (`vlan_vid`, `ipv6`, `icmp6`, `ct_state`) — only the
