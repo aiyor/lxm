@@ -548,10 +548,11 @@ lxm ovs status [--format text|json] [--hosts NAME=TARGET ...]
 ```
 
 Probes the local host by default, or each `--hosts` target. Reports per host: `ovs-vsctl --version`,
-datapaths (`ovs-dpctl show`), datapath types and capabilities (`ovs-vsctl get Open_vSwitch .
-datapath_types` / `datapath_capabilities`), conntrack support (any `ct_*` capability), and every
-bridge classified as `lxm-managed` (marker present) or `unmanaged` (ownership unknown from OVS
-alone; note says it may be Incus-managed). Exits 4 when no host is reachable. See §10.
+datapaths (`ovs-dpctl show`), datapath types (`ovs-vsctl get Open_vSwitch . datapath_types`),
+datapath capabilities (`ovs-vsctl --format=json --columns=capabilities list Datapath`; conntrack
+support is `Datapath.capabilities:ct_state=true`), and every bridge classified as `lxm-managed`
+(marker present) or `unmanaged` (ownership unknown from OVS alone; note says it may be
+Incus-managed). Exits 4 when no host is reachable. See §10.
 
 ### 9.2 `lxm ovs plan`
 
@@ -610,7 +611,7 @@ note).
 | Which OVS version/schema? | `ovs-vsctl --version` | `HostStatus.Version` |
 | Which datapath? | `ovs-dpctl show` | `HostStatus.Datapaths` |
 | Which datapath types are available? | `Open_vSwitch.datapath_types` | `HostStatus.DatapathTypes` |
-| Is conntrack available (stateful ACLs)? | `Open_vSwitch.datapath_capabilities` (`ct_state`, `ct_zone`, …) | `HostStatus.Conntrack` |
+| Is conntrack available (stateful ACLs)? | `Datapath.capabilities` (`ct_state=true`, plus the other capability keys) | `HostStatus.Conntrack` |
 | Is a bridge Incus-managed or lxm-managed? | `other-config:lxm-managed` marker | `BridgeStatus.Ownership` + `Note` |
 | Per-host failures | transport/CLI errors | `HostStatus.Error`/`Warnings` |
 
@@ -798,8 +799,10 @@ This change was developed on a machine without OVS. The following must be confir
    (the executor resolves names to `ofport` numbers precisely to avoid depending on it).
 4. **Canonical forms for less-common matches** (`vlan_vid`, `ipv6`, `icmp6`, `ct_state`) — only the
    tcp/udp/icmp fixtures above are pinned to real install/dump parity.
-5. **`datapath_capabilities` rendering** used for the conntrack verdict (set vs map form both parsed,
-   but only one form is what the target OVS emits).
+5. **Populated `Datapath.capabilities`** on a live datapath (needs `ovs-vswitchd`, not exercised
+   here): the conntrack verdict reads `Datapath.capabilities:ct_state=true` as documented in
+   OVS 3.7.1 `vswitch.xml` and parsed with real-shaped JSON fixtures; the command itself was
+   verified against a real 3.7.1 `ovs-vsctl` (empty table) on this host.
 6. **Behaviour across OVS versions** other than the prototype's 3.7.1; the tooling is deliberately
    conservative (OF1.0-style dump syntax, `tp_*` ports), but this is unexercised.
 

@@ -10,6 +10,17 @@ import (
 // fails the ssh host, proving partial-fleet status handling.
 func statusFixtureResponder(t *testing.T) func(string, []string) (string, string, error) {
 	t.Helper()
+	return statusFixtureResponderWithCaps(t, map[string]string{
+		"ct_mark": "true", "ct_state": "true", "ct_zone": "true", "max_meter": "true",
+	})
+}
+
+// statusFixtureResponderWithCaps serves the doctor command set with the given
+// Datapath.capabilities map, so the conntrack verdict can be exercised against
+// capability sets real datapaths report.
+func statusFixtureResponderWithCaps(t *testing.T, capabilities map[string]string) func(string, []string) (string, string, error) {
+	t.Helper()
+	datapathJSON := ovsdbTableJSON(t, []string{"capabilities"}, [][]any{{ovsdbMapValue(t, capabilities)}})
 	bridgeJSON := ovsdbTableJSON(t, []string{"name", "fail_mode", "datapath_id", "other_config"}, [][]any{
 		{"ovslab0", "secure", "0000000000000001", ovsdbMapValue(t, map[string]string{"lxm-managed": "true"})},
 		{"incusbr0", ovsdbStringSet(), ovsdbStringSet(), ovsdbMapValue(t, map[string]string{})},
@@ -30,8 +41,8 @@ func statusFixtureResponder(t *testing.T) func(string, []string) (string, string
 			return "system@ovs-system:\n\tlookups: hit:100 missed:0 lost:0\n\tflows: 4\n", "", nil
 		case joined == "ovs-vsctl get Open_vSwitch . datapath_types":
 			return "[netdev, system]\n", "", nil
-		case joined == "ovs-vsctl get Open_vSwitch . datapath_capabilities":
-			return "[max_meter, ct_state, ct_zone, ct_mark]\n", "", nil
+		case joined == "ovs-vsctl --format=json --columns=capabilities list Datapath":
+			return datapathJSON, "", nil
 		case hasArgvSuffix(joined, "list Bridge"):
 			return bridgeJSON, "", nil
 		}
@@ -75,7 +86,16 @@ func TestStatusClassifiesBridgesAndCapabilities(t *testing.T) {
 		t.Errorf("datapath types = %v", local.DatapathTypes)
 	}
 	if !local.Conntrack {
-		t.Errorf("conntrack = false, want true with ct_state/ct_zone capabilities: %v", local.DatapathCapabilities)
+		t.Errorf("conntrack = false, want true with ct_state capability: %v", local.DatapathCapabilities)
+	}
+	wantCaps := []string{"ct_mark", "ct_state", "ct_zone", "max_meter"}
+	if strings.Join(local.DatapathCapabilities, ",") != strings.Join(wantCaps, ",") {
+		t.Errorf("datapath capabilities = %v, want sorted %v", local.DatapathCapabilities, wantCaps)
+	}
+	for _, warning := range local.Warnings {
+		if strings.Contains(warning, "Datapath") || strings.Contains(warning, "capabilities") {
+			t.Errorf("stock host produced a capability warning: %v", local.Warnings)
+		}
 	}
 	if len(local.Bridges) != 6 {
 		t.Fatalf("bridges = %+v, want 6", local.Bridges)
@@ -133,5 +153,43 @@ func TestStatusWithoutManifestUsesLocalHost(t *testing.T) {
 	}
 	if !strings.Contains(status.Hosts[0].Error, "ovs-vsctl") {
 		t.Errorf("error = %q, want the failing command named", status.Hosts[0].Error)
+	}
+}
+
+// TestStatusConntrackFromDatapathCapabilities is the regression test for issue
+// #41: the conntrack verdict must come from Datapath.capabilities (ct_state),
+// not from the non-existent Open_vSwitch.datapath_capabilities column.
+func TestStatusConntrackFromDatapathCapabilities(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name         string
+		capabilities map[string]string
+		want         bool
+	}{
+		{name: "ct_state true", capabilities: map[string]string{"ct_state": "true", "max_meter": "true"}, want: true},
+		{name: "ct_state with extra keys", capabilities: map[string]string{"ct_state": "true", "ct_zone": "true", "recirc": "true"}, want: true},
+		{name: "ct_state false", capabilities: map[string]string{"ct_state": "false", "max_meter": "true"}, want: false},
+		{name: "no ct_state", capabilities: map[string]string{"max_meter": "true", "recirc": "true"}, want: false},
+		{name: "no capabilities", capabilities: map[string]string{}, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client := NewClientWithRunner(newTestRunner(statusFixtureResponderWithCaps(t, tc.capabilities)), nil)
+			status, err := client.Status(context.Background(), nil)
+			if err != nil {
+				t.Fatalf("Status: %v", err)
+			}
+			if len(status.Hosts) != 1 {
+				t.Fatalf("hosts = %d, want 1", len(status.Hosts))
+			}
+			host := status.Hosts[0]
+			if !host.Available {
+				t.Fatalf("host unavailable: %s", host.Error)
+			}
+			if host.Conntrack != tc.want {
+				t.Errorf("conntrack = %v, want %v (capabilities %v)", host.Conntrack, tc.want, tc.capabilities)
+			}
+		})
 	}
 }

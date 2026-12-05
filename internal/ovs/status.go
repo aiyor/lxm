@@ -96,11 +96,18 @@ func (c *Client) hostStatus(ctx context.Context, host string) HostStatus {
 	} else {
 		status.DatapathTypes = parseOVSDBStringList(out)
 	}
-	if out, capsErr := c.run(ctx, host, "ovs-vsctl", "get", "Open_vSwitch", ".", "datapath_capabilities"); capsErr != nil {
-		status.Warnings = append(status.Warnings, "reading Open_vSwitch.datapath_capabilities failed: "+capsErr.Error())
+	// Datapath capabilities live on the Datapath rows, not on Open_vSwitch
+	// (issue #41): Open_vSwitch has no datapath_capabilities column, so the old
+	// probe failed on every real host and Conntrack was always false. The
+	// ct_state capability is documented as the signal for stateful OpenFlow
+	// matches (vswitch.xml "Datapath.capabilities").
+	if out, capsErr := c.run(ctx, host, "ovs-vsctl", "--format=json", "--columns=capabilities", "list", "Datapath"); capsErr != nil {
+		status.Warnings = append(status.Warnings, "reading Datapath.capabilities failed: "+capsErr.Error())
+	} else if capabilities, conntrack, parseErr := parseDatapathCapabilities(out); parseErr != nil {
+		status.Warnings = append(status.Warnings, "parsing Datapath.capabilities failed: "+parseErr.Error())
 	} else {
-		status.DatapathCapabilities = parseOVSDBStringList(out)
-		status.Conntrack = hasConntrack(status.DatapathCapabilities)
+		status.DatapathCapabilities = capabilities
+		status.Conntrack = conntrack
 	}
 
 	out, err := c.run(ctx, host, "ovs-vsctl", "--format=json",
@@ -208,13 +215,32 @@ func splitOVSDBList(inner string) []string {
 	return out
 }
 
-// hasConntrack reports whether the datapath advertises conntrack actions
-// (needed for stateful ACLs, OVS-SPEC §10).
-func hasConntrack(capabilities []string) bool {
-	for _, capability := range capabilities {
-		if strings.HasPrefix(capability, "ct_") {
-			return true
+// parseDatapathCapabilities extracts the datapath capability keys (union over
+// the Datapath rows) and whether any datapath advertises ct_state=true, the
+// documented signal that stateful OpenFlow matches are supported
+// (vswitch.xml "Datapath.capabilities"). The Datapath table is populated by
+// ovs-vswitchd; a host with ovsdb-server only has no rows and therefore no
+// advertised conntrack support.
+func parseDatapathCapabilities(out string) ([]string, bool, error) {
+	rows, err := parseOvsdbTable(out)
+	if err != nil {
+		return nil, false, err
+	}
+	seen := make(map[string]bool)
+	conntrack := false
+	for _, row := range rows {
+		capabilities := ovsdbMap(row["capabilities"])
+		for key := range capabilities {
+			seen[key] = true
+		}
+		if capabilities["ct_state"] == "true" {
+			conntrack = true
 		}
 	}
-	return false
+	names := make([]string, 0, len(seen))
+	for name := range seen {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names, conntrack, nil
 }
