@@ -479,7 +479,8 @@ FRR configuration and never manages the routing daemon (see [`ROUTING-SPEC.md`](
 | `daemon` | string | `frr` | Only `frr` is modelled. |
 | `role` | `speaker` \| `reflector` | `speaker` | Route reflector vs speaker/client. |
 | `local_as` | int | — | 1–4294967295. Required when `peers:` or `originate:` are declared. |
-| `router_id` | string | — | IPv4 address. |
+| `router_id` | string | — | IPv4 address (FRR router-id identity). |
+| `address` | string | — | This instance's own peer-visible IPv4 address, used only by the static topology checks to resolve peers (lxm never configures it). Set it when BGP session addresses differ from `router_id` and the NIC addresses; otherwise `networks[].ipv4`/`router_id` are used. |
 | `peers[].address` | string | — | Peer IP. Duplicates rejected. |
 | `peers[].remote_as` | int | — | 1–4294967295. |
 | `peers[].role` | `reflector` \| `client` \| `peer` | — | Annotation used by the topology checks. |
@@ -572,7 +573,7 @@ disjoint from `vswitches:` by design: **a bridge is Incus-managed or lxm-managed
 | `cookie_prefix` | hex string | `0x6c78` | Non-zero 16-bit tag. lxm owns flows whose cookie carries this prefix; foreign flows are never touched. |
 | `hosts` | map name → target | — | `local` or `ssh://[user@]host[:port]`. Names are referenced by `bridges[].member`. |
 | `bridges[].name` | string | — | 1–15 chars, OVS bridge name charset. Unique across the fleet. |
-| `bridges[].member` | string | local | A key in `hosts`; omitted means the local host. |
+| `bridges[].member` | string | local | A key in `hosts`: the node that owns this bridge. Omitted means **the machine lxm runs on**; set it whenever the bridge lives on a declared remote node (the supported multi-node shape). |
 | `bridges[].fail_mode` | `standalone` \| `secure` | — | Immutable after create. |
 | `bridges[].datapath_id` | hex string | — | Optional pin (1–16 hex digits); immutable after create. |
 | `bridges[].flows[]` | list | — | `id` (stable identity, hashed to the cookie), `priority` (0–65535), `table` (0–254, default 0), `match` (modelled allow-list), `actions` (ordered; symbolic or `{raw: …}`). |

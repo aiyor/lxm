@@ -306,3 +306,71 @@ the exact command shapes still to confirm on a real bridge); and a live FRR fabr
 probes (JSON shapes are fixture-tested; reachability/path-MTU exec paths were exercised on a real
 LXD container). Each gap is registered in [`TESTING.md`](TESTING.md) §2.1 with the gate that closes
 it.
+
+---
+
+## I. Post-review follow-ups (PR #35 review by @tze-dev)
+
+The PR review verified the branch against the live lab and raised four findings (F1–F4) "not
+blocking merge". Each was reproduced and assessed independently rather than adopted as written;
+three are fixed in the PR, one was partially rejected with a corrected design.
+
+### F3 — static peer resolution can silently pass (accepted; fix differs from the suggestion)
+
+**Reproduced.** A fabric whose manifests declare no addresses (`networks:` without `ipv4`, no
+`router_id`) but whose peers are addressed by hand-configured fabric IPs produces **no checks at
+all** — a real single-reflector SPOF goes unreported. Confirmed with a 3-node fixture before the fix.
+
+**Assessment.** The *finding* is correct and important: a check that passes because it cannot
+resolve a peer is worse than no check. The *suggested fix* ("also index `routing.peers[].address`
+into `ipToName`") is not: a peer address belongs to the **remote** router, so indexing it under the
+declaring instance would attribute the neighbour's address to the wrong node and corrupt every
+topology rule that uses the map. It would also be circular — the mapping we need is exactly the
+thing that is missing.
+
+**Fixed differently:**
+- new optional `routing.address` field: the instance's own peer-visible IPv4, used only for
+  resolution (`routing.address` > `networks[].ipv4` > `routing.router_id`), never configured;
+- a new static check `routing/unresolved-peer` warns for every unresolved **iBGP** peer, naming the
+  address, the declaring instances, and the fix — so an unresolvable fabric can never pass
+  silently (eBGP off-fleet peers are excluded by design);
+- annotated reflectors (`role: reflector`) now participate in the single-reflector check under an
+  opaque address identity when no instance declares them, so the SPOF is still reported; the
+  partial-redundancy rule deliberately still requires resolved instance identities (it must name the
+  missing reflector).
+
+The reviewer's lab fabric can now be analysed either by adding `routing.address` to each instance or
+by reading the new warning that says exactly that.
+
+### F1 — OVS permission error lacked an operator hint (accepted)
+
+Reproduced with a stand-in `ovs-vsctl` returning the daemon's `Permission denied`. The raw error was
+correct but actionless. `RunnerError` now appends a hint for permission failures: run with
+sufficient privileges, grant the user access to the OVS DB socket, or declare a privileged
+`ovs.hosts` transport. Covered by unit tests; verified end-to-end with a fake `ovs-vsctl`.
+
+### F2 — `ovs status` accepts `--hosts`, `ovs plan` did not (accepted)
+
+Verified: `status` had the flag, `plan` read only `ovs.hosts` from manifests. `lxm ovs plan` now
+accepts `--hosts NAME=TARGET` as an override of a declared host for one run (same NAME-key concept
+as `status`), with malformed overrides exiting 2. The remaining asymmetry is intentional: `plan`
+needs the manifest for the desired state, while `status` can run with no manifest at all. Both are
+documented. Covered by a command integration test that asserts the override reaches the manager.
+
+### F4 — `ovs.bridges[].member` "required in practice but not obvious" (partially accepted)
+
+**Not accepted as stated:** `member` is not required. Omitting it targets the local host, which is
+the correct and documented behaviour when lxm runs on the OVS node itself; making it required would
+break that single-host shape. Marking it "required" in the field table would be wrong.
+
+**Accepted part:** the documentation did not call out *when* it matters, and the resulting error
+("ovs-vsctl not found on host local") did not say how to fix it. Fixed both:
+- `OVS-SPEC.md` §3.2, `SPEC_MANIFEST.md` §3.15 and the manifest reference now state that `member`
+  selects the owning node and that omission targets the machine lxm runs on, which is only correct
+  on the OVS node;
+- the missing-binary error now explains the local-host default and the `member`/`ovs.hosts` fix
+  (local variant differs from the remote-host variant);
+- the how-to shows the `lab: local` versus remote-node shapes and the `--hosts` override.
+
+Neither the reviewer's live-lab verification nor the fixes changed the pre-existing assessment:
+the raw-OVS apply path remains live-unverified in this environment (registered in TESTING.md §2.1).

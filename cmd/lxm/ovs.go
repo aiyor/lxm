@@ -60,8 +60,7 @@ func newOvsStatusCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Wr
 			if err != nil {
 				return &exitError{code: 2, err: err}
 			}
-			manager := ovs.NewManager(&config.OvsConfig{Hosts: hosts})
-			status, err := manager.Status(ctx)
+			status, err := newOvsStatusProbe(&config.OvsConfig{Hosts: hosts}).Status(ctx)
 			if err != nil {
 				return &exitError{code: 4, err: fmt.Errorf("collecting raw OVS status: %w", err)}
 			}
@@ -252,16 +251,23 @@ func ovsYesNo(value bool) string {
 // newOvsPlanCmd computes the raw-OVS reconciliation plan (OVS-SPEC §9). It is
 // always read-only; the global --dry-run flag is accepted as a no-op.
 func newOvsPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, logger *slog.Logger) *cobra.Command {
+	var hostFlags []string
 	cmd := &cobra.Command{
 		Use:   "plan <file|dir>",
 		Short: "Compute the raw-OVS reconciliation plan without applying it",
 		Long: "Load manifests, union their ovs: blocks, observe live OVS state over the\n" +
 			"configured transport and print the reconciliation steps. No live state is mutated;\n" +
-			"--dry-run is accepted as a no-op. Applying raw-OVS state is performed by lxm apply.",
+			"--dry-run is accepted as a no-op. Applying raw-OVS state is performed by lxm apply.\n\n" +
+			"--hosts NAME=TARGET overrides the target of a host declared in ovs.hosts (the same NAME\n" +
+			"key concept as lxm ovs status), for example to point a lab manifest at a reachable node.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if opts.format != "text" && opts.format != "json" {
 				return &exitError{code: 2, err: fmt.Errorf("invalid format %q, expected text|json", opts.format)}
+			}
+			hostOverrides, err := parseOvsHostFlags(hostFlags)
+			if err != nil {
+				return &exitError{code: 2, err: err}
 			}
 			target := args[0]
 			if _, statErr := os.Stat(target); statErr != nil {
@@ -297,7 +303,19 @@ func newOvsPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writ
 				return nil
 			}
 
-			manager := ovs.NewManager(unioned)
+			// --hosts override (PR-review finding F2): the manifest declares the
+			// logical host keys; the flag retargets an address without editing
+			// the manifest, matching `lxm ovs status --hosts` semantics.
+			if len(hostOverrides) > 0 {
+				if unioned.Hosts == nil {
+					unioned.Hosts = make(map[string]string, len(hostOverrides))
+				}
+				for name, target := range hostOverrides {
+					unioned.Hosts[name] = target
+				}
+			}
+
+			manager := newOvsManager(unioned)
 			steps, err := manager.Plan(ctx)
 			if err != nil {
 				var configErr *ovs.ConfigError
@@ -320,6 +338,7 @@ func newOvsPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writ
 		},
 	}
 	cmd.Flags().StringVar(&opts.format, "format", "text", "Output format (text|json)")
+	cmd.Flags().StringArrayVar(&hostFlags, "hosts", nil, "Override an ovs.hosts target as NAME=TARGET, repeatable (TARGET: local or ssh://[user@]host[:port])")
 	return cmd
 }
 

@@ -17,6 +17,7 @@ import (
 // fakeOvsManager records plan/apply calls for the command-layer integration
 // tests. It implements ovsManager.
 type fakeOvsManager struct {
+	cfg       *config.OvsConfig
 	steps     []plan.OVSStep
 	results   []ovs.Result
 	planErr   error
@@ -40,7 +41,10 @@ func (f *fakeOvsManager) Apply(ctx context.Context, steps []plan.OVSStep) ([]ovs
 func withFakeOvsManager(t *testing.T, fakeMgr *fakeOvsManager) {
 	t.Helper()
 	prev := newOvsManager
-	newOvsManager = func(cfg *config.OvsConfig) ovsManager { return fakeMgr }
+	newOvsManager = func(cfg *config.OvsConfig) ovsManager {
+		fakeMgr.cfg = cfg
+		return fakeMgr
+	}
 	t.Cleanup(func() { newOvsManager = prev })
 }
 
@@ -165,6 +169,35 @@ func TestRun_Apply_OvsSteps(t *testing.T) {
 	}
 	if _, _, err := driver.GetInstance(t.Context(), "ovsbox"); err != nil {
 		t.Errorf("instance should still have been created: %v", err)
+	}
+}
+
+// TestRun_OvsPlan_HostOverrides covers PR-review finding F2: `lxm ovs plan`
+// accepts --hosts NAME=TARGET as an override of the manifest's ovs.hosts,
+// matching `lxm ovs status` semantics.
+func TestRun_OvsPlan_HostOverrides(t *testing.T) {
+	dir := ovsFleet(t)
+	fakeMgr := &fakeOvsManager{steps: []plan.OVSStep{{Kind: "create_bridge", Bridge: "ovslab0", Host: "lab", Changed: true}}}
+	withFakeOvsManager(t, fakeMgr)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"ovs", "plan", dir, "--hosts", "lab=ssh://root@10.9.9.9"}, &stdout, &stderr, nil)
+	if code != 0 {
+		t.Fatalf("ovs plan returned %d, want 0. Stderr: %s", code, stderr.String())
+	}
+	if fakeMgr.cfg == nil {
+		t.Fatal("manager did not receive the OVS config")
+	}
+	if got := fakeMgr.cfg.Hosts["lab"]; got != "ssh://root@10.9.9.9" {
+		t.Errorf("host override not applied: lab=%q", got)
+	}
+
+	// Malformed --hosts is a usage error (exit 2) and must not reach the manager.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"ovs", "plan", dir, "--hosts", "lab"}, &stdout, &stderr, nil)
+	if code != 2 {
+		t.Fatalf("malformed --hosts returned %d, want 2. Stderr: %s", code, stderr.String())
 	}
 }
 

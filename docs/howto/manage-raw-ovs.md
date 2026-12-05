@@ -26,7 +26,9 @@ alone.
 * lxm installed ([Installation](../getting-started/installation.md))
 * Open vSwitch installed on every target host (`apt install openvswitch-switch`), with
   `ovs-vsctl`, `ovs-ofctl` and `ip` on `PATH`
-* Permission on the target host to talk to the OVS database and configure interfaces
+* Permission on the target host to talk to the OVS database and configure interfaces — lxm never
+  injects `sudo`, so run it as a user that can open `/var/run/openvswitch/db.sock` or declare a
+  privileged transport (`ssh://root@…`) in `ovs.hosts`
 * For remote hosts: key-based ssh access that works non-interactively (lxm uses
   `BatchMode=yes`, so a key or host-key prompt fails the command instead of hanging)
 * [Authoring Manifests](author-manifests.md) — in particular the `include:`/`base: true` pattern
@@ -119,6 +121,16 @@ networks:
     parent: lxdbr0
 ```
 
+!!! tip "Every bridge needs a `member` unless lxm runs on the OVS node"
+
+    `ovs.hosts` names logical OVS nodes, and `bridges[].member` selects one. With `member` omitted
+    the bridge is planned and applied against **the machine lxm itself runs on** — correct only when
+    that is the OVS node (as in the `lab: local` example). On the usual setup (lxm on a management
+    host, OVS on the cluster nodes) set `member:` to the real node, otherwise the plan fails with a
+    confusing "host local" error. Note that a `member` must already be declared under `ovs.hosts`;
+    `lxm ovs plan --hosts NAME=TARGET` can then retarget that name for one run without editing the
+    manifest.
+
 ## 2. Check the host before changing anything
 
 `lxm ovs status` probes each OVS host and classifies every bridge by ownership. Without `--hosts`
@@ -194,18 +206,21 @@ Reading the plan:
   QoS and telemetry. `lxm ovs plan --format json` emits the same steps inside the standard result
   document under `plan.ovs_steps`; observation steps carry `"changed": false` and must not be
   applied.
+* `--hosts NAME=TARGET` overrides an `ovs.hosts` target for this run (same NAME key as
+  `lxm ovs status`), e.g. `lxm ovs plan . --hosts lab=ssh://root@10.30.1.10` when the lab node moved
+  or needs a privileged transport.
 
 ## 4. Apply
 
-`lxm apply` runs the raw-OVS steps as part of its normal reconciliation, after the network phase and
-before instance steps: create the bridge, add its internal ports and addresses, install flows,
-attach mirrors, set policing, configure exporters. A re-apply against a reconciled switch changes
-nothing.
+`lxm apply` runs the raw-OVS steps as part of its normal reconciliation, **before** the network and
+instance phases: create the bridge, add its internal ports and addresses, install flows, attach
+mirrors, set policing, configure exporters. A failure in a raw-OVS step aborts the apply before any
+instance is touched, and a re-apply against a reconciled switch changes nothing.
 
 !!! note "Apply output is illustrative"
 
-    The apply transcript is not shown verbatim here because the raw-OVS apply wiring is landing
-    together with this provider; run `lxm ovs plan` first and inspect the steps before applying.
+    The apply transcript is not shown verbatim here because this feature was developed on a host
+    without an OVS daemon; run `lxm ovs plan` first and inspect the steps before applying.
 
 ```console
 $ lxm apply docs/examples/ovs/
@@ -247,7 +262,8 @@ cookie belong to someone else and lxm will never change or delete them.
 | `bridge "x": fail_mode is immutable after creation` (`3`) | `fail_mode`/`datapath_id` changed for an existing bridge | Recreate the bridge outside lxm, or revert the manifest. |
 | `flow ids "a" and "b" compile to the same cookie` (`3`) | Two flow ids on one bridge hash to the same `crc32` | Rename one flow `id`, or change `cookie_prefix`. |
 | `mirror "m": output_port "p" is not attached to the bridge and is not a declared l3 port` (`3`) | A mirror references a port that does not exist | Declare the port under `l3_ports[]` or attach the physical port first. |
-| `ovs command failed … ovs-vsctl: executable file not found in $PATH` (`4`) | OVS is not installed on the target host | `apt install openvswitch-switch` on that host. |
+| `ovs command failed … ovs-vsctl: executable file not found in $PATH` (`4`) | OVS is not installed on the target host — or `bridges[].member` is missing and this is the *local* host | Fix the hint in the error: install `openvswitch-switch` on the host, or set `bridges[].member` to the node that runs OVS. |
+| `ovs command failed … database connection failed (Permission denied)` (`4`) | The OVS database socket is not readable by your user (lxm never injects `sudo`) | Run as a user allowed to open `/var/run/openvswitch/db.sock`, grant that access, or use a privileged transport (`ssh://root@…`) in `ovs.hosts`. The error message states these options. |
 | `ovs command failed on host "lab" … ssh: … Connection refused` (`4`) | Remote transport is not reachable (or the key prompts) | Check the `ovs.hosts` target and that `ssh -o BatchMode=yes` works. |
 | Warning: `bridge "x" exists and is not marked lxm-managed; it may be owned by Incus` | You declared a bridge lxm did not create | Verify who owns it. If Incus created it, use a different name — do not dual-manage. |
 | Warning: `N foreign flow(s) … left untouched` | Another controller installed flows on the bridge | Expected and safe: lxm never touches them. Give the other controller a different cookie tag. |

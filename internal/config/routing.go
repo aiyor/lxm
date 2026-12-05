@@ -18,10 +18,17 @@ import (
 
 // RoutingConfig declares one instance's routing participation.
 type RoutingConfig struct {
-	Daemon    string        `yaml:"daemon,omitempty" json:"daemon,omitempty"`
-	Role      string        `yaml:"role,omitempty" json:"role,omitempty"`
-	LocalAS   int64         `yaml:"local_as,omitempty" json:"local_as,omitempty"`
-	RouterID  string        `yaml:"router_id,omitempty" json:"router_id,omitempty"`
+	Daemon   string `yaml:"daemon,omitempty" json:"daemon,omitempty"`
+	Role     string `yaml:"role,omitempty" json:"role,omitempty"`
+	LocalAS  int64  `yaml:"local_as,omitempty" json:"local_as,omitempty"`
+	RouterID string `yaml:"router_id,omitempty" json:"router_id,omitempty"`
+	// Address is this instance's own address as seen by its routing peers. It
+	// is an assertion-model input only: lxm never configures it. Static
+	// topology checks resolve a peer address against every instance's
+	// Address, networks[].ipv4 and RouterID (in that order); declaring the
+	// peer-visible address here lets a fabric whose BGP sessions use interface
+	// addresses distinct from the declared RouterID be analysed.
+	Address   string        `yaml:"address,omitempty" json:"address,omitempty"`
 	Peers     []RoutingPeer `yaml:"peers,omitempty" json:"peers,omitempty"`
 	Originate []string      `yaml:"originate,omitempty" json:"originate,omitempty"`
 }
@@ -79,6 +86,13 @@ func ValidateRouting(instance string, r *RoutingConfig) error {
 	}
 	if r.RouterID != "" && strings.Contains(r.RouterID, ":") {
 		return fmt.Errorf("%s: router_id %q must be an IPv4 address", where, r.RouterID)
+	}
+	if r.Address != "" {
+		ip := net.ParseIP(r.Address)
+		if ip == nil || ip.To4() == nil {
+			return fmt.Errorf("%s: address %q is not an IPv4 address (the peer-visible address, used only for topology checks)", where, r.Address)
+		}
+		r.Address = ip.To4().String()
 	}
 	hasFabric := len(r.Peers) > 0 || len(r.Originate) > 0
 	if hasFabric && r.LocalAS == 0 {
@@ -170,6 +184,7 @@ func CopyRouting(r *RoutingConfig) *RoutingConfig {
 		Role:      r.Role,
 		LocalAS:   r.LocalAS,
 		RouterID:  r.RouterID,
+		Address:   r.Address,
 		Peers:     slices.Clone(r.Peers),
 		Originate: slices.Clone(r.Originate),
 	}

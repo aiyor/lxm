@@ -2750,6 +2750,7 @@ routing:
   role: speaker
   local_as: 65001
   router_id: 10.30.4.11
+  address: 10.30.4.11
   peers:
     - address: 10.30.4.1
       remote_as: 65000
@@ -2815,4 +2816,39 @@ func TestCollectOvs_OwnershipInvariant(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "exactly one owner") {
 		t.Errorf("unexpected error: %v", err)
 	}
+}
+
+// TestValidateRouting_Address covers the F3 follow-up from the PR review: an
+// instance may declare its peer-visible routing address explicitly, so the
+// static topology checks can resolve peers in fabrics whose BGP session
+// addresses are not the declared router-id.
+func TestValidateRouting_Address(t *testing.T) {
+	t.Run("valid IPv4 address is canonicalised", func(t *testing.T) {
+		r := &RoutingConfig{
+			Daemon: "frr", Role: "speaker", LocalAS: 65000,
+			Address: "::ffff:10.30.4.11", // IPv4-mapped form canonicalises to the v4 text
+			Peers:   []RoutingPeer{{Address: "10.30.4.1", RemoteAS: 65000, Role: "reflector"}},
+		}
+		if err := ValidateRouting("r1", r); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if r.Address != "10.30.4.11" {
+			t.Errorf("address = %q, want canonical 10.30.4.11", r.Address)
+		}
+	})
+
+	t.Run("IPv6 is rejected", func(t *testing.T) {
+		r := &RoutingConfig{Address: "2001:db8::1"}
+		err := ValidateRouting("r1", r)
+		if err == nil || !strings.Contains(err.Error(), "not an IPv4 address") {
+			t.Fatalf("expected IPv4 error, got: %v", err)
+		}
+	})
+
+	t.Run("garbage is rejected", func(t *testing.T) {
+		r := &RoutingConfig{Address: "not-an-ip"}
+		if err := ValidateRouting("r1", r); err == nil {
+			t.Fatal("expected an error for a non-IP routing.address")
+		}
+	})
 }

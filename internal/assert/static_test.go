@@ -425,3 +425,62 @@ func TestStaticChecksEmptyFleet(t *testing.T) {
 		t.Fatalf("StaticChecks(nil config) = %+v, want empty", checks)
 	}
 }
+
+// F3 (PR review): peer resolution must not depend on which addressing
+// convention the manifest happened to use. routing.address is the explicit
+// per-instance peer-visible address used by the topology checks.
+func TestStaticChecksPeerResolutionByRoutingAddress(t *testing.T) {
+	rr := testConfig("rr-01", withRouting(&config.RoutingConfig{
+		Daemon: "frr", Role: "reflector", LocalAS: 65000, Address: "10.0.0.2",
+		Peers: []config.RoutingPeer{peer("10.0.0.3", 65000, "client", true)},
+	}))
+	// Clients declare no NIC addresses; only routing.address identifies them.
+	speaker := func(name, address string) *config.Config {
+		return testConfig(name, withRouting(&config.RoutingConfig{
+			Daemon: "frr", Role: "speaker", LocalAS: 65000, Address: address,
+			Peers: []config.RoutingPeer{peer("10.0.0.2", 65000, "reflector", false)},
+		}))
+	}
+	checks := StaticChecks([]*config.Config{rr, speaker("speaker-01", "10.0.0.3"), speaker("speaker-02", "10.0.0.4")})
+	requireWarning(t, checks, "routing/single-reflector",
+		"single route reflector rr-01 is a control-plane SPOF for 2 client(s)")
+	requireNoWarning(t, checks, "routing/unresolved-peer")
+}
+
+// F3 (PR review): an unresolvable iBGP topology must never pass silently. When
+// no instance declares the peer-visible address, report it — and still detect
+// the SPOF structurally from the reflector role annotation.
+func TestStaticChecksUnresolvedIBGPPeers(t *testing.T) {
+	base := func(name, role string, peers ...config.RoutingPeer) *config.Config {
+		return testConfig(name, withRouting(routing(role, 65000, nil, peers...)))
+	}
+	checks := StaticChecks([]*config.Config{
+		base("rr-01", "reflector"),
+		base("speaker-01", "speaker", peer("10.0.0.2", 65000, "reflector", false)),
+		base("speaker-02", "speaker", peer("10.0.0.2", 65000, "reflector", false)),
+	})
+	// No address is declared anywhere: the peer is unresolved...
+	requireWarning(t, checks, "routing/unresolved-peer",
+		"iBGP peer 10.0.0.2 (declared by speaker-01, speaker-02) cannot be resolved to a declared instance")
+	// ...but the SPOF is still detectable from the role annotation, using the
+	// opaque address as the reflector identity.
+	requireWarning(t, checks, "routing/single-reflector",
+		"single route reflector 10.0.0.2 is a control-plane SPOF for 2 client(s)")
+	// The partial-redundancy rule needs per-instance identities; it must not
+	// invent a second reflector out of the same unresolved address.
+	requireNoWarning(t, checks, "routing/reflector-redundancy")
+}
+
+// eBGP neighbours are commonly off-fleet: an unresolved eBGP peer is expected
+// and must not produce the iBGP resolution warning.
+func TestStaticChecksUnresolvedEBGPExcluded(t *testing.T) {
+	checks := StaticChecks([]*config.Config{
+		testConfig("border-01", withNIC("10.0.0.2", "transit"), withRouting(routing("speaker", 65000, nil,
+			peer("192.0.2.1", 65001, "peer", false)))),
+		testConfig("border-02", withNIC("10.0.0.3", "transit"), withRouting(routing("speaker", 65000, nil,
+			peer("192.0.2.5", 65002, "peer", false)))),
+		testConfig("speaker-01", withNIC("10.0.0.4", "transit"), withRouting(routing("speaker", 65000, nil,
+			peer("10.0.0.2", 65000, "peer", false)))),
+	})
+	requireNoWarning(t, checks, "routing/unresolved-peer")
+}

@@ -1,7 +1,9 @@
 package ovs
 
 import (
+	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 )
 
@@ -39,10 +41,40 @@ func (e *RunnerError) Error() string {
 		host = LocalHost
 	}
 	msg := fmt.Sprintf("ovs command failed on host %q: %s: %v", host, e.Command, e.Err)
-	if e.Stderr != "" {
-		msg += ": " + e.Stderr
+	stderr := strings.TrimSpace(e.Stderr)
+	if stderr != "" {
+		msg += ": " + stderr
+	}
+	if hint := ovsErrorHint(host, stderr, e.Err); hint != "" {
+		msg += "\n  hint: " + hint
 	}
 	return msg
+}
+
+// ovsErrorHint turns the two failures operators hit first — an unreadable OVS
+// database socket and a missing ovs-vsctl binary — into actionable guidance
+// instead of a raw daemon error (PR-review findings F1/F4). It returns "" when
+// it has nothing specific to add.
+func ovsErrorHint(host, stderr string, err error) string {
+	combined := strings.ToLower(stderr)
+	if err != nil {
+		combined += " " + strings.ToLower(err.Error())
+	}
+	if strings.Contains(combined, "permission denied") || strings.Contains(combined, "access denied") {
+		return "the OVS database socket is not accessible to this user; run lxm with sufficient privileges (root, or a user in the group owning /var/run/openvswitch/db.sock), grant that access, or declare a privileged transport for this host in ovs.hosts (e.g. ssh://root@node)"
+	}
+	var execErr *exec.Error
+	missingBinary := errors.As(err, &execErr) ||
+		strings.Contains(combined, "executable file not found") ||
+		strings.Contains(combined, "not found in $path") ||
+		strings.Contains(combined, "command not found")
+	if missingBinary {
+		if host == "" || host == LocalHost {
+			return "ovs-vsctl is not installed or not on PATH on this machine; if this bridge runs on another node, set ovs.bridges[].member and declare that node under ovs.hosts"
+		}
+		return "ovs-vsctl is not installed or not on PATH on the remote host; install openvswitch-switch there"
+	}
+	return ""
 }
 
 func (e *RunnerError) Unwrap() error { return e.Err }

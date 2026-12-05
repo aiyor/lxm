@@ -104,7 +104,7 @@ ovs:
     lab: local                   # or ssh://[user@]host[:port]
   bridges:
     - name: lxm-lab0             # 1–15 chars, starts with a letter
-      member: lab                # key in ovs.hosts; omit for the local host
+      member: lab                # key in ovs.hosts; REQUIRED when lxm runs elsewhere
       fail_mode: secure          # standalone | secure; immutable after create
       datapath_id: "00000000000000a1"  # optional pin; immutable after create
       flows: [...]               # OpenFlow, reconciled by id → cookie
@@ -128,7 +128,7 @@ ovs:
 | Field | Type | Required | Semantics |
 | :-- | :-- | :-- | :-- |
 | `name` | string | yes | OVS bridge name, 1–15 chars `[a-zA-Z][a-zA-Z0-9_-]*`. Identity for reconciliation. |
-| `member` | string | no | Key in `ovs.hosts`. Empty/absent = the local host. |
+| `member` | string | no | Key in `ovs.hosts`: the node whose `ovs-vswitchd` owns this bridge. Empty/absent = **the machine lxm itself runs on** — set it whenever the bridge lives on a declared remote node, otherwise the plan/apply targets the wrong host (and fails confusingly when that host has no OVS). |
 | `fail_mode` | `standalone` \| `secure` | no | Set at create. **Immutable** after creation: drift is a plan error (§7.2). Absent = leave OVS default. |
 | `datapath_id` | 1–16 hex digits | no | Pins the datapath ID via `other-config:datapath-id` at create. **Immutable** after creation. |
 | `flows` | list | no | §3.3. |
@@ -536,7 +536,7 @@ alone; note says it may be Incus-managed). Exits 4 when no host is reachable. Se
 ### 9.2 `lxm ovs plan`
 
 ```
-lxm ovs plan <file|dir> [--format text|json]
+lxm ovs plan <file|dir> [--format text|json] [--hosts NAME=TARGET ...]
 ```
 
 Loads manifests exactly like other commands (`discoverYAMLFiles` → `config.LoadConfig` →
@@ -555,9 +555,19 @@ Raw OVS plan: 6 change(s), 6 step(s)
   * reconcile_sflow lxm-lab0 (member lab): create targets=10.0.0.5:6343
 ```
 
+`--hosts NAME=TARGET` overrides the target of a host declared in `ovs.hosts` (the same logical
+NAME key used by `lxm ovs status`), so a lab manifest can be pointed at a reachable node without
+editing it. Manifest validation still requires `bridges[].member` to name a declared host.
+
 `--format json` emits the standard `lxm/result/v1` envelope with the steps in `plan.ovs_steps`.
 Observational steps appear with `"changed": false` and their `warnings`; consumers must not execute
 them.
+
+**Error hints.** Transport failures are reported with an actionable hint when recognizable: a
+`Permission denied` from the OVS database socket suggests running with sufficient privileges,
+granting socket access, or declaring a privileged `ovs.hosts` transport; a missing `ovs-vsctl`
+explains that the bridge defaults to the local host and how to declare `bridges[].member` /
+`ovs.hosts` for a remote node. The raw command, host, and daemon stderr are always included.
 
 Exit codes: §7.4.
 

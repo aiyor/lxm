@@ -427,6 +427,9 @@ import (
 	role?:       "speaker" | "reflector"
 	local_as?:   int & >0 & <=4294967295
 	router_id?:  string
+	// The instance's own peer-visible IPv4 address, used by the static
+	// topology checks to resolve peers (observation only; never configured).
+	address?:    string & =~"^([0-9]{1,3}\\.){3}[0-9]{1,3}$"
 	peers?:      [...#RoutingPeerObj]
 	originate?:  [...string]
 })

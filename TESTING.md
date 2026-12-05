@@ -312,9 +312,10 @@ and `internal/config` (validation/inference). `cmd/lxm/verify.go` prints the che
 
 #### Test Scenarios:
 1. **Static topology rules**: single route reflector with ≥2 clients warns (`routing/single-reflector`); two reflectors with a client missing one warns (`routing/reflector-redundancy`); overlapping `originate` prefixes warn (`routing/prefix-overlap`); originate-and-peer-with-overlapping-origin warns (`routing/degenerate-topology`); reflector/client on different parents without `next_hop_self` warns (`topology/next-hop`); mixed-MTU multicasts warn (`mtu/mixed-path`); unresolved assertion references warn.
-2. **Live probes**: ICMP/TCP reachability ok/drift; path-MTU DF probe drifts when the payload is not end-to-end usable; `bgp-peer` established-with-low-`PfxRcd` drifts; prefix absent from the RIB vs absent from the BGP table are distinct drifts; RIB-failure drift; `path-diversity` below `min_paths` drifts; missing `vtysh`/`ping` is a `skip` with the reason (never a pass); `severity: warn` drift does not fail the command.
-3. **Surfaces**: `lxm plan` prints `Checks:` and serialises `plan.checks[]`; `lxm apply` runs the same live probes post-convergence and exits 8 on drift without rolling back; `lxm verify` reports the same checks read-only (`--static-only`/`--skip-static`).
-4. **Compile gate**: `docs/examples/routing/` compiles with zero `CONFIG_WARN` and its static checks report the intentional single-reflector warning.
+2. **Addressing resolution (PR-review F3)**: peers resolve via `routing.address`, `networks[].ipv4` and `router_id`; an unresolved **iBGP** peer warns (`routing/unresolved-peer`) instead of silently disabling the topology rules; an annotated reflector remains analysable under its raw address when no instance declares it; off-fleet eBGP peers are not reported.
+3. **Live probes**: ICMP/TCP reachability ok/drift; path-MTU DF probe drifts when the payload is not end-to-end usable; `bgp-peer` established-with-low-`PfxRcd` drifts; prefix absent from the RIB vs absent from the BGP table are distinct drifts; RIB-failure drift; `path-diversity` below `min_paths` drifts; missing `vtysh`/`ping` is a `skip` with the reason (never a pass); `severity: warn` drift does not fail the command.
+4. **Surfaces**: `lxm plan` prints `Checks:` and serialises `plan.checks[]`; `lxm apply` runs the same live probes post-convergence and exits 8 on drift without rolling back; `lxm verify` reports the same checks read-only (`--static-only`/`--skip-static`).
+5. **Compile gate**: `docs/examples/routing/` compiles with zero `CONFIG_WARN` and its static checks report the intentional single-reflector warning.
 
 ### Pillar 9: Raw Open vSwitch Provider (`ovs:`)
 
@@ -330,7 +331,8 @@ exit 3, warning propagation).
 2. **Idempotency**: re-plan after apply ⇒ zero changes; re-apply ⇒ zero mutating commands.
 3. **Objects**: bridge create/update (immutable `fail_mode`/`datapath_id` drift is a hard error), L3 internal ports + addresses/routes, SPAN mirrors, ingress policing, NetFlow/sFlow create/replace/clear; undeclared lxm objects are warned about, never deleted.
 4. **Ownership**: a bridge also declared with `driver: openvswitch` is refused (exit 3); an unmarked existing bridge warns; the lxm marker is written on create.
-5. **Surfaces**: `lxm plan` prints `OVS: N step(s)` and serialises `plan.ovs_steps[]`; warnings reach the plan warning surface; `lxm apply` runs the steps before the instance phase and records `ovs_results[]`; `lxm ovs plan|status` are read-only; `lxm doctor` reports host capability/ownership when the target dir declares `ovs:`.
+5. **Surfaces**: `lxm plan` prints `OVS: N step(s)` and serialises `plan.ovs_steps[]`; warnings reach the plan warning surface; `lxm apply` runs the steps before the network/instance phases and records `ovs_results[]`; `lxm ovs plan|status` are read-only; `lxm doctor` reports host capability/ownership when the target dir declares `ovs:`.
+6. **Operator diagnostics (PR-review F1/F2/F4)**: a `Permission denied` database-socket failure adds the privilege/socket/transport hint; a missing `ovs-vsctl` explains the local-host default and how to declare `bridges[].member`; `lxm ovs plan --hosts NAME=TARGET` overrides a declared host for one run and malformed overrides exit 2.
 
 ---
 

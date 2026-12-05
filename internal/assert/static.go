@@ -50,6 +50,7 @@ func StaticChecks(configs []*config.Config) []plan.CheckResult {
 	var out []plan.CheckResult
 	out = append(out, idx.checkSingleReflector()...)
 	out = append(out, idx.checkReflectorRedundancy()...)
+	out = append(out, idx.checkUnresolvedPeers()...)
 	out = append(out, idx.checkPrefixOverlap()...)
 	out = append(out, idx.checkDegenerateTopology()...)
 	out = append(out, idx.checkNextHop()...)
@@ -87,9 +88,17 @@ func newFleetIndex(configs []*config.Config) *fleetIndex {
 				}
 			}
 		}
-		if conf.Routing != nil && conf.Routing.RouterID != "" {
-			if _, seen := idx.ipToName[conf.Routing.RouterID]; !seen {
-				idx.ipToName[conf.Routing.RouterID] = conf.Name
+		if conf.Routing != nil {
+			// Peer addresses resolve against the instance's declared addresses.
+			// routing.address is the explicit peer-visible address; router_id
+			// is the FRR identity used as a fallback convention.
+			for _, addr := range []string{conf.Routing.Address, conf.Routing.RouterID} {
+				if addr == "" {
+					continue
+				}
+				if _, seen := idx.ipToName[addr]; !seen {
+					idx.ipToName[addr] = conf.Name
+				}
 			}
 		}
 		for _, vs := range conf.VSwitches {
@@ -116,11 +125,30 @@ func (f *fleetIndex) routingNames() []string {
 }
 
 // resolvePeer maps a declared peer address to the fleet instance that owns that
-// address. Unknown addresses (off-fleet routers, unresolved names) resolve to
-// ok == false and are ignored by the topology rules.
+// address. An instance's addresses come from its networks[].ipv4 declarations,
+// its routing.address and its routing.router_id (ROUTING-SPEC §3.1). Unknown
+// addresses (off-fleet routers, undeclared fabric addresses) resolve to
+// ok == false; checkUnresolvedPeers surfaces unresolved iBGP peers so the
+// remaining rules can never silently pass on an unresolvable topology.
 func (f *fleetIndex) resolvePeer(address string) (string, bool) {
 	name, ok := f.ipToName[address]
 	return name, ok
+}
+
+// peerIdentity canonicalises a declared peer address into a stable topology
+// identity: the resolved instance name when the address belongs to a declared
+// instance, otherwise the raw address. The raw-address fallback keeps an
+// annotated reflector meaningful even when no instance declares its address —
+// the SPOF/redundancy structure is still expressible without names
+// (ROUTING-SPEC §3.1).
+func (f *fleetIndex) peerIdentity(address string) (string, bool) {
+	if address == "" {
+		return "", false
+	}
+	if name, ok := f.resolvePeer(address); ok {
+		return name, true
+	}
+	return address, true
 }
 
 // reflectors returns the set of instances treated as route reflectors: an
@@ -129,6 +157,31 @@ func (f *fleetIndex) resolvePeer(address string) (string, bool) {
 // session's role annotation is authoritative for the far side, ROUTING-SPEC
 // §3.1).
 func (f *fleetIndex) reflectors() map[string]bool {
+	reflectors := make(map[string]bool)
+	for name, d := range f.routing {
+		if d.Config.IsReflector() {
+			reflectors[name] = true
+		}
+	}
+	for _, d := range f.routing {
+		for _, p := range d.Config.Peers {
+			if p.Role != "reflector" {
+				continue
+			}
+			if identity, ok := f.peerIdentity(p.Address); ok {
+				reflectors[identity] = true
+			}
+		}
+	}
+	return reflectors
+}
+
+// namedReflectors returns the reflectors whose owning instance is known
+// (instances declaring role: reflector, plus resolved targets of peer entries
+// annotated role: reflector). The partial-redundancy rule needs per-instance
+// identity to name the missing reflector, so it uses this set rather than the
+// opaque identities checkSingleReflector can accept.
+func (f *fleetIndex) namedReflectors() map[string]bool {
 	reflectors := make(map[string]bool)
 	for name, d := range f.routing {
 		if d.Config.IsReflector() {
@@ -191,8 +244,9 @@ func (f *fleetIndex) checkSingleReflector() []plan.CheckResult {
 		d := f.routing[client]
 		peered := make(map[string]bool)
 		for _, p := range d.Config.Peers {
-			if target, ok := f.resolvePeer(p.Address); ok && reflectors[target] {
-				peered[target] = true
+			identity, ok := f.peerIdentity(p.Address)
+			if ok && reflectors[identity] {
+				peered[identity] = true
 			}
 		}
 		if len(peered) != 1 {
@@ -223,7 +277,7 @@ func (f *fleetIndex) checkSingleReflector() []plan.CheckResult {
 // tolerate one reflector failure; a client that misses a reflector still loses
 // that reflector's routes when it fails.
 func (f *fleetIndex) checkReflectorRedundancy() []plan.CheckResult {
-	reflectors := f.reflectors()
+	reflectors := f.namedReflectors()
 	if len(reflectors) < 2 {
 		return nil
 	}
@@ -237,8 +291,9 @@ func (f *fleetIndex) checkReflectorRedundancy() []plan.CheckResult {
 		d := f.routing[client]
 		peered := make(map[string]bool)
 		for _, p := range d.Config.Peers {
-			if target, ok := f.resolvePeer(p.Address); ok && reflectors[target] {
-				peered[target] = true
+			identity, ok := f.peerIdentity(p.Address)
+			if ok && reflectors[identity] {
+				peered[identity] = true
 			}
 		}
 		if len(peered) == 0 || len(peered) >= len(reflectors) {
@@ -255,6 +310,43 @@ func (f *fleetIndex) checkReflectorRedundancy() []plan.CheckResult {
 		out = append(out, warnCheck("routing/reflector-redundancy", kindRouting, fmt.Sprintf(
 			"client %s peers with %d of %d reflectors (%s missing); every client must peer with EVERY reflector or a reflector failure still withdraws its routes",
 			client, len(peered), len(reflectors), strings.Join(missing, ", "))))
+	}
+	return out
+}
+
+// ----------------------------------------------------------------------------
+// R2b — unresolved iBGP peers (F3: never let an unresolvable topology pass)
+// ----------------------------------------------------------------------------
+
+// checkUnresolvedPeers reports iBGP peers whose address cannot be resolved to a
+// declared instance. Ignoring them would silently disable every other topology
+// rule for that fabric — a check that passes because it cannot resolve a peer
+// is worse than no check (ROUTING-SPEC §4.2). eBGP peers are deliberately
+// excluded: an off-fleet eBGP neighbour is a normal topology.
+func (f *fleetIndex) checkUnresolvedPeers() []plan.CheckResult {
+	declaredBy := make(map[string][]string)
+	for _, name := range f.routingNames() {
+		d := f.routing[name]
+		if d.Config.LocalAS == 0 {
+			continue
+		}
+		for _, p := range d.Config.Peers {
+			if p.RemoteAS != d.Config.LocalAS {
+				continue // eBGP: off-fleet neighbours are expected
+			}
+			if _, ok := f.resolvePeer(p.Address); ok {
+				continue
+			}
+			declaredBy[p.Address] = append(declaredBy[p.Address], name)
+		}
+	}
+	var out []plan.CheckResult
+	for _, address := range slices.Sorted(maps.Keys(declaredBy)) {
+		instances := declaredBy[address]
+		slices.Sort(instances)
+		out = append(out, warnCheck("routing/unresolved-peer", kindRouting, fmt.Sprintf(
+			"iBGP peer %s (declared by %s) cannot be resolved to a declared instance; declare that address on the owning instance via routing.address (or networks[].ipv4 / routing.router_id), otherwise the topology checks cannot analyse this fabric",
+			address, strings.Join(instances, ", "))))
 	}
 	return out
 }

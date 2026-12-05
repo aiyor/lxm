@@ -780,6 +780,8 @@ Usage:
 
 Unions the manifests' `ovs:` blocks, observes live OVS state over the declared transport (`local` or `ssh://…` per `ovs.hosts`) and prints bridges, flows, L3 ports, mirrors, QoS and telemetry steps. Flow steps reconcile by declared `id` → lxm-owned cookie; foreign flows are reported and never touched. Supports `--format json` (`plan.ovs_steps`).
 
+**Flags:** `--hosts NAME=TARGET` (repeatable) overrides the target of a host declared in `ovs.hosts` for this run — the same logical NAME key used by `lxm ovs status`. A bridge whose `member` is omitted targets the machine lxm runs on, so set `member` for every bridge that lives on a remote node.
+
 ### `lxm ovs status`
 
 ```

@@ -91,7 +91,8 @@ routing:
   daemon: frr                 # optional; only "frr" is modelled (default)
   role: reflector             # speaker (default) | reflector
   local_as: 65000             # required when any peer/originate is declared
-  router_id: 10.80.0.2        # optional; IPv4 only
+  router_id: 10.80.0.2        # optional; IPv4 only (FRR identity)
+  address: 10.80.0.2          # optional; own peer-visible IPv4 for topology checks
   peers:
     - address: 10.81.0.3      # neighbour IP (required)
       remote_as: 65000        # required; 1–4294967295
@@ -106,7 +107,8 @@ routing:
 | `daemon` | `"frr"` | `frr` | anything else is a config error (exit 3) |
 | `role` | `speaker \| reflector` | `speaker` | rejected otherwise |
 | `local_as` | integer | — | required when `peers` or `originate` is non-empty; range 1–4294967295 |
-| `router_id` | IPv4 string | — | must parse as an IPv4 address |
+| `router_id` | IPv4 string | — | must parse as an IPv4 address (FRR router-id identity) |
+| `address` | IPv4 string | — | own peer-visible address, used **only** by the static topology checks to resolve peers; canonicalised to dotted-quad. Never configured by lxm. |
 | `peers[].address` | IP string | — | unique per instance; must parse as IPv4 or IPv6 |
 | `peers[].remote_as` | integer | — | required; range 1–4294967295 |
 | `peers[].role` | `reflector \| client \| peer` | — | free annotation used by the static topology rules |
@@ -120,6 +122,29 @@ static rules, but both sides are expected — that is the FRR configuration shap
 
 `routing:` declares *intent*; it does not compile to devices, pods, or config files. It is stored in
 the resolved manifest (`Config.Routing`) and read by the checks only.
+
+#### 3.1.1 Peer resolution (never silently unanalysable)
+
+Every static topology rule works by resolving a declared peer address to the fleet instance that
+owns it. An instance's addresses come from, in this order:
+
+1. `routing.address` — the explicit peer-visible address;
+2. `networks[].ipv4` — the declared NIC address;
+3. `routing.router_id` — the FRR identity used as a fallback convention.
+
+The first declaration wins, matching fleet-union order. A fabric whose BGP sessions use interface
+addresses that are none of those (for example containers configured by hand outside the manifest)
+cannot be analysed, and silently passing would be worse than no check at all (review finding F3).
+Two guarantees prevent that:
+
+* **`routing/unresolved-peer`** warns for every unresolved **iBGP** peer (same `remote_as` as the
+  local AS), naming the peer address, the declaring instance(s), and the fix (`routing.address` on
+  the owning instance, or a declared `networks[].ipv4`/`router_id`). eBGP peers are excluded: an
+  off-fleet eBGP neighbour is a normal topology, not a declaration gap.
+* **Annotated reflectors stay analysable without names.** When a peer is annotated
+  `role: reflector` but its address resolves to no instance, the reflector still participates in
+  `R1` (single-reflector SPOF) under its raw address identity. `R2` (partial redundancy) needs
+  per-instance identity to name the missing reflector, so it only uses resolved reflectors.
 
 ### 3.2 `assertions:` — fleet-scoped checks
 
@@ -204,8 +229,9 @@ fleet, a fleet with no routing intent, or a fully healthy fabric return an empty
 
 ### R1 — single route reflector SPOF (#30)
 
-**Detects.** Build the fleet's IP→instance map from `networks[].ipv4` (and each `routing.router_id`),
-resolve every declared peer address to a known instance, and classify reflectors: an instance whose
+**Detects.** Build the fleet's IP→instance map from `routing.address`, `networks[].ipv4` and each
+`routing.router_id` (§3.1.1), resolve every declared peer address to a known instance (or to an
+opaque annotated-reflector address), and classify reflectors: an instance whose
 own `routing.role` is `reflector`, or any instance targeted by a peer entry annotated
 `role: reflector`. A client that peers with **exactly one** distinct reflector, in a fabric with
 **≥ 3** routing-participating instances, is dependent on that reflector. The check aggregates clients
@@ -244,6 +270,23 @@ EVERY reflector or a reflector failure still withdraws its routes
 
 A client that peers with no reflector at all is an eBGP/full-mesh topology, not partial redundancy,
 and is not reported here.
+
+### R2b — unresolved iBGP peers (false-negative guard)
+
+**Detects.** An iBGP peer (`remote_as == local_as`) whose address does not resolve to any fleet
+instance using the §3.1.1 address sources.
+
+**Why.** A topology rule that cannot resolve a peer silently produces no finding. On a fabric whose
+containers were addressed outside the manifest, the single-reflector check can therefore pass while
+describing a real SPOF — exactly the false confidence review finding F3 reproduced. Reporting the
+declaration gap makes the limitation visible instead of assuming health.
+
+**Message.** `iBGP peer <addr> (declared by <instances>) cannot be resolved to a declared instance;
+declare that address on the owning instance via routing.address (or networks[].ipv4 /
+routing.router_id), otherwise the topology checks cannot analyse this fabric`.
+
+**Not a warning for eBGP.** Off-fleet eBGP neighbours are expected; unresolved eBGP addresses are not
+reported.
 
 ### R3 — originated-prefix overlap (#29, prefix-hijack finding G3)
 
@@ -693,7 +736,9 @@ directly (no YAML dependency):
   determinism + sorting + deduplication, empty fleet.
 - **Live probes** — a scripted `provider.Driver` (the repository fake) with FRR JSON fixtures for
   both summary shapes, both BGP table shapes and the RIB shape; each probe's ok/drift/skip branch,
-  severity mapping, `Failed()` semantics, instance-address resolution, unresolved-assertion skips,
+  severity mapping, `Failed()` semantics, instance-address resolution (`routing.address` /
+  `networks[].ipv4` / `router_id`), unresolved-iBGP reporting and opaque annotated-reflector
+  identities, unresolved-assertion skips,
   and `DaemonReachable`.
 
 Commands used in CI/review:
@@ -715,9 +760,10 @@ go run ./cmd/lxm verify --static-only docs/examples/routing/
   may require fixture updates. Unparsable output degrades to `skip`, which keeps verify honest.
 - **Probes run as root.** `vtysh` and raw ICMP may need `CAP_NET_RAW`; on images without the
   capability or with `ping` restricted (`net.ipv4.ping_group_range`), the path-MTU probe skips.
-- **Static topology is the declared topology.** Addresses are resolved from `networks[].ipv4`; an
-  instance whose address is only known live cannot be classified. BGP peer addresses that point
-  off-fleet are ignored by the static rules.
+- **Static topology is the declared topology.** Addresses resolve from `routing.address`,
+  `networks[].ipv4` and `routing.router_id` (§3.1.1); an instance whose address is only known live
+  cannot be classified, so declare the peer-visible address. Unresolved **iBGP** peers are reported
+  (`R2b`) rather than silently ignored; off-fleet eBGP peers are ignored by design.
 - **Path-MTU statics are an endpoint bound.** Only the endpoint segments' declared MTUs are known;
   an intermediate routing hop with a smaller MTU is detected only by the live payload probe.
 - **No AS-path/community policy modelling.** `min_prefixes` and `path-diversity` infer policy

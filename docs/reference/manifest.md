@@ -675,7 +675,8 @@ routing:
 | `daemon` | string | `frr` | Only FRR is modelled. |
 | `role` | string | `speaker` | `reflector` marks a route reflector (feeds the SPOF check). |
 | `local_as` | int | — (required with peers/originate) | 1–4294967295. |
-| `router_id` | string | — | IPv4 address. |
+| `router_id` | string | — | IPv4 address (FRR identity). |
+| `address` | string | — | This instance's own peer-visible IPv4, used only by the static topology checks to resolve peers (never configured). Set it when BGP session addresses differ from `router_id`/`networks[].ipv4`. |
 | `peers[].address` | string | — (required) | Neighbour IP; duplicates rejected. |
 | `peers[].remote_as` | int | — (required) | 1–4294967295. |
 | `peers[].role` | string | — | `reflector`, `client` or `peer` annotation for the topology checks. |
@@ -686,6 +687,11 @@ The block merges presence-wins: a leaf's `routing:` replaces an inherited block 
 reports topology warnings derived from it (single reflector, partial reflector redundancy, prefix
 overlap, degenerate path-selection topology, next-hop traps, mixed-MTU paths), and `lxm verify` runs
 the live probes declared in `assertions:`.
+
+Peer addresses are resolved to fleet instances through `routing.address`, `networks[].ipv4` and
+`routing.router_id`. An **iBGP** peer (`remote_as` equal to the local AS) that resolves to no
+declared instance produces a `routing/unresolved-peer` warning — name the owning instance's address
+so the topology checks can analyse the fabric (off-fleet eBGP peers are ignored by design).
 
 ## Data-plane assertions (`assertions`)
 
@@ -775,7 +781,7 @@ ovs:
 | `cookie_prefix` | hex string | `0x6c78` | Non-zero 16-bit tag; lxm only ever deletes flows in its cookie range. |
 | `hosts` | map | — | OVS host targets: `local` (implicit) or `ssh://[user@]host[:port]`. |
 | `bridges[].name` | string | — (required) | OVS bridge name (1–15 chars), unique. |
-| `bridges[].member` | string | local | A key in `hosts`. |
+| `bridges[].member` | string | local | A key in `hosts`: the node that owns this bridge. Omitted means the machine lxm runs on; set it whenever OVS runs on a declared remote node. |
 | `bridges[].fail_mode` / `datapath_id` | string | — | Immutable after creation. |
 | `bridges[].flows[]` | list | — | `id` (stable identity), `priority`, `table`, `match`, ordered `actions` (symbolic, or `{raw: …}` escape hatch). |
 | `bridges[].l3_ports[]` | list | — | `name`, `ipv4`/`ipv6`, optional `routes`. |
