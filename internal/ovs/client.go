@@ -339,7 +339,7 @@ type ovsdbRow map[string]any
 // `list` emits each JSON heading as the schema column name (`list_make_table`
 // uses column->name in OVS 1.10–3.7; verified against the v2.5/v3.7 sources and
 // the issue #38 live 3.7.1 capture). OVSDB schema identifiers cannot contain
-// '-' (RFC 7047 §3), so real headings are already underscore-based and this
+// '-' (RFC 7047 §3.1), so real headings are already underscore-based and this
 // function is a no-op for genuine ovs-vsctl output.
 //
 // It is deliberately kept as the single place where row keys are produced: rows

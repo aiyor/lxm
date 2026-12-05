@@ -13,6 +13,8 @@ func statusFixtureResponder(t *testing.T) func(string, []string) (string, string
 	bridgeJSON := ovsdbTableJSON(t, []string{"name", "fail_mode", "datapath_id", "other_config"}, [][]any{
 		{"ovslab0", "secure", "0000000000000001", ovsdbMapValue(t, map[string]string{"lxm-managed": "true"})},
 		{"incusbr0", ovsdbStringSet(), ovsdbStringSet(), ovsdbMapValue(t, map[string]string{})},
+		{"offbr0", ovsdbStringSet(), ovsdbStringSet(), ovsdbMapValue(t, map[string]string{"lxm-managed": "false"})},
+		{"yesbr0", ovsdbStringSet(), ovsdbStringSet(), ovsdbMapValue(t, map[string]string{"lxm-managed": "yes"})},
 	})
 	return func(host string, argv []string) (string, string, error) {
 		if host == "lab" {
@@ -37,7 +39,14 @@ func statusFixtureResponder(t *testing.T) func(string, []string) (string, string
 
 func TestStatusClassifiesBridgesAndCapabilities(t *testing.T) {
 	t.Parallel()
-	client := NewClientWithRunner(newTestRunner(statusFixtureResponder(t)), map[string]string{
+	responder := statusFixtureResponder(t)
+	var bridgeArgv string
+	client := NewClientWithRunner(newTestRunner(func(host string, argv []string) (string, string, error) {
+		if hasArgvSuffix(joinArgv(argv), "list Bridge") {
+			bridgeArgv = joinArgv(argv)
+		}
+		return responder(host, argv)
+	}), map[string]string{
 		"lab": "ssh://lab.example",
 	})
 	status, err := client.Status(context.Background(), []string{"lab", ""})
@@ -66,17 +75,30 @@ func TestStatusClassifiesBridgesAndCapabilities(t *testing.T) {
 	if !local.Conntrack {
 		t.Errorf("conntrack = false, want true with ct_state/ct_zone capabilities: %v", local.DatapathCapabilities)
 	}
-	if len(local.Bridges) != 2 {
-		t.Fatalf("bridges = %+v, want 2", local.Bridges)
+	if len(local.Bridges) != 4 {
+		t.Fatalf("bridges = %+v, want 4", local.Bridges)
 	}
-	if local.Bridges[0].Name != "incusbr0" || local.Bridges[0].Ownership != OwnershipUnmanaged {
-		t.Errorf("bridge[0] = %+v, want unmanaged incusbr0", local.Bridges[0])
+	byName := make(map[string]BridgeStatus, len(local.Bridges))
+	for _, bridge := range local.Bridges {
+		byName[bridge.Name] = bridge
 	}
-	if local.Bridges[0].Note == "" {
-		t.Error("unmanaged bridge must carry the ownership-unknown note")
+	if incus, ok := byName["incusbr0"]; !ok || incus.Ownership != OwnershipUnmanaged || incus.Note == "" {
+		t.Errorf("incusbr0 = %+v, want unmanaged with the ownership-unknown note", byName["incusbr0"])
 	}
-	if local.Bridges[1].Name != "ovslab0" || local.Bridges[1].Ownership != OwnershipLxm || local.Bridges[1].FailMode != "secure" {
-		t.Errorf("bridge[1] = %+v, want lxm-managed ovslab0 fail-mode secure", local.Bridges[1])
+	if owned, ok := byName["ovslab0"]; !ok || owned.Ownership != OwnershipLxm || owned.FailMode != "secure" {
+		t.Errorf("ovslab0 = %+v, want lxm-managed fail-mode secure", byName["ovslab0"])
+	}
+	// Only the exact marker value true means lxm-owned; ambiguous values must
+	// not be treated as ownership (the predicate is consciously strict).
+	for _, name := range []string{"offbr0", "yesbr0"} {
+		if bridge, ok := byName[name]; !ok || bridge.Ownership != OwnershipUnmanaged {
+			t.Errorf("%s = %+v, want unmanaged (marker is not exactly \"true\")", name, byName[name])
+		}
+	}
+	// The status read requests the schema column spelling, matching the row-key
+	// convention (OVS accepts either; this pins the project convention).
+	if !strings.Contains(bridgeArgv, "other_config") || strings.Contains(bridgeArgv, "other-config") {
+		t.Errorf("status Bridge read command = %q, want the schema spelling other_config", bridgeArgv)
 	}
 
 	remote := status.Hosts[1]

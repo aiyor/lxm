@@ -346,7 +346,7 @@ and addresses of a declared L3 port in a declared address family.
 | declared route missing/different | `ip route replace <to> via <via> dev <port>` (IPv6: `ip -6 route replace …`) |
 | live route on the port not declared | warned/left in place — never deleted |
 | port exists but is not `type=internal` | **hard plan error**: refusing to hijack a foreign port |
-| internal port on a declared lxm bridge not declared | warning `internal port "<port>" on bridge "<bridge>" is not declared; left in place` |
+| internal port on a declared lxm bridge not declared | warning `internal port "<port>" on bridge "<bridge>" is not declared; left in place`. The bridge's **own local port** (OVS always creates it with the bridge's name and `type=internal`) is switch infrastructure, not user state, and is excluded — otherwise every lxm-owned bridge would warn on every plan |
 
 Addresses are compared as host CIDRs (`10.90.1.1/24` keeps its host bits); route destinations are
 compared as masked prefixes. Only address families the declaration mentions are reconciled, so an
@@ -419,7 +419,7 @@ purely to discover lxm-managed bridges no longer declared; their failure never f
 `db-ctl-base.c` normalises `-` to `_` when matching — but `list` emits each JSON heading as the OVSDB
 **schema column name** (`list_make_table` uses `column->name`; verified in the OVS 1.10/2.5/3.7
 sources and in the issue #38 live 3.7.1 capture). Schema identifiers cannot contain `-` (RFC 7047
-§3), so real headings are underscore-based (`other_config`, `fail_mode`, `datapath_id`, …).
+§3.1), so real headings are underscore-based (`other_config`, `fail_mode`, `datapath_id`, …).
 `parseOvsdbTable` canonicalises every heading to the schema spelling (defensive; a no-op for genuine
 `ovs-vsctl` output) and every row lookup uses that name. Mixing the CLI alias spelling
 (`other-config`) into a lookup silently returns nil: that is how the
@@ -613,11 +613,14 @@ without the marker is reported unmanaged/unknown, never assumed to be either.
 
 **Upgrade note (1.9.1, issue #38).** Before 1.9.1 the marker was unread, so every warning and
 observation gated on `LiveBridge.Managed` was silently suppressed. After upgrading, an already
-reconciled lxm-managed bridge is clean in `plan` (no more `update_bridge` noise), `status` reports
-`lxm-managed`, and the previously suppressed **informational** observations can appear —
-undeclared internal ports, QoS or telemetry on an lxm-owned bridge, and lxm-managed bridges no
-longer declared. All of them are `changed: false`, are never executed by `apply`, and do not change
-the never-delete/foreign-object safety rules (§2.2, §6.3).
+reconciled lxm-managed bridge is classified correctly: `plan` no longer emits the spurious
+`update_bridge`, `status` reports `lxm-managed`, and `lxm doctor` reports the lxm-managed bridge
+count per host. Previously suppressed **informational** observations can now appear — undeclared
+internal ports other than the bridge's own local port, QoS or telemetry on an lxm-owned bridge, and
+lxm-managed bridges no longer declared. The observations themselves add no commands and are never
+executed on their own; when the same bridge also has declared drift, the warning is attached to that
+changed step, which executes only the declared change. The never-delete/foreign-object safety rules
+are unchanged (§2.2, §6.3).
 
 ---
 

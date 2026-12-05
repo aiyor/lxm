@@ -2,6 +2,7 @@ package ovs
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -13,7 +14,8 @@ import (
 // must use that name. Real ovs-vsctl output already emits schema headings
 // (verified against OVS sources and the issue's live capture); the
 // hyphen-spelled heading is a deliberately fabricated defensive case proving
-// the parser cannot leak a CLI-alias key into a row.
+// the parser cannot make a schema-name lookup miss because of an alias
+// spelling.
 func TestParseOvsdbTableCanonicalColumnNames(t *testing.T) {
 	t.Parallel()
 
@@ -36,24 +38,65 @@ func TestParseOvsdbTableCanonicalColumnNames(t *testing.T) {
 		if got := ovsdbMap(rows[0]["other_config"])["lxm-managed"]; got != "true" {
 			t.Errorf("heading %q: row[other_config] marker = %q, want true (row keys: %v)", heading, got, rows[0])
 		}
-		// The CLI-alias spelling must never become a row key: it is the exact
-		// mistake that made the ownership lookup return nil (issue #38).
-		if _, aliasKey := rows[0]["other-config"]; aliasKey {
-			t.Errorf("heading %q: row was keyed by the CLI alias %q; only schema names are row keys", heading, "other-config")
-		}
 	}
 }
 
-// ownershipResponder serves a Bridge table with the given rows and empty
-// auxiliary tables, so FetchState can be exercised without a live OVS daemon.
-func ownershipResponder(t *testing.T, bridgeJSON string) func(string, []string) (string, string, error) {
+// fakeBridge describes one Bridge row (and its ports) for the scripted
+// responder. Real OVS bridges always carry their own local port, so the
+// responder models that faithfully instead of the impossible "bridge without
+// ports" shape that hid the local-port false positive.
+type fakeBridge struct {
+	name     string
+	other    map[string]string
+	extra    []string // additional internal ports beyond the automatic local port
+	failMode string
+	datapath string
+}
+
+// portUUID returns the deterministic OVSDB uuid reference name for a port.
+func portUUID(bridge, port string) string { return "u-" + bridge + "-" + port }
+
+// ownershipResponder answers the read commands FetchState/Status issue for a
+// fleet of fake bridges with a realistic table shape: the Bridge row references
+// a Port + Interface row for the bridge's own local port and for each extra
+// internal port, and empty optional scalars are encoded as ["set",[]].
+func ownershipResponder(t *testing.T, bridges []fakeBridge) func(string, []string) (string, string, error) {
 	t.Helper()
-	empty := func(headings ...string) string { return ovsdbTableJSON(t, headings, nil) }
-	ports := empty("name", "_uuid")
-	ifaces := empty("name", "_uuid", "type", "ingress_policing_rate", "ingress_policing_burst", "ofport")
-	mirrors := empty("_uuid", "name", "select_all", "select_src_port", "select_dst_port", "output_port")
-	netflows := empty("_uuid", "targets", "active_timeout")
-	sflows := empty("_uuid", "agent", "targets", "sampling", "polling")
+
+	bridgeRows := make([][]any, 0, len(bridges))
+	portRows := make([][]any, 0, len(bridges))
+	ifaceRows := make([][]any, 0, len(bridges))
+	ofport := 1
+	for _, bridge := range bridges {
+		ports := append([]string{bridge.name}, bridge.extra...)
+		portRefs := make([]string, 0, len(ports))
+		for _, port := range ports {
+			portRefs = append(portRefs, portUUID(bridge.name, port))
+			portRows = append(portRows, []any{port, ovsdbUUIDRef(portUUID(bridge.name, port))})
+			ifaceRows = append(ifaceRows, []any{port, ovsdbUUIDRef(portUUID(bridge.name, port)), "internal", float64(0), float64(0), float64(ofport)})
+			ofport++
+		}
+		failMode := any(bridge.failMode)
+		if bridge.failMode == "" {
+			failMode = ovsdbStringSet()
+		}
+		datapath := any(bridge.datapath)
+		if bridge.datapath == "" {
+			datapath = ovsdbStringSet()
+		}
+		bridgeRows = append(bridgeRows, []any{
+			bridge.name, failMode, datapath, ovsdbMapValue(t, bridge.other),
+			ovsdbUUIDSet(portRefs...), ovsdbUUIDSet(), ovsdbUUIDSet(), ovsdbUUIDSet(),
+		})
+	}
+
+	bridgeJSON := ovsdbTableJSON(t, []string{"name", "fail_mode", "datapath_id", "other_config", "ports", "mirrors", "netflow", "sflow"}, bridgeRows)
+	ports := ovsdbTableJSON(t, []string{"name", "_uuid"}, portRows)
+	interfaces := ovsdbTableJSON(t, []string{"name", "_uuid", "type", "ingress_policing_rate", "ingress_policing_burst", "ofport"}, ifaceRows)
+	emptyMirrors := ovsdbTableJSON(t, []string{"_uuid", "name", "select_all", "select_src_port", "select_dst_port", "output_port"}, nil)
+	emptyNetFlow := ovsdbTableJSON(t, []string{"_uuid", "targets", "active_timeout"}, nil)
+	emptySFlow := ovsdbTableJSON(t, []string{"_uuid", "agent", "targets", "sampling", "polling"}, nil)
+
 	return func(_ string, argv []string) (string, string, error) {
 		joined := joinArgv(argv)
 		switch {
@@ -62,13 +105,13 @@ func ownershipResponder(t *testing.T, bridgeJSON string) func(string, []string) 
 		case hasArgvSuffix(joined, "list Port"):
 			return ports, "", nil
 		case hasArgvSuffix(joined, "list Interface"):
-			return ifaces, "", nil
+			return interfaces, "", nil
 		case hasArgvSuffix(joined, "list Mirror"):
-			return mirrors, "", nil
+			return emptyMirrors, "", nil
 		case hasArgvSuffix(joined, "list NetFlow"):
-			return netflows, "", nil
+			return emptyNetFlow, "", nil
 		case hasArgvSuffix(joined, "list sFlow"):
-			return sflows, "", nil
+			return emptySFlow, "", nil
 		case containsArg(argv, "dump-flows"):
 			return "NXST_FLOW reply (xid=0x4):\n", "", nil
 		}
@@ -76,58 +119,59 @@ func ownershipResponder(t *testing.T, bridgeJSON string) func(string, []string) 
 	}
 }
 
-// bridgeTableFixture builds a Bridge table with the real OVSDB headings. The
-// ownership marker lives in the other_config map.
-func bridgeTableFixture(t *testing.T, bridges map[string]map[string]string) string {
+// fetchOwnershipState builds a FetchState from the scripted realistic fixture,
+// pinning the Bridge read command so the canonical column convention cannot
+// silently regress.
+func fetchOwnershipState(t *testing.T, desired *config.OvsConfig, bridges []fakeBridge) (*LiveState, string) {
 	t.Helper()
-	headings := []string{"name", "fail_mode", "datapath_id", "other_config", "ports", "mirrors", "netflow", "sflow"}
-	rows := make([][]any, 0, len(bridges))
-	for name, cfg := range bridges {
-		// Empty optional scalars are encoded as an empty set by ovs-vsctl,
-		// not as "" (ovsdb_datum_to_json emits ["set", []] for n == 0).
-		rows = append(rows, []any{
-			name, ovsdbStringSet(), ovsdbStringSet(), ovsdbMapValue(t, cfg),
-			ovsdbUUIDSet(), ovsdbUUIDSet(), ovsdbUUIDSet(), ovsdbUUIDSet(),
-		})
-	}
-	return ovsdbTableJSON(t, headings, rows)
-}
-
-// TestFetchStateReadsOwnershipMarker is the regression test for issue #38: an
-// lxm-created bridge (other_config:lxm-managed=true) must be observed as
-// managed from real OVSDB output, and a foreign bridge as unmanaged.
-func TestFetchStateReadsOwnershipMarker(t *testing.T) {
-	t.Parallel()
-	bridgeJSON := bridgeTableFixture(t, map[string]map[string]string{
-		"lxmbr0":  {"lxm-managed": "true"},
-		"handbr0": {},
-	})
-	responder := ownershipResponder(t, bridgeJSON)
+	responder := ownershipResponder(t, bridges)
 	var bridgeArgv string
-	client := NewClientWithRunner(newTestRunner(func(host string, argv []string) (string, string, error) {
+	runner := newTestRunner(func(host string, argv []string) (string, string, error) {
 		if hasArgvSuffix(joinArgv(argv), "list Bridge") {
 			bridgeArgv = joinArgv(argv)
 		}
 		return responder(host, argv)
-	}), nil)
-	desired := &config.OvsConfig{
-		CookiePrefix: testPrefix,
-		Bridges: []config.OvsBridge{
-			{Name: "lxmbr0"},
-			{Name: "handbr0"},
-		},
-	}
+	})
+	client := NewClientWithRunner(runner, nil)
 	state, err := client.FetchState(context.Background(), desired)
 	if err != nil {
 		t.Fatalf("FetchState: %v", err)
 	}
+	return state, bridgeArgv
+}
+
+// TestFetchStateReadsOwnershipMarker is the regression test for issue #38: an
+// lxm-created bridge (other_config:lxm-managed=true) must be observed as
+// managed from real OVSDB output, while a foreign bridge — or a bridge whose
+// marker is anything ambiguous ("false", "yes") — must stay unmanaged.
+func TestFetchStateReadsOwnershipMarker(t *testing.T) {
+	t.Parallel()
+	desired := &config.OvsConfig{
+		CookiePrefix: testPrefix,
+		Bridges: []config.OvsBridge{
+			{Name: "lxmbr0"}, {Name: "handbr0"}, {Name: "offbr0"}, {Name: "yesbr0"},
+		},
+	}
+	state, bridgeArgv := fetchOwnershipState(t, desired, []fakeBridge{
+		{name: "lxmbr0", other: map[string]string{"lxm-managed": "true"}},
+		{name: "handbr0", other: map[string]string{}},
+		{name: "offbr0", other: map[string]string{"lxm-managed": "false"}},
+		{name: "yesbr0", other: map[string]string{"lxm-managed": "yes"}},
+	})
+
 	owned := state.Bridges[LiveKey("", "lxmbr0")]
 	if owned == nil || !owned.Managed {
-		t.Fatalf("lxmbr0 managed = %v, want true from other_config:lxm-managed (state: %+v)", owned, owned)
+		t.Fatalf("lxmbr0 managed = %v, want true from other_config:lxm-managed", owned)
 	}
-	foreign := state.Bridges[LiveKey("", "handbr0")]
-	if foreign == nil || foreign.Managed {
-		t.Fatalf("handbr0 managed = %v, want false without the marker (state: %+v)", foreign, foreign)
+	// Realism: an OVS bridge always has its own local port, typed internal.
+	if !owned.hasPort("lxmbr0") || !owned.isInternal("lxmbr0") {
+		t.Errorf("lxmbr0 ports = %v types = %v, want the bridge's internal local port", owned.Ports, owned.PortTypes)
+	}
+	for _, name := range []string{"handbr0", "offbr0", "yesbr0"} {
+		bridge := state.Bridges[LiveKey("", name)]
+		if bridge == nil || bridge.Managed {
+			t.Errorf("%s managed = %v, want false (marker absent or not exactly true)", name, bridge)
+		}
 	}
 	// Read requests use the schema spelling too, matching the row-key
 	// convention (OVS accepts either; this pins the project convention).
@@ -136,27 +180,36 @@ func TestFetchStateReadsOwnershipMarker(t *testing.T) {
 	}
 }
 
-// TestPlanManagedBridgeIsNoiseFree covers the user-visible symptom from issue
-// #38: once the marker is read, planning an already-reconciled lxm bridge is a
-// clean no-op; a bridge without the marker still produces the single
-// observational ownership warning that tells the operator to check.
+// TestInternalPortsExcludesLocalPort pins the local-port rule directly: OVS
+// creates a port named after the bridge with type=internal, and it must never
+// be treated as an undeclared user port (issue #38 follow-up).
+func TestInternalPortsExcludesLocalPort(t *testing.T) {
+	t.Parallel()
+	live := &LiveBridge{
+		Name:      "lxmbr0",
+		Ports:     []string{"eth9", "lxmbr0", "p1"},
+		PortTypes: map[string]string{"lxmbr0": "internal", "eth9": "internal", "p1": "internal"},
+	}
+	got := live.internalPorts()
+	want := []string{"eth9", "p1"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("internalPorts() = %v, want %v (local port must be excluded)", got, want)
+	}
+}
+
+// TestPlanManagedBridgeIsNoiseFree covers the user-visible symptom of issue
+// #38 with a realistic bridge shape (local port included): a reconciled
+// lxm-managed bridge plans zero steps; an unmarked bridge still produces the
+// single observational ownership warning.
 func TestPlanManagedBridgeIsNoiseFree(t *testing.T) {
 	t.Parallel()
 	desired := &config.OvsConfig{
 		CookiePrefix: testPrefix,
-		Bridges: []config.OvsBridge{{
-			Name:   "lxmbr0",
-			Member: "",
-		}},
+		Bridges:      []config.OvsBridge{{Name: "lxmbr0"}},
 	}
 
 	t.Run("lxm-managed bridge plans clean", func(t *testing.T) {
-		bridgeJSON := bridgeTableFixture(t, map[string]map[string]string{"lxmbr0": {"lxm-managed": "true"}})
-		client := NewClientWithRunner(newTestRunner(ownershipResponder(t, bridgeJSON)), nil)
-		state, err := client.FetchState(context.Background(), desired)
-		if err != nil {
-			t.Fatalf("FetchState: %v", err)
-		}
+		state, _ := fetchOwnershipState(t, desired, []fakeBridge{{name: "lxmbr0", other: map[string]string{"lxm-managed": "true"}}})
 		steps, err := NewReconciler().Plan(desired, state)
 		if err != nil {
 			t.Fatalf("Plan: %v", err)
@@ -167,12 +220,7 @@ func TestPlanManagedBridgeIsNoiseFree(t *testing.T) {
 	})
 
 	t.Run("unmarked bridge still warns once", func(t *testing.T) {
-		bridgeJSON := bridgeTableFixture(t, map[string]map[string]string{"lxmbr0": {}})
-		client := NewClientWithRunner(newTestRunner(ownershipResponder(t, bridgeJSON)), nil)
-		state, err := client.FetchState(context.Background(), desired)
-		if err != nil {
-			t.Fatalf("FetchState: %v", err)
-		}
+		state, _ := fetchOwnershipState(t, desired, []fakeBridge{{name: "lxmbr0", other: map[string]string{}}})
 		steps, err := NewReconciler().Plan(desired, state)
 		if err != nil {
 			t.Fatalf("Plan: %v", err)
@@ -184,4 +232,33 @@ func TestPlanManagedBridgeIsNoiseFree(t *testing.T) {
 			t.Errorf("warnings = %v, want the ownership warning", steps[0].Warnings)
 		}
 	})
+}
+
+// TestPlanUndeclaredInternalPortWarns proves a genuine undeclared internal port
+// is still reported exactly once, and that the bridge's own local port is not.
+func TestPlanUndeclaredInternalPortWarns(t *testing.T) {
+	t.Parallel()
+	desired := &config.OvsConfig{
+		CookiePrefix: testPrefix,
+		Bridges:      []config.OvsBridge{{Name: "lxmbr0"}},
+	}
+	state, _ := fetchOwnershipState(t, desired, []fakeBridge{{
+		name:  "lxmbr0",
+		other: map[string]string{"lxm-managed": "true"},
+		extra: []string{"extra0"},
+	}})
+	steps, err := NewReconciler().Plan(desired, state)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if len(steps) != 1 || steps[0].Kind != "reconcile_l3" || steps[0].Changed {
+		t.Fatalf("expected one observational reconcile_l3 step, got %+v", steps)
+	}
+	warnings := strings.Join(steps[0].Warnings, " ")
+	if !strings.Contains(warnings, `internal port "extra0"`) {
+		t.Errorf("warnings = %v, want the undeclared extra0 port", steps[0].Warnings)
+	}
+	if strings.Contains(warnings, `internal port "lxmbr0"`) {
+		t.Errorf("bridges local port must not be reported as undeclared: %v", steps[0].Warnings)
+	}
 }

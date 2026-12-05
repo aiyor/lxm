@@ -115,13 +115,23 @@ func (b *LiveBridge) isInternal(name string) bool {
 	return b.PortTypes[name] == "internal"
 }
 
-// internalPorts returns the sorted internal port names on the bridge.
+// internalPorts returns the sorted internal port names on the bridge, excluding
+// the bridge's own local port.
+//
+// OVS creates the local port automatically with the bridge's name and
+// type=internal; it is switch infrastructure, not user state. Reporting it as an
+// undeclared lxm-managed port kept plan permanently noisy for every bridge lxm
+// owns once the ownership marker became readable (issue #38 follow-up), so it
+// is never part of the undeclared-port surface.
 func (b *LiveBridge) internalPorts() []string {
 	if b == nil {
 		return nil
 	}
 	var out []string
 	for _, port := range b.Ports {
+		if port == b.Name {
+			continue // the OVS bridge's own local port
+		}
 		if b.isInternal(port) {
 			out = append(out, port)
 		}
