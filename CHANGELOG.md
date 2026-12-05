@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.9.0](https://github.com/aiyor/lxm/compare/v1.8.0...v1.9.0) (2026-12-05)
+
+
+### Features
+
+* resolve open issues [#20](https://github.com/aiyor/lxm/issues/20)–[#34](https://github.com/aiyor/lxm/issues/34) (network staging, adoption, images, routing assertions, raw OVS) ([#35](https://github.com/aiyor/lxm/issues/35)) ([e9dc590](https://github.com/aiyor/lxm/commit/e9dc59045b0e254d910da5b41634d7cfbef601b2))
+
 ## [1.8.0](https://github.com/aiyor/lxm/compare/v1.7.0...v1.8.0) (2026-11-08)
 
 
