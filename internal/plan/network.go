@@ -26,6 +26,14 @@ type NetworkStep struct {
 	ACLPut    *provider.NetworkACLUpdateRequest `json:"acl_put,omitempty"`
 	NetPost   *provider.NetworkCreateRequest    `json:"network_post,omitempty"`
 	NetPut    *provider.NetworkUpdateRequest    `json:"network_put,omitempty"`
+
+	// Cluster staging surface (issue #23). On a clustered provider a bridge
+	// network is created in two phases: a pending stage on every member
+	// (member-specific config only), then one targetless commit carrying the
+	// cluster-wide config. StageMembers is empty on a single node.
+	StageMembers []string          `json:"stage_members,omitempty"`
+	ClusterWide  map[string]string `json:"commit_config,omitempty"`
+	MemberConfig map[string]string `json:"member_config,omitempty"`
 }
 
 // NetworkPlan is the fleet-scoped reconciliation plan for vswitches and ACLs.
@@ -38,6 +46,13 @@ type NetworkPlan struct {
 type NetworkLiveState struct {
 	Networks map[string]*provider.Network
 	ACLs     map[string]*provider.NetworkACL
+
+	// Cluster shape at plan time (issue #23, NETWORK-SPEC §8.6). Clustered is
+	// set only when the provider daemon reports a cluster; ClusterMembers then
+	// lists the member names. Both stay empty on a single node or when cluster
+	// discovery failed — a discovery error never fails a plan.
+	Clustered      bool
+	ClusterMembers []string
 }
 
 // NetworkReconciler computes the fleet-scoped network reconciliation plan.
@@ -197,12 +212,28 @@ func (r *defaultReconciler) ComputeNetworks(f *network.Fleet, live *NetworkLiveS
 
 		if !ok {
 			// missing -> create
-			np.Steps = append(np.Steps, NetworkStep{
+			post := buildNetworksPost(vs)
+			step := NetworkStep{
 				Kind:    "create_vswitch",
 				Name:    vs.Name,
 				Changed: true,
-				NetPost: buildNetworksPost(vs),
-			})
+				NetPost: post,
+			}
+			// Cluster staging surface (issue #23, NETWORK-SPEC §8.6): on a
+			// clustered provider a bridge is staged pending on every member
+			// with only its member-specific config, then committed once with
+			// the cluster-wide config. OVN networks are daemon-wide objects
+			// and are never staged per member, so they carry no staging
+			// surface.
+			if post.Type != "ovn" && live.Clustered && len(live.ClusterMembers) > 0 {
+				memberConfig, clusterWide := provider.SplitStagedNetworkConfig(*post)
+				step.StageMembers = sortedClusterMembers(live.ClusterMembers)
+				step.ClusterWide = clusterWide
+				if len(memberConfig) > 0 {
+					step.MemberConfig = memberConfig
+				}
+			}
+			np.Steps = append(np.Steps, step)
 			continue
 		}
 
@@ -277,6 +308,16 @@ func (r *defaultReconciler) ComputeNetworks(f *network.Fleet, live *NetworkLiveS
 	}
 
 	return np, nil
+}
+
+// sortedClusterMembers returns a deterministic, duplicate-free copy of the
+// cluster member names used by the two-phase staging surface (issue #23). The
+// daemon's member ordering is not guaranteed, so plan output must not depend on
+// it.
+func sortedClusterMembers(members []string) []string {
+	out := slices.Clone(members)
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // directedAllow is one allow rule tagged with its ACL direction.
@@ -537,8 +578,8 @@ func checkImmutableDrift(vs *network.VSwitch, live *provider.Network) error {
 	}
 
 	liveAddr := live.Config["ipv4.address"]
-	if liveAddr != "" && liveAddr != vs.IPv4 {
-		return fmt.Errorf("vswitch %q: subnet change %q -> %q requires migrating instances to a new vswitch name (in-place renumbering is out of scope)", vs.Name, liveAddr, vs.IPv4)
+	if !isUnmanagedAddress(liveAddr) && liveAddr != vs.IPv4 {
+		return fmt.Errorf("vswitch %q: subnet change %q -> %q would renumber attached instances; lxm does not renumber in place — declare the new subnet under a new vswitch name and migrate, or drop the ipv4: field to adopt the existing (unmanaged) addressing", vs.Name, liveAddr, vs.IPv4)
 	}
 
 	if vs.EffectiveType() == "bridge" || vs.EffectiveType() == "" {
@@ -560,6 +601,15 @@ func checkImmutableDrift(vs *network.VSwitch, live *provider.Network) error {
 		}
 	}
 	return nil
+}
+
+// isUnmanagedAddress reports whether a live ipv4.address means "no managed
+// addressing" rather than a concrete subnet: the key is absent (empty) or
+// explicitly disabled with `none` (Incus/LXD's disable value, case-insensitive).
+// A bridge with unmanaged addressing has no subnet to renumber, so adopting it
+// under a declared subnet is a safe update (issue #33 finding 2).
+func isUnmanagedAddress(addr string) bool {
+	return addr == "" || strings.EqualFold(addr, "none")
 }
 
 // aclReferenced reports whether the network's security.acls references the

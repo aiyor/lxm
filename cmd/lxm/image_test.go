@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aiyor/lxm/internal/config"
 	"github.com/aiyor/lxm/internal/plan"
 	"github.com/aiyor/lxm/internal/provider"
 	"github.com/aiyor/lxm/internal/provider/fake"
@@ -205,5 +207,153 @@ func TestRun_ApplyPlan_ImageOpRoundTrip(t *testing.T) {
 	}
 	if len(driver.Fetches) != 1 {
 		t.Fatalf("expected the planned fetch to be executed once, got %d", len(driver.Fetches))
+	}
+}
+
+// TestRun_ApplyLocalImageRef_NoFetch covers issue #21: provider-local image
+// references are never resolved through image_remotes and never fetched.
+func TestRun_ApplyLocalImageRef_NoFetch(t *testing.T) {
+	driver := fake.New()
+	driver.AddImage("", "afa7339f0b6f", provider.InstanceTypeContainer)
+	cfgFile := writeManifest(t, "name: offline-box\nimage: local:afa7339f0b6f\nstatus: present\n")
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"apply", cfgFile}, &stdout, &stderr, driver)
+	if code != 0 {
+		t.Fatalf("apply returned %d, want 0. Stderr: %s", code, stderr.String())
+	}
+	if len(driver.Fetches) != 0 {
+		t.Fatalf("provider-local image must never fetch, got %+v", driver.Fetches)
+	}
+	inst, _, err := driver.GetInstance(t.Context(), "offline-box")
+	if err != nil {
+		t.Fatalf("expected offline-box created: %v", err)
+	}
+	if got := inst.Config["user.lxm.image"]; got != "local:afa7339f0b6f" {
+		t.Errorf("expected local reference recorded, got %q", got)
+	}
+
+	// Second apply: no create, no fetch (idempotent).
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"apply", cfgFile}, &stdout, &stderr, driver)
+	if code != 0 {
+		t.Fatalf("second apply returned %d, want 0. Stderr: %s", code, stderr.String())
+	}
+	if len(driver.Fetches) != 0 {
+		t.Fatalf("second apply fetched unexpectedly: %+v", driver.Fetches)
+	}
+}
+
+// TestRun_ApplyLocalAliasRef checks the alias form of a provider-local
+// reference (already-seeded image in the provider's store).
+func TestRun_ApplyLocalAliasRef(t *testing.T) {
+	driver := fake.New()
+	driver.AddImage("lab/ubuntu-24.04", "afa7339f0b6f", provider.InstanceTypeContainer)
+	cfgFile := writeManifest(t, "name: alias-box\nimage: local:lab/ubuntu-24.04\nstatus: present\n")
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"apply", cfgFile}, &stdout, &stderr, driver)
+	if code != 0 {
+		t.Fatalf("apply returned %d, want 0. Stderr: %s", code, stderr.String())
+	}
+	if len(driver.Fetches) != 0 {
+		t.Fatalf("provider-local alias must never fetch, got %+v", driver.Fetches)
+	}
+	if _, _, err := driver.GetInstance(t.Context(), "alias-box"); err != nil {
+		t.Fatalf("expected alias-box created: %v", err)
+	}
+}
+
+// TestRun_ImageList covers `lxm image list` (issue #21).
+func TestRun_ImageList(t *testing.T) {
+	driver := fake.New()
+	driver.AddImage("lab-ubuntu", "afa7339f0b6f", provider.InstanceTypeContainer)
+	driver.Images["afa7339f0b6f"].Properties = map[string]string{"os": "Ubuntu", "release": "noble"}
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"image", "list"}, &stdout, &stderr, driver)
+	if code != 0 {
+		t.Fatalf("image list returned %d, want 0. Stderr: %s", code, stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{"FINGERPRINT", "afa7339f0b6f", "lab-ubuntu", "Ubuntu/noble"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("image list output missing %q:\n%s", want, out)
+		}
+	}
+
+	// JSON envelope carries the structured image list.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"image", "list", "--format", "json"}, &stdout, &stderr, driver)
+	if code != 0 {
+		t.Fatalf("image list --format json returned %d, want 0. Stderr: %s", code, stderr.String())
+	}
+	var env struct {
+		Images []struct {
+			Fingerprint string   `json:"fingerprint"`
+			Aliases     []string `json:"aliases"`
+			OS          string   `json:"os"`
+		} `json:"images"`
+		OK bool `json:"ok"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("decoding envelope: %v\n%s", err, stdout.String())
+	}
+	if !env.OK || len(env.Images) != 1 || env.Images[0].Fingerprint != "afa7339f0b6f" {
+		t.Fatalf("unexpected image list envelope: %+v", env)
+	}
+	if len(env.Images[0].Aliases) != 1 || env.Images[0].Aliases[0] != "lab-ubuntu" {
+		t.Errorf("unexpected aliases: %+v", env.Images[0].Aliases)
+	}
+}
+
+// TestRun_ImageImport covers `lxm image import` (issue #21): seed the provider
+// store from a simplestreams remote once, then reference it locally.
+func TestRun_ImageImport(t *testing.T) {
+	driver := fake.New()
+	type fetch struct {
+		remoteURL  string
+		alias      string
+		imageType  string
+		localAlias string
+	}
+	var got []fetch
+	driver.CopyRemoteImageFunc = func(ctx context.Context, remoteURL, alias, imageType, localAlias string) error {
+		got = append(got, fetch{remoteURL: remoteURL, alias: alias, imageType: imageType, localAlias: localAlias})
+		return nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"image", "import", "images:ubuntu/24.04", "--alias", "lab-ubuntu"}, &stdout, &stderr, driver)
+	if code != 0 {
+		t.Fatalf("image import returned %d, want 0. Stderr: %s", code, stderr.String())
+	}
+	if len(got) != 1 {
+		t.Fatalf("expected 1 import, got %+v", got)
+	}
+	wantURL := config.BuiltinImageRemotesForProvider(string(driver.ProviderType()))["images"]
+	if got[0].remoteURL != wantURL || got[0].alias != "ubuntu/24.04" || got[0].localAlias != "lab-ubuntu" {
+		t.Errorf("unexpected import call: %+v", got[0])
+	}
+	if !strings.Contains(stdout.String(), "local:lab-ubuntu") {
+		t.Errorf("expected the output to show the local reference form:\n%s", stdout.String())
+	}
+
+	// Bare local references are already local: import must refuse with exit 3.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"image", "import", "afa7339f0b6f"}, &stdout, &stderr, driver)
+	if code != 3 {
+		t.Fatalf("importing a local reference must fail with exit 3, got %d. Stderr: %s", code, stderr.String())
+	}
+
+	// Unknown remote → exit 3.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"image", "import", "nosuchremote:ubuntu/24.04"}, &stdout, &stderr, driver)
+	if code != 3 {
+		t.Fatalf("unknown remote must fail with exit 3, got %d. Stderr: %s", code, stderr.String())
 	}
 }

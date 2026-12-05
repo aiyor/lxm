@@ -12,8 +12,15 @@ import (
 #LocalAlias:  =~"^[a-zA-Z0-9_\\.\\-]+$"
 #RemoteAlias: =~"^[a-zA-Z0-9_\\.\\-]+:[a-zA-Z0-9_\\.\\-/]+$"
 
-// LXD Image identity: hex fingerprint, local alias, or remote:alias
-#ImageRef: #Fingerprint | #LocalAlias | #RemoteAlias
+// Provider-local image reference (issue #21): the reserved "local:" prefix
+// means "use the managed provider's own image store; never resolve through
+// image_remotes and never fetch". Accepts a fingerprint or a local alias.
+// Go validates the inner reference (IMAGE-SPEC §2.1).
+#ProviderLocalImageRef: =~"^local:[a-zA-Z0-9_./\\-]+$"
+
+// LXD Image identity: hex fingerprint, local alias, remote:alias, or an
+// explicit provider-local reference.
+#ImageRef: #Fingerprint | #LocalAlias | #RemoteAlias | #ProviderLocalImageRef
 
 // POSIX Environment Variable identifier
 #EnvKey: =~"^[a-zA-Z_][a-zA-Z0-9_]*$"
@@ -292,6 +299,163 @@ import (
 })
 
 // ============================================================================
+// Raw Open vSwitch provider (OVS-SPEC, issue #26)
+//
+// The regexes are coarse authoring gates; semantic validation (uniqueness,
+// port references, action grammar, normalisation) runs Go-side in
+// internal/config/ovs.go so errors name the offending flow/port.
+// ============================================================================
+
+#OvsBridgeName:  string & =~"^[a-zA-Z][a-zA-Z0-9_-]{0,14}$"
+#OvsPortName:    string & =~"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$"
+#OvsFlowID:      string & =~"^[a-z0-9][a-z0-9_.-]{0,63}$"
+#OvsCookiePrefix: string & =~"^0x[0-9a-fA-F]{1,6}$"
+#OvsHostURL:     string & =~"^(local|ssh://[A-Za-z0-9_.@:/-]+)$"
+#OvsCIDR:        string & =~"^[0-9a-fA-F:.]+/[0-9]{1,3}$"
+
+// OpenFlow match fields: the modelled L2–L4 allow-list (OVS-SPEC §3).
+// Scalars that accept both numeric and keyword spellings are normalised
+// Go-side (ip_proto: 6 -> "tcp", dl_type: 2048 -> "ip").
+#OvsMatch: close({
+	in_port?:   int | string
+	dl_src?:    string
+	dl_dst?:    string
+	dl_type?:   int | string
+	vlan_vid?:  int
+	ip_proto?:  int | string
+	nw_src?:    string
+	nw_dst?:    string
+	tcp_src?:   int
+	tcp_dst?:   int
+	udp_src?:   int
+	udp_dst?:   int
+	icmp_type?: int
+	icmp_code?: int
+	ct_state?:  string
+	ip?:        bool
+	tcp?:       bool
+	udp?:       bool
+	icmp?:      bool
+	ipv6?:      bool
+	arp?:       bool
+})
+
+// One ordered OpenFlow action. Symbolic strings are the modelled form;
+// close({raw: string}) is the escape hatch (plan warns when it is used).
+#OvsAction: =~"^[A-Za-z_][A-Za-z0-9_]*(:[A-Za-z0-9_.=/@+-]+)?$" | close({raw: string})
+
+#OvsFlowObj: close({
+	id:       #OvsFlowID
+	priority: int & >=0 & <=65535
+	table?:   int & >=0 & <=254
+	match?:   #OvsMatch
+	actions:  [...#OvsAction] & [_, ...]
+})
+
+#OvsL3RouteObj: close({
+	to:  #OvsCIDR
+	via: string
+})
+
+#OvsL3PortObj: close({
+	name:    #OvsPortName
+	ipv4?:   #OvsCIDR
+	ipv6?:   #OvsCIDR
+	routes?: [...#OvsL3RouteObj]
+})
+
+#OvsMirrorObj: close({
+	name:            string & =~"^[a-zA-Z][a-zA-Z0-9_-]{0,30}$"
+	select_all?:     bool
+	select_src_port?: #OvsPortName
+	select_dst_port?: #OvsPortName
+	output_port:     #OvsPortName
+})
+
+#OvsQoSObj: close({
+	port:                    #OvsPortName
+	ingress_policing_rate:   int & >0
+	ingress_policing_burst?: int & >=0
+})
+
+#OvsNetFlowObj: close({
+	targets:        [...string] & [_, ...]
+	active_timeout?: int & >=0
+})
+
+#OvsSFlowObj: close({
+	targets:  [...string] & [_, ...]
+	sampling?: int & >0
+	polling?:  int & >0
+})
+
+#OvsBridgeObj: close({
+	name:        #OvsBridgeName
+	member?:     string
+	fail_mode?:  "standalone" | "secure"
+	datapath_id?: string & =~"^[0-9a-fA-F]{1,16}$"
+	flows?:      [...#OvsFlowObj]
+	l3_ports?:   [...#OvsL3PortObj]
+	mirrors?:    [...#OvsMirrorObj]
+	qos?:        [...#OvsQoSObj]
+	netflow?:    #OvsNetFlowObj
+	sflow?:      #OvsSFlowObj
+})
+
+#OvsConfigObj: close({
+	cookie_prefix?: #OvsCookiePrefix
+	hosts?: {[=~"^[a-zA-Z][a-zA-Z0-9_-]{0,30}$"]: #OvsHostURL}
+	bridges?: [...#OvsBridgeObj]
+})
+
+// ============================================================================
+// Routing intent & data-plane assertions (ROUTING-SPEC, issues #27–#32)
+//
+// Observation-only model: lxm asserts invariants and reports drift. It does
+// not generate FRR configuration or manage the routing daemon.
+// ============================================================================
+
+#RoutingPeerObj: close({
+	address:       string
+	remote_as:     int & >0 & <=4294967295
+	role?:         "reflector" | "client" | "peer"
+	next_hop_self?: bool
+})
+
+#RoutingObj: close({
+	daemon?:     "frr"
+	role?:       "speaker" | "reflector"
+	local_as?:   int & >0 & <=4294967295
+	router_id?:  string
+	// The instance's own peer-visible IPv4 address, used by the static
+	// topology checks to resolve peers (observation only; never configured).
+	address?:    string & =~"^([0-9]{1,3}\\.){3}[0-9]{1,3}$"
+	peers?:      [...#RoutingPeerObj]
+	originate?:  [...string]
+})
+
+#AssertionName: string & =~"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$"
+#AssertionType: "reachability" | "path-mtu" | "bgp-peer" | "bgp-originate" | "bgp-rib-failure" | "path-diversity"
+
+#AssertionObj: close({
+	name:         #AssertionName
+	type?:        #AssertionType
+	from?:        string
+	to?:          string
+	protocol?:    "icmp" | "tcp"
+	port?:        int & >=1 & <=65535
+	mtu?:         int & >=68 & <=65535
+	size?:        int & >=0 & <=65535
+	peer?:        string
+	remote_as?:   int & >0 & <=4294967295
+	min_prefixes?: int & >=0
+	prefix?:      string
+	min_paths?:   int & >=1
+	severity?:    "error" | "warn"
+	timeout?:     string
+})
+
+// ============================================================================
 // 1. #LXM_AUTHORING — Human Authoring Schema (Used for IDE JSON Schema Export)
 // ============================================================================
 
@@ -348,6 +512,18 @@ import (
 		allow:           [...#PolicyRuleAuthoring]
 		ingress_allow?:  [...#IngressAllowObjAuthoring]
 	})
+
+	// Fleet-scoped raw Open vSwitch state owned outright by lxm (OVS-SPEC).
+	// A bridge may be Incus-managed (vswitches[]) or lxm-managed (here), never
+	// both; plan enforces the ownership invariant.
+	ovs?: #OvsConfigObj
+
+	// Per-instance routing intent (observation only; ROUTING-SPEC).
+	routing?: #RoutingObj
+
+	// Fleet-scoped data-plane assertions, evaluated statically at plan time
+	// and live after apply / by `lxm verify` (ROUTING-SPEC).
+	assertions?: [...#AssertionObj]
 
 	// Fleet-scoped simplestreams image remotes (image: remote:alias). Rich
 	// URL validation (scheme, host, loopback-http rule) and the remote-name
@@ -477,6 +653,13 @@ import (
 		[#ImageRemoteName]: string
 		[#ImageRemoteNameInvalid]: _|_
 	}
+
+	// New feature blocks are validated structurally here and semantically in
+	// Go; the resolved form is the same shape (defaults are materialised
+	// Go-side before this schema is consulted).
+	ovs?: #OvsConfigObj
+	routing?: #RoutingObj
+	assertions?: [...#AssertionObj]
 
 	wait: #WaitConfig
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"strings"
 
 	"github.com/aiyor/lxm/internal/provider"
@@ -38,6 +39,11 @@ type cmdOptions struct {
 	inPlace    bool
 	skipRemote bool
 	jobs       int
+
+	// Non-interactive approval (issue #25): --yes/--auto-approve or
+	// LXM_AUTO_APPROVE=1; destructive plans are confirmed interactively when
+	// stdin is a terminal and this is false.
+	autoApprove bool
 }
 
 type serviceGetter func() (provider.Driver, error)
@@ -65,6 +71,13 @@ func newRootCmd(ctx context.Context, stdout, stderr io.Writer, getSvc serviceGet
 			}
 			if opts.dryRun {
 				logger.Info("Dry-run mode enabled. No changes will be made.")
+			}
+			// LXM_AUTO_APPROVE=1 is the environment equivalent of --yes
+			// (issue #25); explicit flags still win.
+			if v := os.Getenv("LXM_AUTO_APPROVE"); v != "" {
+				if v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes") {
+					opts.autoApprove = true
+				}
 			}
 			if opts.wait {
 				logger.Info("Wait mode enabled. Will wait for cloud-init to finish.")

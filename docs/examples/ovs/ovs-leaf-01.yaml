@@ -1,0 +1,18 @@
+schema: lxm/config/v2
+include:
+  - _base.yaml
+
+name: ovs-leaf-01
+status: present
+state: running
+image: ubuntu:22.04
+user: ubuntu
+groups: [ovs-lab]
+sudo: false
+inject_ssh_keys: false
+
+# The instance NIC still uses an Incus-managed network; attaching a NIC to the
+# raw OVS bridge (instance markers user.lxm.ovs.*) is deferred, see OVS-SPEC §12.
+networks:
+  - name: eth0
+    parent: lxdbr0

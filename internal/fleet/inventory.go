@@ -84,8 +84,22 @@ func GetInventory(ctx context.Context, svc provider.Driver) (*FleetInventory, er
 			}
 		}
 
-		// Image
-		status.Image = status.Config["image.os"]
+		// Image: report the same identity the plan reconciler compares against
+		// (issue #33 finding 3). The manifest reference recorded at
+		// create/recreate is authoritative when present; adopted instances
+		// fall back to the os:release the daemon recorded, then to the base
+		// image fingerprint.
+		status.Image = status.Config["user.lxm.image"]
+		if status.Image == "" {
+			osName := status.Config["image.os"]
+			release := status.Config["image.release"]
+			switch {
+			case osName != "" && release != "":
+				status.Image = osName + ":" + release
+			case osName != "":
+				status.Image = osName
+			}
+		}
 		if status.Image == "" {
 			status.Image = status.Config["volatile.base_image"]
 		}

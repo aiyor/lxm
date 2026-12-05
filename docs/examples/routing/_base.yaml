@@ -1,0 +1,52 @@
+schema: lxm/config/v2
+# Routing-fabric example: one route reflector with two speakers, on two
+# segments. lxm never generates FRR configuration from this block — it is the
+# declared intent that `lxm plan` and `lxm verify` assert against
+# (ROUTING-SPEC.md).
+base: true
+user: ubuntu
+sudo: false
+inject_ssh_keys: false
+
+vswitches:
+  - name: transit
+    ipv4: 10.80.0.1/24
+  - name: compute
+    ipv4: 10.81.0.1/24
+
+# Fleet-scoped assertions: collected from every loaded manifest and evaluated
+# by `lxm plan` (statically) and `lxm verify` (live). Instance references are
+# resolved against the fleet, so the names below must match the leaf manifests.
+assertions:
+  - name: fabric-icmp
+    type: reachability
+    from: speaker-01
+    to: speaker-02
+  - name: bgp-session-rr
+    type: bgp-peer
+    from: speaker-01
+    peer: 10.80.0.2
+    remote_as: 65000
+    min_prefixes: 2
+  - name: rr-originates-loopback
+    type: bgp-originate
+    from: rr-01
+    prefix: 10.255.0.1/32
+  - name: speaker-learns-peer-loopback
+    type: bgp-rib-failure
+    from: speaker-01
+    prefix: 10.255.0.3/32
+  - name: speaker-route-diversity
+    type: path-diversity
+    from: speaker-01
+    prefix: 10.255.0.3/32
+    min_paths: 2
+    # A single-reflector fabric reflects exactly one path, so this check is
+    # advisory here: severity: warn reports the finding without failing
+    # `lxm verify` (the static single-reflector warning explains why).
+    severity: warn
+  - name: rr-to-speaker-mtu
+    type: path-mtu
+    from: rr-01
+    to: speaker-01
+    mtu: 1500

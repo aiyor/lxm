@@ -1,0 +1,107 @@
+package ovs
+
+import (
+	"context"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+func TestRunnerLocalAndSSHCommandConstruction(t *testing.T) {
+	t.Parallel()
+	runner := NewRunner(map[string]string{
+		"lab":      "ssh://ops@lab.example:2222",
+		"plain":    "ssh://lab.example",
+		"localish": "localhost",
+	})
+	execRunner, ok := runner.(*execRunner)
+	if !ok {
+		t.Fatalf("NewRunner returned %T, want *execRunner", runner)
+	}
+
+	cases := []struct {
+		name     string
+		host     string
+		argv     []string
+		wantName string
+		wantArgs []string
+	}{
+		{
+			name:     "local empty key",
+			host:     "",
+			argv:     []string{"ovs-vsctl", "list-br"},
+			wantName: "ovs-vsctl",
+			wantArgs: []string{"list-br"},
+		},
+		{
+			name:     "local reserved key",
+			host:     LocalHost,
+			argv:     []string{"ip", "-j", "addr"},
+			wantName: "ip",
+			wantArgs: []string{"-j", "addr"},
+		},
+		{
+			name:     "local target prefix",
+			host:     "localish",
+			argv:     []string{"ovs-ofctl", "dump-flows", "br0", "--no-stats"},
+			wantName: "ovs-ofctl",
+			wantArgs: []string{"dump-flows", "br0", "--no-stats"},
+		},
+		{
+			name:     "ssh with user and port",
+			host:     "lab",
+			argv:     []string{"ovs-vsctl", "list-br"},
+			wantName: "ssh",
+			wantArgs: []string{
+				"-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+				"-p", "2222", "ops@lab.example", "--", "ovs-vsctl", "list-br",
+			},
+		},
+		{
+			name:     "ssh without user",
+			host:     "plain",
+			argv:     []string{"ovs-vsctl", "--version"},
+			wantName: "ssh",
+			wantArgs: []string{
+				"-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+				"lab.example", "--", "ovs-vsctl", "--version",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			name, args, err := execRunner.command(tc.host, tc.argv)
+			if err != nil {
+				t.Fatalf("command: %v", err)
+			}
+			if name != tc.wantName {
+				t.Errorf("program = %q, want %q", name, tc.wantName)
+			}
+			if strings.Join(args, " ") != strings.Join(tc.wantArgs, " ") {
+				t.Errorf("args = %v, want %v", args, tc.wantArgs)
+			}
+		})
+	}
+}
+
+func TestRunnerUnknownHost(t *testing.T) {
+	t.Parallel()
+	runner := NewRunner(nil).(*execRunner)
+	if _, _, err := runner.command("missing", []string{"true"}); err == nil {
+		t.Fatal("command succeeded for an undeclared host")
+	}
+}
+
+func TestRunnerLocalExecution(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("echo"); err != nil {
+		t.Skip("echo not available on this host")
+	}
+	stdout, stderr, err := NewRunner(nil).Run(context.Background(), "", []string{"echo", "lxm-ovs"})
+	if err != nil {
+		t.Fatalf("Run: %v (stderr %q)", err, stderr)
+	}
+	if strings.TrimSpace(stdout) != "lxm-ovs" {
+		t.Errorf("stdout = %q, want lxm-ovs", stdout)
+	}
+}

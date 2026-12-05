@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -358,5 +359,173 @@ image: ubuntu:22.04
 	code := run([]string{"plan", tmpDir}, &stdout, &stderr, driver)
 	if code != 0 {
 		t.Fatalf("expected plan exit 0, got %d. Stderr: %s", code, stderr.String())
+	}
+}
+
+// writeClusteredVSwitchFleet writes the standard grouped-bridge fixture used by
+// the cluster-staging plan tests.
+func writeClusteredVSwitchFleet(t *testing.T) string {
+	t.Helper()
+	tmpDir := t.TempDir()
+	writeTestFile(t, filepath.Join(tmpDir, "_base.yaml"), `schema: lxm/config/v2
+base: true
+vswitches:
+  - name: vmbr0
+    ipv4: 10.30.0.1/24
+    group: vms
+`)
+	writeTestFile(t, filepath.Join(tmpDir, "web-a.yaml"), `schema: lxm/config/v2
+include: [_base.yaml]
+name: web-a
+image: ubuntu:22.04
+`)
+	return tmpDir
+}
+
+// findNetworkStep decodes the additive network_steps array from the plan
+// envelope and returns the step matching kind+name.
+func findNetworkStep(t *testing.T, env output.Envelope, kind, name string) map[string]any {
+	t.Helper()
+	steps, ok := env.Plan.NetworkSteps.([]any)
+	if !ok {
+		t.Fatalf("network_steps not decodable as array: %T", env.Plan.NetworkSteps)
+	}
+	for _, raw := range steps {
+		step, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if step["kind"] == kind && step["name"] == name {
+			return step
+		}
+	}
+	t.Fatalf("network step %s %q not found in %v", kind, name, steps)
+	return nil
+}
+
+// TestRun_VSwitches_PlanClustered_StagingSurface is the issue #23 surface test:
+// on a clustered provider, `plan` must show the two-phase bridge create — the
+// members staged in phase 1 and the cluster-wide config committed in phase 2.
+func TestRun_VSwitches_PlanClustered_StagingSurface(t *testing.T) {
+	driver := fake.New()
+	driver.Extensions["network_acl"] = true
+	driver.SetClustered(true)
+	driver.SetClusterMembers([]provider.ClusterMember{
+		{ServerName: "node2", Status: provider.ClusterMemberStatusOnline},
+		{ServerName: "node1", Status: provider.ClusterMemberStatusOnline},
+	})
+	tmpDir := writeClusteredVSwitchFleet(t)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"plan", tmpDir, "--format", "json"}, &stdout, &stderr, driver)
+	if code != 0 {
+		t.Fatalf("plan returned %d, want 0. Stderr: %s", code, stderr.String())
+	}
+	var env output.Envelope
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	step := findNetworkStep(t, env, "create_vswitch", "vmbr0")
+
+	stageRaw, ok := step["stage_members"].([]any)
+	if !ok {
+		t.Fatalf("create_vswitch step missing stage_members: %v", step)
+	}
+	var stage []string
+	for _, raw := range stageRaw {
+		stage = append(stage, raw.(string))
+	}
+	if got := strings.Join(stage, ","); got != "node1,node2" {
+		t.Errorf("stage_members = %v, want sorted [node1 node2]", stage)
+	}
+
+	commit, ok := step["commit_config"].(map[string]any)
+	if !ok {
+		t.Fatalf("create_vswitch step missing commit_config: %v", step)
+	}
+	for key, want := range map[string]string{
+		"bridge.driver":    "native",
+		"dns.domain":       "lxd",
+		"ipv4.address":     "10.30.0.1/24",
+		"user.lxm.managed": "true",
+	} {
+		if got, _ := commit[key].(string); got != want {
+			t.Errorf("commit_config[%q] = %q, want %q", key, got, want)
+		}
+	}
+
+	post, ok := step["network_post"].(map[string]any)
+	if !ok {
+		t.Fatalf("create_vswitch step missing network_post: %v", step)
+	}
+	cfg, ok := post["config"].(map[string]any)
+	if !ok {
+		t.Fatalf("network_post.config not a map: %T", post["config"])
+	}
+	// Every key of the full create config is committed cluster-wide because the
+	// member-specific subset is empty for today's vswitch fields.
+	if len(commit) != len(cfg) {
+		t.Errorf("commit_config covers %d/%d create config keys: %v vs %v", len(commit), len(cfg), commit, cfg)
+	}
+	for key := range cfg {
+		if _, ok := commit[key]; !ok {
+			t.Errorf("create config key %q missing from commit_config", key)
+		}
+	}
+	if memberCfg, ok := step["member_config"]; ok {
+		t.Errorf("member_config must be omitted when the member-specific subset is empty, got %v", memberCfg)
+	}
+
+	// Text output renders both phases (issue #23).
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"plan", tmpDir}, &stdout, &stderr, driver)
+	if code != 0 {
+		t.Fatalf("text plan returned %d, want 0. Stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "stage on node1, node2 (pending, member-specific config)") {
+		t.Errorf("text plan missing stage line, got:\n%s", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "commit cluster-wide:") || !strings.Contains(stdout.String(), "user.lxm.managed=true") {
+		t.Errorf("text plan missing cluster-wide commit line, got:\n%s", stdout.String())
+	}
+}
+
+// failingClusterDriver delegates to the fake driver but fails cluster discovery,
+// exercising the "treat as non-clustered and keep planning" rule (issue #23).
+type failingClusterDriver struct {
+	*fake.FakeDriver
+}
+
+func (d failingClusterDriver) IsClustered(context.Context) (bool, error) {
+	return false, errors.New("cluster API unavailable")
+}
+
+// TestRun_VSwitches_PlanClusterDiscoveryFailure_NoStagingSurface verifies a
+// cluster-discovery failure never fails the plan and simply omits the staging
+// surface.
+func TestRun_VSwitches_PlanClusterDiscoveryFailure_NoStagingSurface(t *testing.T) {
+	base := fake.New()
+	base.Extensions["network_acl"] = true
+	base.SetClustered(true)
+	base.SetClusterMembers([]provider.ClusterMember{{ServerName: "node1", Status: provider.ClusterMemberStatusOnline}})
+	driver := failingClusterDriver{FakeDriver: base}
+	tmpDir := writeClusteredVSwitchFleet(t)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"plan", tmpDir, "--format", "json"}, &stdout, &stderr, driver)
+	if code != 0 {
+		t.Fatalf("plan returned %d, want 0 on advisory cluster-discovery failure. Stderr: %s", code, stderr.String())
+	}
+	var env output.Envelope
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	step := findNetworkStep(t, env, "create_vswitch", "vmbr0")
+	if _, ok := step["stage_members"]; ok {
+		t.Errorf("staging surface must be omitted when cluster discovery fails: %v", step)
+	}
+	if _, ok := step["commit_config"]; ok {
+		t.Errorf("commit surface must be omitted when cluster discovery fails: %v", step)
 	}
 }

@@ -32,11 +32,13 @@ Pass `--format json` to any command (except the interactive `shell` and `ssh` ca
 | `command` | string | The executed subcommand (`plan`, `apply`, `list`, …). |
 | `ok` | bool | `true` if and only if `exit_code` is `0`. |
 | `target` | string | The first positional argument passed to the command, when any. |
-| `plan` | object | `summary` (per-action counts) and `steps` for `plan`/`apply`; otherwise an empty `summary`. |
+| `plan` | object | `summary` (per-action counts), `steps`, `network_steps`, `ovs_steps`, and `checks` for `plan`/`apply`; otherwise an empty `summary`. |
 | `results` | array | Per-container operation results (`container`, `action`, `changed`, `ok`, `duration_ms`); `list`/`status` add the additive `published_ports` and `published_sockets` arrays |
+| `ovs_results` | array | Per-step raw-OVS execution outcomes from `apply` (`kind`, `bridge`, `host`, `changed`, `ok`, `error`). Present only when the manifests declare `ovs:`. |
+| `images` | array | Provider-local image inventory from `lxm image list` (`fingerprint`, `type`, `architecture`, `aliases`, `os`, `release`). |
 | `warnings` | array | Warning message strings emitted during execution. |
 | `errors` | array | Error objects (`code`, `container`, `message`, `retryable`) when `exit_code != 0`. |
-| `exit_code` | int | The categorized process exit code (0–7). |
+| `exit_code` | int | The categorized process exit code (0–8). |
 
 ### Structural invariants
 
@@ -57,6 +59,7 @@ Pass `--format json` to any command (except the interactive `shell` and `ssh` ca
 | **5** | `TARGET_NOT_FOUND` | Container, snapshot, or target set not found. | Selector matches zero containers; missing file. |
 | **6** | `EXEC_FAILED` | Recipe or script execution failed. | A recipe script exits non-zero. |
 | **7** | `WAIT_TIMEOUT` | Readiness wait timed out. | Cloud-init/network wait deadline exceeded. |
+| **8** | `ASSERTION_FAILED` | A declared data-plane assertion (or post-apply check) failed. The fleet mutation itself succeeded. | `lxm verify` drift with `severity: error`; `lxm apply` completed but a live assertion failed. |
 
 ### Exit code → error code mapping
 
@@ -72,6 +75,7 @@ Each envelope error object's `code` maps 1-to-1 to its exit class. Scripts shoul
 | 5 | `TARGET_NOT_FOUND` |
 | 6 | `EXEC_FAILED` |
 | 7 | `WAIT_TIMEOUT` |
+| 8 | `ASSERTION_FAILED` |
 
 Two error details worth knowing:
 
@@ -214,6 +218,12 @@ exit_code=$(lxm plan config/ --format json | jq -r '.exit_code')
 Fleets that use [`vswitches:` / `network_policy:`](manifest.md#virtual-switches-vswitches) produce
 an additional, additive surface in the envelope:
 
+* **`plan.checks`** — static routing/topology checks (and, after `apply`, live data-plane assertion
+  results). Each entry is `{name, kind, status, message, static, severity?}` where `status` is
+  `ok`, `drift`, `warn`, or `skip`. See `ROUTING-SPEC.md` in the repository root (§4 static, §5 live).
+* **`plan.ovs_steps`** — raw Open vSwitch reconciliation steps (bridges, flows, L3 ports, mirrors,
+  QoS, telemetry) when a manifest declares `ovs:`. Each entry is
+  `{kind, bridge, host, changed, summary?, diff?, warnings?}`. See `OVS-SPEC.md` in the repository root §5.
 * **`plan.network_steps`** — the reconciliation steps for LXD network ACLs and vswitches, executed
   *before* instance steps (`create_acl`/`update_acl` before `create_vswitch`/`update_vswitch`, so
   a network can always reference its ACL). Each step carries `kind`, `name`, and the payload.
@@ -230,6 +240,12 @@ an additional, additive surface in the envelope:
 ```bash
 # Show the network steps a fleet needs:
 lxm plan config/ --format json | jq '.plan.network_steps[] | [.kind, .name]'
+
+# Fail a pipeline when a static topology check reports drift:
+lxm plan config/ --format json | jq -e '[.plan.checks[]? | select(.status == "drift")] | length == 0'
+
+# Inspect raw-OVS steps (present only when ovs: is declared):
+lxm plan config/ --format json | jq '.plan.ovs_steps[]? | [.kind, .bridge, .summary]'
 
 # Verify every network step applied cleanly:
 lxm apply config/ --format json | jq -e '.network_results[] | select(.ok != true)' > /dev/null \

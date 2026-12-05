@@ -62,6 +62,8 @@ type Plan struct {
 	Schema       string        `json:"schema"` // "lxm/plan/v1"
 	Manifest     string        `json:"manifest,omitempty"`
 	NetworkSteps []NetworkStep `json:"network_steps,omitempty"`
+	OVSSteps     []OVSStep     `json:"ovs_steps,omitempty"`
+	Checks       []CheckResult `json:"checks,omitempty"`
 	Steps        []Step        `json:"steps"`
 	Warnings     []string      `json:"warnings,omitempty"`
 	Summary      PlanSummary   `json:"summary"`
@@ -581,6 +583,17 @@ func buildInstancesPost(manifest *config.Config, prov ...string) (*provider.Inst
 // TYPE-QUALIFIED local alias (config.ImageLocalRef).
 func resolvedInstanceSource(image, instanceType string) provider.InstanceSource {
 	src := provider.InstanceSource{Type: "image"}
+	// Provider-local references (issue #21) name a fingerprint or alias that
+	// already exists in the provider's store. The "local:" prefix is not part
+	// of the identity, so it is stripped before building the source.
+	if inner, ok := config.SplitProviderLocalImage(image); ok {
+		if isHexFingerprint(inner) {
+			src.Fingerprint = inner
+		} else {
+			src.Alias = inner
+		}
+		return src
+	}
 	if isHexFingerprint(image) {
 		src.Fingerprint = image
 	} else {
@@ -596,6 +609,12 @@ func resolvedInstanceSource(image, instanceType string) provider.InstanceSource 
 // fetch-disabled misses are config errors (exit 3).
 func (r *defaultReconciler) buildImageOps(manifest *config.Config, imageAliases map[string]bool, imageRemotes map[string]string) ([]ImageOp, error) {
 	if manifest == nil || manifest.Status == "absent" {
+		return nil, nil
+	}
+	// Provider-local references are never resolved through image_remotes and
+	// never fetched: the operator guarantees the image is already present
+	// (IMAGE-SPEC §2.1, issue #21).
+	if config.IsProviderLocalImage(manifest.Image) {
 		return nil, nil
 	}
 	remote, alias, isRemote := config.SplitImageRef(manifest.Image)
@@ -662,7 +681,9 @@ func buildInstancePut(manifest *config.Config, live *InstanceSnapshot, prov ...s
 	put.Config["user.lxm.image"] = manifest.Image
 
 	// 2. Recompute user, groups, cloud-init
-	if manifest.User != "" {
+	// user: is presence-aware: absent in the manifest means "keep the live
+	// value" (issue #33), so it is only written when explicitly declared.
+	if !manifest.UserAbsent && manifest.User != "" {
 		put.Config["user.lxm.user"] = manifest.User
 	}
 	if len(manifest.Groups) > 0 {
@@ -942,7 +963,10 @@ func computeDiffs(manifest *config.Config, live *InstanceSnapshot, volumes map[s
 	}
 
 	liveUser := live.Config["user.lxm.user"]
-	if manifest.User != "" && manifest.User != liveUser {
+	// Adoption semantics (issue #33): an omitted user: means "leave the live
+	// value alone", so a manifest without user: never produces a phantom user
+	// diff against an adopted instance (whose user.lxm.user is unset).
+	if !manifest.UserAbsent && manifest.User != "" && manifest.User != liveUser {
 		diffs = append(diffs, FieldDiff{
 			Field: "user",
 			Old:   liveUser,
@@ -1335,6 +1359,20 @@ func imageMatches(desired, live string, liveConfig map[string]string) bool {
 	}
 	if live == "" {
 		return false
+	}
+	// Provider-local reference (issue #21): the inner reference is the local
+	// identity. An explicit fingerprint matches volatile.base_image; a bare
+	// local alias falls through to the text heuristic using the inner name.
+	if inner, ok := config.SplitProviderLocalImage(desired); ok {
+		innerLower := strings.ToLower(strings.TrimSpace(inner))
+		if fp := strings.ToLower(liveConfig["volatile.base_image"]); fp != "" &&
+			(strings.HasPrefix(fp, innerLower) || strings.HasPrefix(innerLower, fp)) {
+			return true
+		}
+		if isHexFingerprint(innerLower) {
+			return false
+		}
+		desired = inner
 	}
 	cleanDesired := strings.ToLower(strings.TrimSpace(desired))
 	cleanLive := strings.ToLower(live)

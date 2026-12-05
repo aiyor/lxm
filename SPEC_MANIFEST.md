@@ -33,6 +33,16 @@ flowchart LR
 
 ## 3. Merge & Inheritance Semantics
 
+**Base manifest requirements.** An `include:`-able base file must satisfy all three properties; missing any one changes how the file is treated:
+
+| Requirement | Consequence when missing |
+| :-- | :-- |
+| Filename starts with `_` | The file is loaded as an instance manifest (it needs `name`/`image`; it is not skipped as an inherited base). |
+| `base: true` in the file | Load fails with `exit 3`: `file "..." has '_' prefix but base is not true; add 'base: true' to the file`. |
+| At least one leaf `include:`s it | Directory discovery skips the file and it is never loaded, so the fleet-scoped state it declares (`vswitches:`, `network_policy:`, `ovs:`, `assertions:`) is not applied. |
+
+Fleet-scoped declarations belong in an included base manifest, not in a standalone instance file: a non-`_` file that declares only fleet-scoped state and no `name`/`image` fails instance validation with a hint to mark it `base: true` and include it from an instance manifest (issue #24).
+
 ### 3.1 Instance Types (`type`)
 The `type` field specifies the instance virtualization model:
 * `type: container` (default): System container utilizing Linux kernel namespaces and cgroups.
@@ -61,7 +71,7 @@ vm:
 ### 3.4 Presence-Wins Scalar Merging
 Scalar fields (e.g. `user`, `image`, `profiles`, `state`, `type`, `provider`, `remote`, `target`, `project`) merge according to node-level presence:
 * **Omitted Field**: Inherits the base manifest value.
-* **Explicitly Set Field**: Overrides the base manifest value, even when set to an explicit zero value (e.g. `user: ""` explicitly clears an inherited user).
+* **Explicitly Set Field**: Overrides the base manifest value, even when set to an explicit zero value. Note the `user` special case: a manifest that *omits* `user:` leaves the live instance's value alone (adoption); the `ubuntu` default applies only when lxm creates a new instance (issue #33).
 
 ### 3.5 Provider & Remote Targeting (`provider`, `remote`, `target`, `project`, `remotes`)
 `lxm` supports multi-provider execution (Incus 7.x and LXD), cluster node placement, and remote mTLS management:
@@ -149,6 +159,14 @@ vswitches:
 
 An ungrouped vswitch gets no ACLs (stock routing). Removing `group` detaches the ACL; removing
 the vswitch stops managing it (lxm never deletes networks).
+
+**Clusters.** On a clustered Incus/LXD provider a vswitch bridge is created in two phases: lxm
+stages a pending network on every member with only member-specific config (empty for today's field
+set), then commits the full config in one targetless create. Every field above maps to a
+cluster-wide key (`bridge.*`, `ipv4.*`, `ipv6.*`, `dns.*`, `security.*`, `user.*`); `user.*` keys
+are illegal in a member-targeted request. **Per-member overrides are not yet expressible** in the
+manifest. The verified cluster sequence, key table, and plan/apply surface are specified in
+[`NETWORK-SPEC.md`](NETWORK-SPEC.md) §8.6 (issues #20/#23).
 
 ### 3.7 Network Policy (`network_policy` / fleet-scoped)
 
@@ -322,11 +340,14 @@ the union of `mounts[].path` and filesystem `disks[].path` (cleaned) has no dupl
 | hex fingerprint (12–64 hex chars) | `#Fingerprint` | **Local only.** Never fetched. A miss fails at apply (exit 4) exactly as today. |
 | bare alias (no `:`) | `#LocalAlias` | **Local only.** Never fetched. A miss fails at apply (exit 4) exactly as today. |
 | `remote:alias` (exactly one `:`) | `#RemoteAlias` | **Remote.** When the canonical local alias is not cached, lxm looks the image up on the named remote (a simplestreams server) and fetches it before create/recreate. |
+| `local:<fingerprint|alias>` | `#ProviderLocalImageRef` | **Explicit provider-local.** Never resolved through `image_remotes` and never fetched: the inner reference names an image already present in the managed provider's store. `local` is a reserved `image_remotes` name. See [IMAGE-SPEC §2.5](IMAGE-SPEC.md). |
 
 ```yaml
 image: ubuntu:22.04        # remote:alias — fetched into the local store when uncached
 image: jammy                # bare local alias
 image: 8d3c…d7c             # fingerprint
+image: local:8d3c…d7c       # explicit provider-local: never fetched (airgapped)
+image: local:lab-ubuntu     # explicit provider-local alias (seeded with lxm image import)
 ```
 
 The `remote:alias` form is resolved and fetched; the fetched image is tagged in the local LXD store
@@ -349,7 +370,7 @@ image_remotes:
 
 | Field (map key) | Type | Default | Rules |
 | :-- | :-- | :-- | :-- |
-| `<remote>` | string | — | `=~"^[a-zA-Z0-9_.-]+$"` (same charset as the remote part of `#RemoteAlias`). Declared in `#LXM_AUTHORING`; enforced by `#LXM_RESOLVED` (paired `#ImageRemoteName` / `#ImageRemoteNameInvalid` patterns) and by Go (`validateImageRemoteNames`, run from `ValidatePostMerge` and `MigrateManifest`), which reports the offending key with a precise message on every load and compile path. |
+| `<remote>` | string | — | `=~"^[a-zA-Z0-9_.-]+$"` (same charset as the remote part of `#RemoteAlias`); `local` is reserved for provider-local image references (declaring it fails with exit 3). Declared in `#LXM_AUTHORING`; enforced by `#LXM_RESOLVED` (paired `#ImageRemoteName` / `#ImageRemoteNameInvalid` patterns) and by Go (`validateImageRemoteNames`, run from `ValidatePostMerge` and `MigrateManifest`), which reports the offending key with a precise message on every load and compile path. |
 | `<url>` | string | — | `http://` or `https://` URL with a non-empty host. Scheme `https` required in production; `http` only for loopback hosts. Canonicalized (lowercase scheme+host, trailing `/` trimmed) before storage and comparison. Go-validated in `ValidatePostMerge`. |
 
 Merge semantics: within an include chain `image_remotes` merges **key-wise** (overlay wins per
@@ -446,6 +467,152 @@ never adopted (a declared collision is a plan-time error, exit 3). The feature n
 `proxy_unix` extension (and `proxy_unix_dac_properties` when `uid`/`gid`/`mode` are used); a missing
 extension is exit 4. See SOCKETS-SPEC.md §2–§12 for the shared encoding, daemon-verified socket
 semantics, output and version-compatibility contracts.
+
+### 3.13 Routing Intent (`routing:` / per-instance)
+
+`routing:` declares one instance's participation in a routing fabric. It is an **observation
+model**: lxm asserts topology invariants and runs data-plane probes from it, but never generates
+FRR configuration and never manages the routing daemon (see [`ROUTING-SPEC.md`](ROUTING-SPEC.md)).
+
+| Field | Type | Default | Rules |
+| :-- | :-- | :-- | :-- |
+| `daemon` | string | `frr` | Only `frr` is modelled. |
+| `role` | `speaker` \| `reflector` | `speaker` | Route reflector vs speaker/client. |
+| `local_as` | int | — | 1–4294967295. Required when `peers:` or `originate:` are declared. |
+| `router_id` | string | — | IPv4 address (FRR router-id identity). |
+| `address` | string | — | This instance's own peer-visible IPv4 address, used only by the static topology checks to resolve peers (lxm never configures it). Set it when BGP session addresses differ from `router_id` and the NIC addresses; otherwise `networks[].ipv4`/`router_id` are used. |
+| `peers[].address` | string | — | Peer IP. Duplicates rejected. |
+| `peers[].remote_as` | int | — | 1–4294967295. |
+| `peers[].role` | `reflector` \| `client` \| `peer` | — | Annotation used by the topology checks. |
+| `peers[].next_hop_self` | bool | `false` | Whether this router sets next-hop-self on that session; feeds the #28 topology check. |
+| `originate[]` | CIDR list | — | Prefixes the instance is expected to advertise (validated as CIDRs). |
+
+```yaml
+schema: lxm/config/v2
+name: r1
+image: local:lab-frr
+routing:
+  daemon: frr
+  role: speaker
+  local_as: 65001
+  router_id: 10.30.4.11
+  peers:
+    - address: 10.30.4.1
+      remote_as: 65000
+      role: reflector
+  originate: [10.30.16.0/20]
+```
+
+`routing:` is per-instance and merged presence-wins within an include chain (a leaf's block replaces
+a base's block whole). There is no fleet-wide `routing:` key.
+
+### 3.14 Data-Plane Assertions (`assertions:` / fleet-scoped)
+
+`assertions:` is a fleet-scoped list of checks, typically declared in `_base.yaml` and inspected
+from every leaf. Static checks run in `lxm plan` (advisory); live probes run after `lxm apply` and
+on demand via `lxm verify` (see [`ROUTING-SPEC.md`](ROUTING-SPEC.md) §5).
+
+| Field | Type | Default | Meaning |
+| :-- | :-- | :-- | :-- |
+| `name` | string | — | Unique check name (`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$`). Declared twice with different specs ⇒ exit 3. |
+| `type` | enum | inferred | `reachability`, `path-mtu`, `bgp-peer`, `bgp-originate`, `bgp-rib-failure`, `path-diversity`. Inferred from the fields when omitted (see below). |
+| `from` | string | — | Instance the probe runs inside (or the vantage router for BGP checks). |
+| `to` | string | — | Target: an instance name or an IP/CIDR. |
+| `protocol` | `icmp` \| `tcp` | `icmp` | `reachability` only; `tcp` requires `port`. |
+| `port` | int | — | TCP port for `protocol: tcp`. |
+| `mtu` | int | — | Declared Link MTU for `path-mtu` (payload = MTU − 28). |
+| `size` | int | — | Explicit ICMP payload bytes (alternative to `mtu`). |
+| `peer` | string | — | BGP neighbour address for `bgp-peer`. |
+| `remote_as` | int | — | Expected remote AS (optional validation). |
+| `min_prefixes` | int | `0` | Minimum received-prefix count for `bgp-peer` (catches Established-but-PfxRcd=0). |
+| `prefix` | CIDR | — | Prefix for `bgp-originate`, `bgp-rib-failure`, `path-diversity`. |
+| `min_paths` | int | `2` | Minimum BGP paths for `path-diversity` (must be ≥ 2). |
+| `severity` | `error` \| `warn` | `error` | `warn` reports without failing `lxm verify`/`apply`. |
+| `timeout` | duration | `10s` | Per-probe timeout. |
+
+Inference rules (when `type:` is omitted): `peer` ⇒ `bgp-peer`; `prefix` + `min_paths` ⇒
+`path-diversity`; `prefix` ⇒ `bgp-originate`; `from` + `to` + payload (`mtu`/`size`) ⇒ `path-mtu`;
+`from` + `to` ⇒ `reachability`. Ambiguous declarations require an explicit `type:`.
+
+```yaml
+schema: lxm/config/v2
+base: true
+assertions:
+  - name: pod-b-reachable-from-r1
+    from: r1
+    to: 10.30.32.1
+    protocol: icmp
+  - name: rr-prefixes
+    type: bgp-peer
+    from: r1
+    peer: 10.30.4.1
+    min_prefixes: 1
+  - name: pod-b-originated
+    type: bgp-originate
+    from: r2
+    prefix: 10.30.32.0/20
+  - name: path-mtu-1450
+    type: path-mtu
+    from: r1
+    to: r2
+    mtu: 1450
+```
+
+Merge semantics: `assertions:` concatenates within an include chain (like `vswitches:`) and the
+fleet union dedups by `name`; conflicting specs under the same name fail with exit 3.
+
+### 3.15 Raw Open vSwitch (`ovs:` / fleet-scoped, lxm-owned)
+
+`ovs:` declares Open vSwitch state that lxm owns outright — bridges, OpenFlow flows, L3 internal
+ports, SPAN mirrors, per-port QoS and NetFlow/sFlow telemetry ([`OVS-SPEC.md`](OVS-SPEC.md)). It is
+disjoint from `vswitches:` by design: **a bridge is Incus-managed or lxm-managed, never both**, and
+`plan` refuses a bridge declared in both (exit 3).
+
+| Field | Type | Default | Rules |
+| :-- | :-- | :-- | :-- |
+| `cookie_prefix` | hex string | `0x6c78` | Non-zero 16-bit tag. lxm owns flows whose cookie carries this prefix; foreign flows are never touched. |
+| `hosts` | map name → target | — | `local` or `ssh://[user@]host[:port]`. Names are referenced by `bridges[].member`. |
+| `bridges[].name` | string | — | 1–15 chars, OVS bridge name charset. Unique across the fleet. |
+| `bridges[].member` | string | local | A key in `hosts`: the node that owns this bridge. Omitted means **the machine lxm runs on**; set it whenever the bridge lives on a declared remote node (the supported multi-node shape). |
+| `bridges[].fail_mode` | `standalone` \| `secure` | — | Immutable after create. |
+| `bridges[].datapath_id` | hex string | — | Optional pin (1–16 hex digits); immutable after create. |
+| `bridges[].flows[]` | list | — | `id` (stable identity, hashed to the cookie), `priority` (0–65535), `table` (0–254, default 0), `match` (modelled allow-list), `actions` (ordered; symbolic or `{raw: …}`). |
+| `bridges[].l3_ports[]` | list | — | Internal ports with `ipv4`/`ipv6` CIDRs and optional `routes[]` (`to`, `via`). |
+| `bridges[].mirrors[]` | list | — | SPAN: `name`, one selector (`select_all`/`select_src_port`/`select_dst_port`), `output_port`. |
+| `bridges[].qos[]` | list | — | `port`, `ingress_policing_rate` (kbps, > 0), `ingress_policing_burst` (kbits). |
+| `bridges[].netflow` | object | — | `targets[]` (`ip:port`), optional `active_timeout`. |
+| `bridges[].sflow` | object | — | `targets[]`, `sampling`, `polling`. |
+
+```yaml
+schema: lxm/config/v2
+base: true
+ovs:
+  cookie_prefix: "0x6c78"
+  hosts:
+    lab: ssh://root@10.30.1.10
+  bridges:
+    - name: ovslab0
+      member: lab
+      fail_mode: secure
+      flows:
+        - id: deny-icmp
+          priority: 100
+          match: { icmp: true }
+          actions: [ drop ]
+        - id: default-normal
+          priority: 10
+          match: {}
+          actions: [ normal ]
+      l3_ports:
+        - name: r1
+          ipv4: 10.90.1.1/24
+```
+
+Reconciliation is by name for bridges/L3 ports/mirrors/QoS/telemetry and by flow `id` → cookie for
+flows (an action change is an update, not a delete+add). lxm never deletes foreign objects; leaving
+a declaration out stops managing it (bridge deletion is not automatic). Instance-NIC attachment to
+an lxm-managed bridge is not implemented; the reserved instance markers are `user.lxm.ovs.bridge`
+and `user.lxm.ovs.port`.
 
 ---
 

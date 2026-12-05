@@ -8,14 +8,14 @@ The architecture is guided by nine foundational design principles:
 
 1. **Reconciliation as a Control Loop**: `lxm` computes pure, deterministic diffs (**Plans**) comparing desired state (manifests) against live infrastructure (Incus / LXD daemon). Mutation occurs solely through a thin, isolated executor.
 2. **The Plan as a First-Class Artifact**: Diffs are materialized, serializable (`--format json`), and machine-readable. Previews (`lxm plan`) and execution (`lxm apply`) consume identical plan objects.
-3. **Machine Interface First**: Every CLI command (excluding interactive TTY sessions) outputs structured `lxm/result/v1` JSON envelopes on `--format json`. Exit codes are strictly categorized (0–7).
+3. **Machine Interface First**: Every CLI command (excluding interactive TTY sessions) outputs structured `lxm/result/v1` JSON envelopes on `--format json`. Exit codes are strictly categorized (0–8; `8` = `ASSERTION_FAILED`, a declared data-plane invariant did not hold while the mutation itself succeeded).
 4. **Compiled Manifests**: Source YAML manifests undergo a deterministic 6-step compilation pipeline. All inheritance, directives (`remove`, `replace`), variables (`vars:`), and template parameters (`{{ .Env.* }}`) are fully resolved before plan computation.
 5. **Safety by Default**: Dry-run previewing is comprehensive. Destructive steps (e.g. `recreate` fallbacks, snapshot purges) require explicit `--force` flags. Automatic snapshots precede recipe execution.
 6. **Security by Default**: SSH host key verification is enforced via a tool-managed `known_hosts` file with advisory file locking (`syscall.Flock`). Sudo passwordless access and SSH key injection are strictly opt-in.
 7. **Modular Domain Packages**: Domain logic resides within isolated, testable packages (`config`, `plan`, `apply`, `fleet`, `recipe`, `provider`, `output`).
 8. **Selectable & Bounded Parallel Fleet Operations**: Targeting uses expressive selector algebra (union across groups, intersection with names). Fleet execution is bounded and attributable per-container.
 9. **Leverage Quality Open Source**: Built using canonical Go libraries (`cobra`, `yaml.v3`, Incus Go SDK `github.com/lxc/incus/v7/client`, LXD client SDK `github.com/canonical/lxd/client`, `cuelang.org/go`, `x/term`, `errgroup`).
-10. **Tagged & Enumerable Ownership**: Every object `lxm` creates — instances, networks, ACLs, devices, storage volumes, snapshots, images — is tagged with `user.lxm.managed: "true"` (plus provenance keys where useful), and every tagged object is discoverable through a single inventory surface. Ownership is marker-based, never name-based (see §4.5).
+10. **Tagged & Enumerable Ownership**: Every object `lxm` creates — instances, networks, ACLs, devices, storage volumes, snapshots, images — is tagged with `user.lxm.managed: "true"` (plus provenance keys where useful), and every tagged object is discoverable through a single inventory surface. Ownership is marker-based, never name-based (see §4.5). Raw-OVS state extends this with a cookie range for flows (declared `id` → cookie) and an explicit Incus-managed XOR lxm-managed invariant per bridge.
 
 ---
 
@@ -30,6 +30,8 @@ graph TD
     CLI --> Network["internal/network (ACL Compiler & Generators G0-G11)"]
     CLI --> Apply["internal/apply (Plan Executor & ETag Control)"]
     CLI --> Remote["internal/provider/remote (mTLS, Trust & Remotes Config)"]
+    CLI --> Assert["internal/assert (Static Topology & Live Data-Plane Probes)"]
+    CLI --> OVS["internal/ovs (Raw Open vSwitch Reconciler & Transport)"]
 
     Config --> Recipe["internal/recipe (Recipe Metadata & Script Validation)"]
     Config --> Proxy["internal/proxydevice (Shared Proxy Ownership & Namespace)"]
@@ -41,6 +43,10 @@ graph TD
     Fleet --> Ports
     Fleet --> Sockets
     Plan --> Network
+    Assert --> Plan
+    Assert --> Config
+    OVS --> Plan
+    OVS --> Config
     Plan --> Provider["internal/provider (Driver Interface & Models)"]
     Apply --> Provider
     Apply --> Recipe
@@ -67,10 +73,12 @@ graph TD
 * **`internal/provider/common`**: Single-sourced cross-provider mechanics shared by every driver — error/ETag classification, `boot.mode` ↔ `security.secureboot`/`security.csm` translation (VM-gated), byte-size parsing, user-env/UID resolution, IPv4 extraction, async-operation waiting, and interactive-terminal exec. Keeps the LXD and Incus drivers as thin SDK mappings.
 * **`internal/provider/fake`**: `FakeDriver`, the universal in-memory `provider.Driver` used by the entire test suite (instances, snapshots, volumes, networks, ACLs, images, cluster, projects) with thread safety and seeding helpers.
 * **`internal/provider/remote`**: Manages remote endpoints in `~/.config/lxm/remotes.yaml` with file locking (`remotes.lock`), generates client mTLS certificate pairs (`client.crt`/`client.key`), provides trust-token enrollment, and resolves target drivers dynamically.
-* **`internal/plan`**: Implements the reconciliation diff engine. Compares compiled `Manifest` objects against provider instance and network states to generate deterministic `Plan` objects comprising actionable `Step` items (`create`, `update`, `recreate`, `delete`, `start`, `stop`). Owns published-port and Unix-socket proxy device diffing/repair, unmarked-device collision errors, proxy plan warnings, and listener-handoff detection for both `ports:` and `sockets:`.
+* **`internal/plan`**: Implements the reconciliation diff engine. Compares compiled `Manifest` objects against provider instance and network states to generate deterministic `Plan` objects comprising actionable `Step` items (`create`, `update`, `recreate`, `delete`, `start`, `stop`) plus fleet-scoped `NetworkStep`, `OVSStep` and `CheckResult` entries. Owns published-port and Unix-socket proxy device diffing/repair, unmarked-device collision errors, proxy plan warnings, and listener-handoff detection for both `ports:` and `sockets:`.
 * **`internal/apply`**: Executes computed `Plan` steps against the provider driver. Enforces Optimistic Concurrency Control (OCC) via single-step ETag discipline, manages automatic snapshots, executes recipes, handles operation cancellation (`op.Cancel()`), orchestrates network creation with member staging and polling, and purges host keys on container deletion/recreate.
 * **`internal/fleet`**: Provides fleet inventory retrieval, selector evaluation (OR across repeated `-g`/`--group` flags, AND with `--name`), `KnownHostsManager` with advisory file locking (`syscall.Flock`), published-port and published-socket inventory projection, and `--prune` orphan garbage collection.
 * **`internal/recipe`**: Loads script bodies and metadata files (`lxm/recipe/v1`), validates POSIX environment variable names, executes script logic inside containers, and manages path-qualified recipe hash metadata (`user.lxm.recipe.<cleaned-relative-path>.hash`).
+* **`internal/assert`**: Implements the routing/data-plane assertion feature area (issues #27–#32). Static checks are pure manifest analysis — single-reflector SPOF, reflector-redundancy partiality, originated-prefix overlap, degenerate path-selection topologies, next-hop reachability topology, mixed-MTU paths, and assertion sanity — published as advisory `plan.CheckResult`s. Live probes execute inside declared instances through the provider exec API: ICMP/TCP reachability, DF payload probes for path MTU, and FRR `vtysh` JSON inspection (peer state/prefix counts, origination, RIB failure, path diversity). Never generates routing configuration; explicit non-goals are recorded in `ROUTING-SPEC.md`.
+* **`internal/ovs`**: Implements the raw Open vSwitch provider (issue #26): a pluggable command transport (`local` or `ssh://` per `ovs.hosts`, CLI — not OVSDB), a live-state reader (`ovs-vsctl --format=json`, `ovs-ofctl dump-flows`, `ip`), and a reconciler/executor for lxm-owned bridges, OpenFlow flows, L3 internal ports, SPAN mirrors, per-port QoS and NetFlow/sFlow. Flow identity is the declared `id` hashed into a reserved cookie tag; only lxm-cookie flows are ever deleted, foreign flows are reported and left untouched. Enforces the ownership invariant (a bridge is Incus-managed XOR lxm-managed) and classifies bridge ownership for `lxm doctor`/`lxm ovs status`.
 * **`internal/output`**: Standardizes stdout/stderr emission using the `lxm/result/v1` JSON envelope format (`schema`, `command`, `ok`, `target`, `plan`, `results`, `warnings`, `errors`, `exit_code`) and enforces the 1-to-1 exit code to error code mapping catalog (`ExitCodeToErrorCode`).
 
 ---

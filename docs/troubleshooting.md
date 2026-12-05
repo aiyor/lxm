@@ -40,7 +40,7 @@ The full interpretation is in [Diagnosing with doctor](howto/diagnose-with-docto
 
 ## Exit-code → cause → fix matrix
 
-Every `lxm` command exits with a categorized code from 0–7. The table maps each code to the causes reproduced while writing this guide; the signatures below give the transcripts and the step-by-step fix.
+Every `lxm` command exits with a categorized code from 0–8. The table maps each code to the causes reproduced while writing this guide; the signatures below give the transcripts and the step-by-step fix.
 
 | Exit | Meaning | Reproduced causes | Fix |
 |:---:|---|---|---|
@@ -52,6 +52,7 @@ Every `lxm` command exits with a categorized code from 0–7. The table maps eac
 | **5** | Target not found | Selector matches no containers; target file does not exist. | For selectors: nothing to do — treat as "no-op" in pipelines. For files: check the path. See [Selector matches nothing](#selector-matches-nothing). |
 | **6** | Execution failed | Recipe script exits non-zero; `run`/`script` command fails; `ssh`/`shell` cannot reach or authenticate to the container. | Check the script's output, or the ssh errors in [Host key problems](#host-key-problems). |
 | **7** | Wait timeout | Cloud-init or network readiness did not complete within the configured wait. | See [Wait timeout](#wait-timeout). |
+| **8** | Assertion failed | A declared `assertions:` check (or a post-apply data-plane probe) reports drift with `severity: error`; the mutation itself succeeded. | Run `lxm verify <target>` for the full check report, then fix the topology/config the check names. See [Verifying the Data Plane](howto/verify-data-plane.md). |
 
 ## Common failure signatures
 

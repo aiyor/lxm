@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1876,5 +1878,449 @@ func TestFetchLiveSnapshots_PopulatesLiveETag(t *testing.T) {
 	}
 	if snap.ETag != "etag-12345" {
 		t.Errorf("snap.ETag = %q, want etag-12345", snap.ETag)
+	}
+}
+
+// --- issue #25: interactive confirmation gate for destructive plans ---------
+
+// stubApplyConfirmation replaces the gate's terminal and stdin hooks for one
+// test and restores them afterwards.
+func stubApplyConfirmation(t *testing.T, terminal bool, input io.Reader) {
+	t.Helper()
+	oldTerminal, oldReader := stdinIsTerminal, stdinReader
+	stdinIsTerminal = func() bool { return terminal }
+	stdinReader = input
+	t.Cleanup(func() {
+		stdinIsTerminal = oldTerminal
+		stdinReader = oldReader
+	})
+}
+
+// failingStdinReader fails the test if the gate reads stdin. It proves the
+// non-interactive paths skip the prompt entirely instead of reading and
+// discarding an answer.
+type failingStdinReader struct{ t *testing.T }
+
+func (r failingStdinReader) Read([]byte) (int, error) {
+	r.t.Errorf("stdin was read, but the confirmation gate should have been skipped")
+	return 0, errors.New("unexpected stdin read")
+}
+
+// seedDestructiveApply returns a fake provider with a live instance plus a
+// status: absent manifest that plans a destructive delete step for it.
+func seedDestructiveApply(t *testing.T) (*fake.FakeDriver, string) {
+	t.Helper()
+	driver := fake.New()
+	if err := driver.CreateInstance(t.Context(), provider.InstanceCreateRequest{Name: "doomed-box"}); err != nil {
+		t.Fatalf("seeding doomed-box: %v", err)
+	}
+	cfgFile := filepath.Join(t.TempDir(), "doomed.yaml")
+	content := "schema: lxm/config/v2\nname: doomed-box\nstatus: absent\n"
+	if err := os.WriteFile(cfgFile, []byte(content), 0644); err != nil {
+		t.Fatalf("writing manifest: %v", err)
+	}
+	return driver, cfgFile
+}
+
+func TestRun_ApplyConfirmationGate(t *testing.T) {
+	t.Run("declined answer aborts with exit 1 and leaves the object alone", func(t *testing.T) {
+		driver, cfgFile := seedDestructiveApply(t)
+		stubApplyConfirmation(t, true, strings.NewReader("n\n"))
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"apply", cfgFile}, &stdout, &stderr, driver)
+		if code != 1 {
+			t.Fatalf("apply with declined prompt returned %d, want 1. Stderr: %s", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "apply cancelled; the plan was not executed") {
+			t.Errorf("stderr missing cancellation error: %q", stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "Plan will delete 1 object(s). Apply this plan? [y/N]: ") {
+			t.Errorf("stderr missing confirmation prompt: %q", stderr.String())
+		}
+		if strings.Contains(stdout.String(), "Applied") {
+			t.Errorf("stdout must not report an apply after cancellation: %q", stdout.String())
+		}
+		if _, _, err := driver.GetInstance(t.Context(), "doomed-box"); err != nil {
+			t.Errorf("doomed-box was deleted despite a declined prompt: %v", err)
+		}
+	})
+
+	t.Run("empty answer aborts", func(t *testing.T) {
+		driver, cfgFile := seedDestructiveApply(t)
+		stubApplyConfirmation(t, true, strings.NewReader("\n"))
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"apply", cfgFile}, &stdout, &stderr, driver)
+		if code != 1 {
+			t.Fatalf("apply with empty prompt answer returned %d, want 1. Stderr: %s", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "apply cancelled") {
+			t.Errorf("stderr missing cancellation error: %q", stderr.String())
+		}
+	})
+
+	t.Run("yes answer applies the destructive plan", func(t *testing.T) {
+		driver, cfgFile := seedDestructiveApply(t)
+		stubApplyConfirmation(t, true, strings.NewReader("Yes\n"))
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"apply", cfgFile}, &stdout, &stderr, driver)
+		if code != 0 {
+			t.Fatalf("apply with confirmed prompt returned %d, want 0. Stderr: %s", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "Apply this plan? [y/N]: ") {
+			t.Errorf("stderr missing confirmation prompt: %q", stderr.String())
+		}
+		if _, _, err := driver.GetInstance(t.Context(), "doomed-box"); err == nil {
+			t.Errorf("doomed-box should have been deleted after confirmation")
+		}
+	})
+
+	t.Run("--yes skips the prompt without reading stdin", func(t *testing.T) {
+		driver, cfgFile := seedDestructiveApply(t)
+		stubApplyConfirmation(t, true, failingStdinReader{t: t})
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"apply", cfgFile, "--yes"}, &stdout, &stderr, driver)
+		if code != 0 {
+			t.Fatalf("apply --yes returned %d, want 0. Stderr: %s", code, stderr.String())
+		}
+		if strings.Contains(stderr.String(), "Apply this plan?") {
+			t.Errorf("--yes must not prompt: %q", stderr.String())
+		}
+		if _, _, err := driver.GetInstance(t.Context(), "doomed-box"); err == nil {
+			t.Errorf("doomed-box should have been deleted under --yes")
+		}
+	})
+
+	t.Run("LXM_AUTO_APPROVE=1 skips the prompt without reading stdin", func(t *testing.T) {
+		t.Setenv("LXM_AUTO_APPROVE", "1")
+		driver, cfgFile := seedDestructiveApply(t)
+		stubApplyConfirmation(t, true, failingStdinReader{t: t})
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"apply", cfgFile}, &stdout, &stderr, driver)
+		if code != 0 {
+			t.Fatalf("apply with LXM_AUTO_APPROVE=1 returned %d, want 0. Stderr: %s", code, stderr.String())
+		}
+		if strings.Contains(stderr.String(), "Apply this plan?") {
+			t.Errorf("LXM_AUTO_APPROVE=1 must not prompt: %q", stderr.String())
+		}
+		if _, _, err := driver.GetInstance(t.Context(), "doomed-box"); err == nil {
+			t.Errorf("doomed-box should have been deleted under LXM_AUTO_APPROVE=1")
+		}
+	})
+
+	t.Run("non-terminal stdin skips the prompt", func(t *testing.T) {
+		driver, cfgFile := seedDestructiveApply(t)
+		stubApplyConfirmation(t, false, failingStdinReader{t: t})
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"apply", cfgFile}, &stdout, &stderr, driver)
+		if code != 0 {
+			t.Fatalf("apply with non-terminal stdin returned %d, want 0. Stderr: %s", code, stderr.String())
+		}
+		if strings.Contains(stderr.String(), "Apply this plan?") {
+			t.Errorf("non-terminal stdin must not prompt: %q", stderr.String())
+		}
+	})
+
+	t.Run("JSON output never prompts", func(t *testing.T) {
+		driver, cfgFile := seedDestructiveApply(t)
+		stubApplyConfirmation(t, true, failingStdinReader{t: t})
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"apply", cfgFile, "--format", "json"}, &stdout, &stderr, driver)
+		if code != 0 {
+			t.Fatalf("apply --format json returned %d, want 0. Stderr: %s", code, stderr.String())
+		}
+		if strings.Contains(stderr.String(), "Apply this plan?") {
+			t.Errorf("JSON output mode must not prompt: %q", stderr.String())
+		}
+		var env output.Envelope
+		if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+			t.Fatalf("parsing JSON envelope: %v. Output: %s", err, stdout.String())
+		}
+		if !env.OK || env.ExitCode != 0 {
+			t.Errorf("expected ok=true exit_code=0, got ok=%v exit_code=%d", env.OK, env.ExitCode)
+		}
+	})
+
+	t.Run("dry-run never prompts", func(t *testing.T) {
+		driver, cfgFile := seedDestructiveApply(t)
+		stubApplyConfirmation(t, true, failingStdinReader{t: t})
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"apply", cfgFile, "--dry-run"}, &stdout, &stderr, driver)
+		if code != 0 {
+			t.Fatalf("apply --dry-run returned %d, want 0. Stderr: %s", code, stderr.String())
+		}
+		if strings.Contains(stderr.String(), "Apply this plan?") {
+			t.Errorf("--dry-run must not prompt: %q", stderr.String())
+		}
+		if _, _, err := driver.GetInstance(t.Context(), "doomed-box"); err != nil {
+			t.Errorf("--dry-run must not delete doomed-box: %v", err)
+		}
+	})
+
+	t.Run("non-destructive plan never prompts", func(t *testing.T) {
+		driver := fake.New()
+		cfgFile := filepath.Join(t.TempDir(), "fresh.yaml")
+		content := "schema: lxm/config/v2\nname: fresh-box\nimage: ubuntu:24.04\n"
+		if err := os.WriteFile(cfgFile, []byte(content), 0644); err != nil {
+			t.Fatalf("writing manifest: %v", err)
+		}
+		stubApplyConfirmation(t, true, failingStdinReader{t: t})
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"apply", cfgFile}, &stdout, &stderr, driver)
+		if code != 0 {
+			t.Fatalf("apply of a creation plan returned %d, want 0. Stderr: %s", code, stderr.String())
+		}
+		if strings.Contains(stderr.String(), "Apply this plan?") {
+			t.Errorf("non-destructive plan must not prompt: %q", stderr.String())
+		}
+		if _, _, err := driver.GetInstance(t.Context(), "fresh-box"); err != nil {
+			t.Errorf("fresh-box should have been created: %v", err)
+		}
+	})
+}
+
+func TestCountDestructiveSteps(t *testing.T) {
+	p := &plan.Plan{Steps: []plan.Step{
+		{Container: "keep", Action: "create", Changed: true},
+		{Container: "update", Action: "update", Changed: true},
+		{Container: "gone", Action: "delete", Changed: true},
+		{Container: "already-gone", Action: "delete", Changed: false},
+		{Container: "rebuild", Action: "recreate", Changed: true},
+		{Container: "same", Action: "recreate", Changed: false},
+		{Container: "noop", Action: "noop", Changed: false},
+	}}
+	deletes, recreates := countDestructiveSteps(p)
+	if deletes != 2 || recreates != 1 {
+		t.Errorf("countDestructiveSteps = (%d, %d), want (2, 1)", deletes, recreates)
+	}
+	if d, r := countDestructiveSteps(nil); d != 0 || r != 0 {
+		t.Errorf("countDestructiveSteps(nil) = (%d, %d), want (0, 0)", d, r)
+	}
+}
+
+// --- issue #22: doctor KVM three-way classification -------------------------
+
+func TestKVMStatusBranches(t *testing.T) {
+	t.Run("accessible", func(t *testing.T) {
+		status, warning := kvmAccessStatus(nil)
+		if status != "[OK] KVM hardware virtualization (/dev/kvm accessible)" {
+			t.Errorf("status = %q, want the [OK] accessible line", status)
+		}
+		if warning != "" {
+			t.Errorf("warning = %q, want empty", warning)
+		}
+	})
+
+	t.Run("missing device", func(t *testing.T) {
+		status, warning := kvmAccessStatus(&os.PathError{Op: "open", Path: "/dev/kvm", Err: os.ErrNotExist})
+		if status != "[WARN] KVM hardware virtualization (/dev/kvm missing)" {
+			t.Errorf("status = %q, want the missing-device WARN line", status)
+		}
+		if !strings.Contains(warning, "kvm module (kvm_intel/kvm_amd) and VT-x/AMD-V in BIOS") {
+			t.Errorf("warning missing module/BIOS guidance: %q", warning)
+		}
+	})
+
+	t.Run("present but permission denied", func(t *testing.T) {
+		status, warning := kvmAccessStatus(&os.PathError{Op: "open", Path: "/dev/kvm", Err: os.ErrPermission})
+		if status != "[WARN] KVM hardware virtualization (permission denied)" {
+			t.Errorf("status = %q, want the permission-denied WARN line", status)
+		}
+		if !strings.Contains(warning, "usermod -aG kvm $USER") {
+			t.Errorf("warning missing kvm-group guidance: %q", warning)
+		}
+	})
+
+	t.Run("other open error", func(t *testing.T) {
+		status, warning := kvmAccessStatus(errors.New("input/output error"))
+		if status != "[WARN] KVM hardware virtualization" {
+			t.Errorf("status = %q, want the generic WARN line", status)
+		}
+		if !strings.Contains(warning, "input/output error") {
+			t.Errorf("warning should carry the underlying error: %q", warning)
+		}
+	})
+
+	t.Run("checkKVMAccess with an absent device path", func(t *testing.T) {
+		status, warning := checkKVMAccess(filepath.Join(t.TempDir(), "no-such-kvm"))
+		if status != "[WARN] KVM hardware virtualization (/dev/kvm missing)" {
+			t.Errorf("status = %q, want the missing-device WARN line", status)
+		}
+		if warning == "" {
+			t.Errorf("missing device should produce a warning")
+		}
+	})
+}
+
+// --- issue #22: doctor OVN chassis gate -------------------------------------
+
+func stubOVNChassis(t *testing.T, active bool) {
+	t.Helper()
+	old := ovnChassisActive
+	ovnChassisActive = func(context.Context) bool { return active }
+	t.Cleanup(func() { ovnChassisActive = old })
+}
+
+func TestRun_Doctor_OVNChassisGate(t *testing.T) {
+	t.Run("no chassis evidence skips the functional probe", func(t *testing.T) {
+		driver := fake.New()
+		driver.Extensions["network_ovn"] = true
+		stubOVNChassis(t, false)
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"doctor"}, &stdout, &stderr, driver)
+		if code != 0 {
+			t.Fatalf("doctor returned %d, want 0. Stderr: %s", code, stderr.String())
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "[INFO] provider reports OVN support (compiled in; does not mean OVN is running)") {
+			t.Errorf("stdout missing compiled-in INFO line: %q", out)
+		}
+		if !strings.Contains(out, "[SKIP] provider OVN chassis capability (OVN not installed or no chassis detected)") {
+			t.Errorf("stdout missing OVN chassis SKIP line: %q", out)
+		}
+		if strings.Contains(out, "provider OVN network capability") {
+			t.Errorf("throwaway OVN probe should not run without chassis evidence: %q", out)
+		}
+		if strings.Contains(stderr.String(), "OVN") {
+			t.Errorf("no-chassis skip must not warn: %q", stderr.String())
+		}
+		for name := range driver.Networks {
+			if strings.HasPrefix(name, "lxm-probe-ovn-") {
+				t.Errorf("throwaway OVN network %q was created without chassis evidence", name)
+			}
+		}
+	})
+
+	t.Run("live OVN network counts as chassis evidence", func(t *testing.T) {
+		driver := fake.New()
+		driver.Extensions["network_ovn"] = true
+		driver.AddNetwork("ovnbr0", "ovn", map[string]string{"network": "lxdbr0"})
+		stubOVNChassis(t, false)
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"doctor"}, &stdout, &stderr, driver)
+		if code != 0 {
+			t.Fatalf("doctor returned %d, want 0. Stderr: %s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "[OK] provider OVN network capability (probe create/delete)") {
+			t.Errorf("expected the functional OVN probe to run and pass, got: %q", stdout.String())
+		}
+	})
+
+	t.Run("uplink route failure is classified as no chassis", func(t *testing.T) {
+		driver := fake.New()
+		driver.Extensions["network_ovn"] = true
+		stubOVNChassis(t, true)
+		driver.CreateNetworkFunc = func(req provider.NetworkCreateRequest) error {
+			return fmt.Errorf("Uplink network doesn't contain %q in its routes", "10.254.254.0/24")
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"doctor"}, &stdout, &stderr, driver)
+		if code != 0 {
+			t.Fatalf("doctor returned %d, want 0. Stderr: %s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "[WARN] provider OVN chassis capability (no chassis detected)") {
+			t.Errorf("expected the no-chassis classification, got: %q", stdout.String())
+		}
+		if strings.Contains(stdout.String(), "probe failed") {
+			t.Errorf("uplink-route failure misreported as a generic probe failure: %q", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "no OVN chassis appears to be running on the cluster") {
+			t.Errorf("warning should explain the missing chassis: %q", stderr.String())
+		}
+	})
+
+	t.Run("other probe failures keep the generic wording", func(t *testing.T) {
+		driver := fake.New()
+		driver.Extensions["network_ovn"] = true
+		stubOVNChassis(t, true)
+		driver.CreateNetworkFunc = func(req provider.NetworkCreateRequest) error {
+			return errors.New("connection refused")
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"doctor"}, &stdout, &stderr, driver)
+		if code != 0 {
+			t.Fatalf("doctor returned %d, want 0. Stderr: %s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "[WARN] provider OVN chassis capability (probe failed)") {
+			t.Errorf("expected generic probe-failed WARN, got: %q", stdout.String())
+		}
+	})
+
+	t.Run("doctor without the extension reports INFO only", func(t *testing.T) {
+		driver := fake.New()
+		stubOVNChassis(t, true)
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"doctor"}, &stdout, &stderr, driver)
+		if code != 0 {
+			t.Fatalf("doctor returned %d, want 0. Stderr: %s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "[INFO] provider network_ovn extension not present (OVN vswitches unavailable)") {
+			t.Errorf("stdout missing the no-OVN INFO line: %q", stdout.String())
+		}
+	})
+}
+
+// --- issue #24: base-file skip log levels -----------------------------------
+
+func TestDiscoverYAMLFiles_BaseSkipLogLevels(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "_base.yaml"), []byte("schema: lxm/config/v2\nbase: true\nuser: ubuntu\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "_not-base.yaml"), []byte("schema: lxm/config/v2\nname: stray\nimage: ubuntu:24.04\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	files, err := discoverYAMLFiles(dir, false, logger)
+	if err != nil {
+		t.Fatalf("discoverYAMLFiles: %v", err)
+	}
+	if len(files) != 0 {
+		t.Errorf("files = %v, want both _-prefixed files skipped", files)
+	}
+
+	out := logs.String()
+	var sawBaseDebug, sawNotBaseWarn bool
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "file=_base.yaml") {
+			sawBaseDebug = true
+			if !strings.Contains(line, "level=DEBUG") || !strings.Contains(line, "Skipping valid base config file (not included by any manifest)") {
+				t.Errorf("valid base should be logged at DEBUG, got: %q", line)
+			}
+			if strings.Contains(line, "level=WARN") {
+				t.Errorf("valid base must not be warned about: %q", line)
+			}
+		}
+		if strings.Contains(line, "file=_not-base.yaml") {
+			sawNotBaseWarn = true
+			if !strings.Contains(line, "level=WARN") || !strings.Contains(line, "not a base") {
+				t.Errorf("non-base _-prefixed file should be logged at WARN, got: %q", line)
+			}
+			if !strings.Contains(line, "add 'base: true' to the file and include: it from an instance manifest") {
+				t.Errorf("WARN should carry the actionable hint, got: %q", line)
+			}
+		}
+	}
+	if !sawBaseDebug {
+		t.Errorf("missing DEBUG log for _base.yaml: %q", out)
+	}
+	if !sawNotBaseWarn {
+		t.Errorf("missing WARN log for _not-base.yaml: %q", out)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -39,6 +40,12 @@ func SplitImageRef(image string) (remote, alias string, isRemote bool) {
 // fingerprint or bare alias it is the reference itself (type does not
 // participate).
 func ImageLocalRef(image, instanceType string) string {
+	// Provider-local references name an existing fingerprint/alias in the
+	// provider's own store: the local identity is the inner reference itself
+	// (never type-qualified — the operator seeded it deliberately).
+	if inner, ok := SplitProviderLocalImage(image); ok {
+		return inner
+	}
 	remote, alias, isRemote := SplitImageRef(image)
 	if !isRemote {
 		return image
@@ -48,6 +55,71 @@ func ImageLocalRef(image, instanceType string) string {
 		ref += "/vm"
 	}
 	return ref
+}
+
+// ProviderLocalImagePrefix is the reserved image-reference prefix that selects
+// the managed provider's own image store (issue #21). A provider-local
+// reference is never resolved through image_remotes and never fetched: it must
+// already exist in the provider. The remainder is a fingerprint or local alias.
+const ProviderLocalImagePrefix = "local:"
+
+// ProviderLocalImagePrefixName is the reserved image_remotes remote name; it is
+// rejected there because `local:` is always provider-local.
+const ProviderLocalImagePrefixName = "local"
+
+// IsProviderLocalImage reports whether image uses the explicit provider-local
+// form "local:<fingerprint|alias>".
+func IsProviderLocalImage(image string) bool {
+	return strings.HasPrefix(image, ProviderLocalImagePrefix)
+}
+
+// SplitProviderLocalImage returns the inner reference of a "local:<ref>"
+// image. ok is false when image does not use the provider-local form.
+func SplitProviderLocalImage(image string) (ref string, ok bool) {
+	if !IsProviderLocalImage(image) {
+		return "", false
+	}
+	return strings.TrimPrefix(image, ProviderLocalImagePrefix), true
+}
+
+var localImageRefRe = regexp.MustCompile(`^[a-zA-Z0-9_./-]+$`)
+
+// ValidateImageRef validates the syntax of an image reference, including the
+// provider-local form, with a precise error. Larger semantic validation (remote
+// registry membership, cache state) happens in the plan resolver.
+func ValidateImageRef(image string) error {
+	if image == "" {
+		return nil
+	}
+	if ref, ok := SplitProviderLocalImage(image); ok {
+		if ref == "" {
+			return fmt.Errorf(`image %q: "local:" requires a fingerprint or local alias after the prefix`, image)
+		}
+		if strings.Contains(ref, ":") {
+			return fmt.Errorf(`image %q: provider-local references take a fingerprint or local alias, not a remote:alias`, image)
+		}
+		if !localImageRefRe.MatchString(ref) {
+			return fmt.Errorf(`image %q: invalid provider-local reference %q (allowed characters: [a-zA-Z0-9_.-/])`, image, ref)
+		}
+		return nil
+	}
+	remote, alias, isRemote := SplitImageRef(image)
+	if !isRemote {
+		return nil
+	}
+	if alias == "" {
+		return fmt.Errorf(`image %q: remote reference has an empty alias`, image)
+	}
+	if !imageRemoteNameRe.MatchString(remote) {
+		return fmt.Errorf(`image %q: invalid image remote name %q (allowed characters: [a-zA-Z0-9_.-])`, image, remote)
+	}
+	return nil
+}
+
+// LocalAliasOrFingerprint returns the provider-local reference body for a
+// "local:" image (the fingerprint or alias itself), and ok=false otherwise.
+func LocalAliasOrFingerprint(image string) (string, bool) {
+	return SplitProviderLocalImage(image)
 }
 
 // isLoopbackHost reports whether a URL host is a loopback address. It accepts
@@ -72,6 +144,9 @@ func validateImageRemoteNames(remotes map[string]string) error {
 	for name := range remotes {
 		if !imageRemoteNameRe.MatchString(name) {
 			return fmt.Errorf(`image_remotes: invalid remote name %q (allowed characters: [a-zA-Z0-9_.-])`, name)
+		}
+		if name == ProviderLocalImagePrefixName {
+			return fmt.Errorf(`image_remotes: remote name %q is reserved for provider-local image references; use "image: local:<fingerprint|alias>" instead`, name)
 		}
 	}
 	return nil

@@ -48,6 +48,8 @@
 * `results` (`array`): List of individual container operation result items (`ResultItem`).
 * `network_results` (`array`, additive): List of network-step result items (`NetworkResult`) for
   `vswitches:`/`network_policy:` fleets.
+* `ovs_results` (`array`, additive): List of raw-OVS step result items (`OVSResult`) for `ovs:` fleets.
+* `images` (`array`, additive): Provider-local image inventory (`ImageInfo`) from `lxm image list`.
 * `warnings` (`array`): List of warning message strings emitted during execution.
 * `errors` (`array`): List of error objects (`ErrorInfo`) when `exit_code != 0`.
 * `exit_code` (`int`): Categorized numeric process exit code (0–7).
@@ -120,6 +122,47 @@ Manifests that declare `sockets:` extend `ResultItem` without changing existing 
   [`SOCKETS-SPEC.md`](SOCKETS-SPEC.md) §14, and a missing `proxy_unix` daemon capability is exit
   `4` (`PROVIDER_ERROR`).
 
+### Routing / Data-Plane Assertion Additive Fields
+
+Manifests that declare `routing:` / `assertions:` (issues #27–#32) extend the plan block without
+changing existing consumers:
+
+* **`plan.checks`** (`array`, `omitempty` of `CheckResult`): `{name, kind?, status, message?,
+  static?, severity?}`. `status` is one of `ok`, `drift`, `warn`, `skip`. `static: true` marks a
+  check evaluated by `plan` from the manifest alone; live checks (run by `apply` after the fleet
+  converges, or by `lxm verify`) carry `static: false` and the declared `severity`
+  (`error` fails the command with exit 1; `warn` reports only). `kind` is a coarse family
+  (`routing`, `topology`, `mtu`, `assertion`). Skips always carry the reason in `message` — a check
+  that could not run is never reported as a pass. See [`ROUTING-SPEC.md`](ROUTING-SPEC.md) §5.
+* `lxm verify` populates `plan.checks` the same way (`command: "verify"`), so the envelope is the
+  machine-readable form of the human check report.
+* Static checks never change `exit_code`; only live `error`-severity drift does (exit 1). Apply still
+  leaves the mutated fleet in place when a post-apply check fails (observation, not rollback).
+
+### Raw-OVS Additive Fields
+
+Fleets that declare `ovs:` (issue #26) extend the plan and result blocks:
+
+* **`plan.ovs_steps`** (`array`, `omitempty` of `OVSStep`): `{kind, bridge, host?, changed,
+  summary?, diff?, warnings?}` — raw Open vSwitch reconciliation steps (bridges, flows, L3 internal
+  ports, SPAN mirrors, QoS, NetFlow/sFlow), ordered by kind. `host` is the `ovs.hosts` key (omitted
+  for the local host).
+* **`ovs_results`** (`array`, `omitempty` of `OVSResult`): per-step execution outcomes from `apply` —
+  `{kind, bridge, host?, changed, ok, error?}`.
+* Configuration errors (dual ownership, duplicate flow id/cookie collision, malformed compiled match,
+  immutable bridge drift) use exit `3` (`CONFIG_ERROR`); transport/daemon failures (missing
+  `ovs-vsctl`, non-zero command, unreachable SSH host) use exit `4` (`PROVIDER_ERROR`). See
+  [`OVS-SPEC.md`](OVS-SPEC.md) §9.
+* `lxm ovs plan` / `lxm ovs status` populate the same fields/structures for inspection commands.
+
+### Image-Scoped Additive Fields
+
+`lxm image list` (issue #21) adds:
+
+* **`images`** (`array`, `omitempty` of `ImageInfo`): `{fingerprint, type?, architecture?, aliases?,
+  os?, release?}` — the provider's own image store. Every listed fingerprint/alias is usable as
+  `image: local:<ref>` with no fetch (see [`IMAGE-SPEC.md`](IMAGE-SPEC.md) §2.5).
+
 ---
 
 ## 3. Exit Code to Error Code Mapping Catalog
@@ -136,6 +179,7 @@ Every envelope error object specifies a string `code` that maps 1-to-1 to its co
 | **5** | `TARGET_NOT_FOUND` | Container name, snapshot, or target set not found. | Selector matching 0 containers or missing target file. |
 | **6** | `EXEC_FAILED` | Recipe execution error, non-zero script exit code. | Recipe bash script returning non-zero exit status. |
 | **7** | `WAIT_TIMEOUT` | Cloud-init or network readiness timeout exceeded. | Cloud-init wait deadline exceeded (10m). |
+| **8** | `ASSERTION_FAILED` | A declared data-plane assertion failed (the command's mutations, if any, completed). | `lxm verify` drift with `severity: error`; `lxm apply` after a failed live assertion probe. |
 
 ### Error Sub-Codes & Additional Info
 * `CONFIG_WARN_EMPTY_RECIPE`: Emitted as a warning during `lxm compile` when empty/scriptless recipe groups are pruned.

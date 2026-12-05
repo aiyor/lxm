@@ -1520,3 +1520,103 @@ func TestExecutor_Update_RunningVM_NonLiveUpdatable_StopPowerTransition(t *testi
 		t.Errorf("expected instance to remain Stopped, got %q", inst.Status)
 	}
 }
+
+// TestExecutor_WaitPolicy_MissingCloudInitExecError covers the failure shape in
+// issue #34: the daemon reports a missing cloud-init binary as an exec error
+// ("Command not found"), not as exit code 127. A create that succeeded must not
+// be reported as a failure because an optional readiness wait cannot run.
+func TestExecutor_WaitPolicy_MissingCloudInitExecError(t *testing.T) {
+	ctx := t.Context()
+	driver := fake.New()
+	driver.ExecInstanceFunc = func(name string, cmd []string, uid uint32, env map[string]string) (provider.ExecResult, error) {
+		return provider.ExecResult{}, fmt.Errorf("Command not found")
+	}
+
+	exec := apply.NewExecutor(driver)
+	p := &plan.Plan{
+		Steps: []plan.Step{
+			{
+				Container: "cloudinitless",
+				Action:    "create",
+				Changed:   true,
+				InstancesPost: &provider.InstanceCreateRequest{
+					Name: "cloudinitless",
+					Type: provider.InstanceTypeContainer,
+					Config: map[string]string{
+						"user.lxm.managed": "true",
+					},
+				},
+				PowerTransition: "start",
+				WaitPolicy: &config.WaitConfig{
+					CloudInit: "10s",
+					Required:  true,
+				},
+			},
+		},
+	}
+
+	rep, err := exec.Apply(ctx, p, apply.ApplyOpts{})
+	if err != nil {
+		t.Fatalf("unexpected apply error: %v", err)
+	}
+	if rep.ExitCode != 0 {
+		t.Errorf("a created instance with no cloud-init must not fail apply; got exit code %d (%+v)", rep.ExitCode, rep.Errors)
+	}
+	if len(rep.Warnings) == 0 {
+		t.Errorf("expected a warning explaining the skipped cloud-init wait")
+	}
+	if _, ok := driver.Instances["cloudinitless"]; !ok {
+		t.Errorf("instance was not created")
+	}
+}
+
+// TestExecutor_PostCreateFailureStatesObjectCreated covers the core of issue
+// #34: when a genuine post-create step fails, the error must state that the
+// object WAS created and that nothing was rolled back.
+func TestExecutor_PostCreateFailureStatesObjectCreated(t *testing.T) {
+	ctx := t.Context()
+	driver := fake.New()
+	driver.ExecInstanceFunc = func(name string, cmd []string, uid uint32, env map[string]string) (provider.ExecResult, error) {
+		return provider.ExecResult{}, fmt.Errorf("websocket transport error")
+	}
+
+	exec := apply.NewExecutor(driver)
+	p := &plan.Plan{
+		Steps: []plan.Step{
+			{
+				Container: "created-despite-error",
+				Action:    "create",
+				Changed:   true,
+				InstancesPost: &provider.InstanceCreateRequest{
+					Name: "created-despite-error",
+					Type: provider.InstanceTypeContainer,
+					Config: map[string]string{
+						"user.lxm.managed": "true",
+					},
+				},
+				PowerTransition: "start",
+				WaitPolicy: &config.WaitConfig{
+					CloudInit: "10s",
+					Required:  true,
+				},
+			},
+		},
+	}
+
+	rep, _ := exec.Apply(ctx, p, apply.ApplyOpts{})
+	if rep.ExitCode == 0 {
+		t.Fatalf("expected a non-zero exit code for the failed post-create wait")
+	}
+	if len(rep.Errors) == 0 {
+		t.Fatalf("expected a structured error")
+	}
+	msg := rep.Errors[0].Message
+	for _, want := range []string{"was created", "Nothing was rolled back", "re-running apply is safe"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error message %q missing %q", msg, want)
+		}
+	}
+	if _, ok := driver.Instances["created-despite-error"]; !ok {
+		t.Errorf("the object must exist despite the reported failure")
+	}
+}

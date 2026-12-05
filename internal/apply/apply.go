@@ -542,6 +542,7 @@ func (e *defaultExecutor) executeStep(ctx context.Context, step plan.Step, opts 
 			waitErrInfo, waitWarn = e.checkWaitPolicy(ctx, step, opts)
 			if waitErrInfo != nil {
 				res.OK = false
+				waitErrInfo, waitWarn = annotatePostMutationFailure(step, waitErrInfo, waitWarn)
 				res.Error = waitErrInfo.Message
 				return res, waitErrInfo, waitWarn
 			}
@@ -550,6 +551,7 @@ func (e *defaultExecutor) executeStep(ctx context.Context, step plan.Step, opts 
 			recipeErrInfo := e.executeRecipes(ctx, step, opts)
 			if recipeErrInfo != nil {
 				res.OK = false
+				recipeErrInfo, waitWarn = annotatePostMutationFailure(step, recipeErrInfo, waitWarn)
 				res.Error = recipeErrInfo.Message
 				return res, recipeErrInfo, waitWarn
 			}
@@ -741,6 +743,7 @@ func (e *defaultExecutor) executeStep(ctx context.Context, step plan.Step, opts 
 		warnMsg = wMsg
 		if waitErrInfo != nil {
 			res.OK = false
+			waitErrInfo, warnMsg = annotatePostMutationFailure(step, waitErrInfo, warnMsg)
 			res.Error = waitErrInfo.Message
 			return res, waitErrInfo, warnMsg
 		}
@@ -748,6 +751,7 @@ func (e *defaultExecutor) executeStep(ctx context.Context, step plan.Step, opts 
 		recipeErrInfo := e.executeRecipes(ctx, step, opts)
 		if recipeErrInfo != nil {
 			res.OK = false
+			recipeErrInfo, warnMsg = annotatePostMutationFailure(step, recipeErrInfo, warnMsg)
 			res.Error = recipeErrInfo.Message
 			return res, recipeErrInfo, warnMsg
 		}
@@ -920,6 +924,14 @@ func (e *defaultExecutor) checkWaitPolicy(ctx context.Context, step plan.Step, o
 		select {
 		case out := <-doneChan:
 			if out.err != nil {
+				// The daemon reports a missing binary as an exec error rather
+				// than exit code 127 ("Command not found"). An image without
+				// cloud-init can never satisfy the wait, so treat it exactly
+				// like the 127 branch: skip the wait with a warning instead of
+				// failing a create that already succeeded (issue #34).
+				if isExecutableNotFoundError(out.err) {
+					return nil, fmt.Sprintf("cloud-init not installed on container %q (skipping wait)", step.Container)
+				}
 				return &ErrorInfo{
 					Code:      "PROVIDER_ERROR",
 					Container: step.Container,
@@ -1251,4 +1263,59 @@ func sanitizeSafeFilename(name string) string {
 		return "unnamed"
 	}
 	return res
+}
+
+// isExecutableNotFoundError reports whether an instance exec failed because the
+// binary does not exist inside the instance (LXD/Incus surface this as an exec
+// error, not as exit code 127). Used to soft-skip readiness waits on images
+// without the tooling (issue #34).
+func isExecutableNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"command not found",
+		"executable file not found",
+		"no such file or directory",
+		"not found in $path",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// annotatePostMutationFailure frames a failed post-mutation step (readiness
+// wait, recipe) in terms of the object state. A failed apply conventionally
+// means nothing happened; after a create/recreate/update that is wrong, and the
+// operator's next action differs (issue #34). The object is never rolled back —
+// the message says so and states that re-running apply is safe.
+func annotatePostMutationFailure(step plan.Step, errInfo *ErrorInfo, warn string) (*ErrorInfo, string) {
+	if errInfo == nil {
+		return nil, warn
+	}
+	var state string
+	switch step.Action {
+	case "create":
+		state = fmt.Sprintf("container %q was created and is now managed by lxm", step.Container)
+	case "recreate":
+		state = fmt.Sprintf("container %q was recreated and is now managed by lxm", step.Container)
+	case "update":
+		state = fmt.Sprintf("container %q was updated before the step failed", step.Container)
+	case "noop":
+		state = fmt.Sprintf("container %q already existed and was not changed", step.Container)
+	default:
+		return errInfo, warn
+	}
+	original := errInfo.Message
+	errInfo.Message = fmt.Sprintf("%s; the post-create step then failed: %s. Nothing was rolled back; re-running apply is safe (the object is idempotent)", state, original)
+	annotation := fmt.Sprintf("%s; post-create step failed: %s", state, original)
+	if warn != "" {
+		warn = warn + "; " + annotation
+	} else {
+		warn = annotation
+	}
+	return errInfo, warn
 }

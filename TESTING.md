@@ -60,7 +60,10 @@ All core LXM features must be validated across the supported hypervisors and con
 | **In-Guest Script Execution** | Supported | Supported | Supported | `lxm script` exit codes |
 | **Interactive Terminal Raw Mode** | Supported | Supported | Supported | `lxm shell` window resize / signals |
 | **Remote HTTPS / mTLS** | Supported | Supported | Supported | Token trust handoff & remote apply |
-| **Clustered Member Staging** | Supported | Supported | Supported | `lxm apply` on multi-node cluster |
+| **Clustered Member Staging** | Supported | Supported | Supported | `lxm apply` on multi-node cluster; member-targeted create is rejected by the mock if it carries a cluster-wide key |
+| **Provider-Local Images (`local:`)** | Supported (unit + fake store) | Supported (unit + fake store) | N/A | `lxm image list|import`; no-fetch plan/create |
+| **Raw OVS Provider (`ovs:`)** | Supported (host OVS, CLI transport) | Supported | N/A | No live OVS in this environment; add `test-ovs-e2e.sh` |
+| **Routing Assertions (`routing:`/`assertions:`)** | Supported (unit + live ping/path-MTU) | Supported | N/A | FRR fabric gate pending; static rules and payload probes exercised |
 
 > **Per-provider OVN note**: OVN e2e coverage is only meaningful when the gate (`test-ovn-e2e.sh`)
 > has passed live against **each** daemon. A single run against whichever CLI happens to be present
@@ -85,6 +88,12 @@ gate has passed live against **each** supported provider it touches.
 | Host access & external ingress grants (`host_access`, `ingress_allow`) | `internal/config`, `internal/network`, `internal/plan`, `cmd/lxm` | Live LXD 6.10.1 bridge run: default host block, `host_access` restore, tailnet-source TCP grant, removal/revocation, idempotent re-plan | LXD verified; Incus pending | §4 Step 2 / Step 3 |
 | Declarative deletion & `--prune` | `internal/plan`, `internal/apply` | **(gap — no E2E gate yet)** | — | Pillar 1 §3 scenario 4 |
 | Cloud images (`image_remotes`) | `internal/config/image.go` | **(gap — no E2E gate yet)** | — | — |
+| Clustered network staging (`vswitches:` on a cluster, issues #20/#23) | `internal/provider/{incus,lxd}` (mock enforces the member-specific rejection), `internal/plan`, `cmd/lxm` | `simulation/incus` cluster placement gate + a staged-create scenario (pending: no live cluster in this environment) | Incus/LXD cluster | §4 Step 3 |
+| Provider-local images & airgapped (`image: local:`, `lxm image list|import`, issues #21/#34) | `internal/config/image.go`, `internal/plan`, `cmd/lxm/image.go` | **(gap — needs a live provider store; import/list unit tests with the fake driver cover the logic)** | LXD; Incus | New |
+| Adoption ergonomics (omitted `user:`, unmanaged-subnet adoption, derived image identity, issue #33) | `internal/config`, `internal/plan`, `internal/fleet` | `internal/fleet` + live `lxm list`/`lxm plan` comparison against a hand-created container (LXD verified during development; add to `test-lxd-e2e.sh`) | LXD; Incus | §4 Step 2 |
+| Post-create failure semantics (issue #34) | `internal/apply` | Fake-driver unit tests (exec-not-found soft skip; created-and-managed message); live-image case covered by the non-cloud-init scenario | LXD; Incus | Pillar 1 |
+| Routing & data-plane assertions (`routing:`, `assertions:`, `lxm verify`, issues #27–#32) | `internal/assert` (static rules + FRR JSON fixtures), `cmd/lxm` (plan/apply/verify integration), `internal/config` | **(gap — needs a live FRR fabric for the BGP probes; payload/reachability probes were exercised on a real LXD container)** | FRR inside LXD/Incus containers | New |
+| Raw Open vSwitch provider (`ovs:`, issue #26) | `internal/ovs` (runner/canonicalisation/reconciler/status; 82% coverage), `cmd/lxm` (plan/apply/doctor/ovs) | **(gap — no OVS daemon in this environment; add a `test-ovs-e2e.sh` on a node with `openvswitch-switch`)** | Hosts running OVS | New |
 
 **Coverage rule.**
 - *Major feature* (new provider backend, new network type, new resource lifecycle) ⇒ a dedicated
@@ -291,6 +300,39 @@ LTS** (exit 0); Incus coverage is pending (see §2).
 7. **Container-only & capability gates**: `sockets:` on a virtual machine ⇒ exit 3; a provider lacking `proxy_unix` (or `proxy_unix_dac_properties` with `uid`/`gid`/`mode`) ⇒ exit 4.
 8. **Lifecycle & failure modes**: a missing listening-side parent directory fails cleanly at apply (exit 4); device removal retires the device; the documented stale instance-side socket file remains (harmless, no longer relays) and is re-used when a socket is re-added on the same path; host-side cleanup is LXD `bind: host`-only and Incus never removes it; re-plan after removal is a noop.
 9. **Output surfaces**: `lxm list` `SOCKETS` column, `lxm status` `Unix Sockets:` block, `lxm diff` `sockets[...]` fields, and additive `published_sockets` in `--format json`; envelopes remain valid `lxm/result/v1` without a version bump.
+
+### Pillar 8: Routing Intent & Data-Plane Assertions (`routing:` / `assertions:`)
+
+Validates the observation-only routing model (issues #27–#32): the static topology rules, the live
+FRR/payload probes, severity semantics, and the plan/apply/verify surfaces. Unit coverage lives in
+`internal/assert/{static_test,live_test}.go` (table-driven manifests + fake `provider.Driver` with
+FRR JSON fixtures), `cmd/lxm/checks_test.go` (plan static-check surface and post-apply live checks)
+and `internal/config` (validation/inference). `cmd/lxm/verify.go` prints the check report and exits
+`8` (`ASSERTION_FAILED`) on severity-error drift.
+
+#### Test Scenarios:
+1. **Static topology rules**: single route reflector with ≥2 clients warns (`routing/single-reflector`); two reflectors with a client missing one warns (`routing/reflector-redundancy`); overlapping `originate` prefixes warn (`routing/prefix-overlap`); originate-and-peer-with-overlapping-origin warns (`routing/degenerate-topology`); reflector/client on different parents without `next_hop_self` warns (`topology/next-hop`); mixed-MTU multicasts warn (`mtu/mixed-path`); unresolved assertion references warn.
+2. **Addressing resolution (PR-review F3)**: peers resolve via `routing.address`, `networks[].ipv4` and `router_id`; an unresolved **iBGP** peer warns (`routing/unresolved-peer`) instead of silently disabling the topology rules; an annotated reflector remains analysable under its raw address when no instance declares it; off-fleet eBGP peers are not reported.
+3. **Live probes**: ICMP/TCP reachability ok/drift; path-MTU DF probe drifts when the payload is not end-to-end usable; `bgp-peer` established-with-low-`PfxRcd` drifts; prefix absent from the RIB vs absent from the BGP table are distinct drifts; RIB-failure drift; `path-diversity` below `min_paths` drifts; missing `vtysh`/`ping` is a `skip` with the reason (never a pass); `severity: warn` drift does not fail the command.
+4. **Surfaces**: `lxm plan` prints `Checks:` and serialises `plan.checks[]`; `lxm apply` runs the same live probes post-convergence and exits 8 on drift without rolling back; `lxm verify` reports the same checks read-only (`--static-only`/`--skip-static`).
+5. **Compile gate**: `docs/examples/routing/` compiles with zero `CONFIG_WARN` and its static checks report the intentional single-reflector warning.
+
+### Pillar 9: Raw Open vSwitch Provider (`ovs:`)
+
+Validates the raw-OVS reconciler (issue #26) without requiring a live datapath: the `Runner`
+transport is injected, so every OVS command is asserted at argv level. Coverage lives in
+`internal/ovs/*_test.go` (cookie identity, canonicalisation parity against prototype-quoted real
+`dump-flows` lines, reconcile/execute idempotency, foreign-flow safety, mirror/QoS/telemetry,
+status parsing) and `cmd/lxm/ovs_integration_test.go` (plan/apply/doctor wiring, ownership-conflict
+exit 3, warning propagation).
+
+#### Test Scenarios:
+1. **Flow identity & safety**: `id` → cookie is stable; cookie 0 (table-miss) is never foreign; a foreign cookie is reported and never deleted in any operation; an action/match change is an update (delete-by-cookie + add), not add+delete; two ids colliding on one crc32 is a plan error.
+2. **Idempotency**: re-plan after apply ⇒ zero changes; re-apply ⇒ zero mutating commands.
+3. **Objects**: bridge create/update (immutable `fail_mode`/`datapath_id` drift is a hard error), L3 internal ports + addresses/routes, SPAN mirrors, ingress policing, NetFlow/sFlow create/replace/clear; undeclared lxm objects are warned about, never deleted.
+4. **Ownership**: a bridge also declared with `driver: openvswitch` is refused (exit 3); an unmarked existing bridge warns; the lxm marker is written on create.
+5. **Surfaces**: `lxm plan` prints `OVS: N step(s)` and serialises `plan.ovs_steps[]`; warnings reach the plan warning surface; `lxm apply` runs the steps before the network/instance phases and records `ovs_results[]`; `lxm ovs plan|status` are read-only; `lxm doctor` reports host capability/ownership when the target dir declares `ovs:`.
+6. **Operator diagnostics (PR-review F1/F2/F4)**: a `Permission denied` database-socket failure adds the privilege/socket/transport hint; a missing `ovs-vsctl` explains the local-host default and how to declare `bridges[].member`; `lxm ovs plan --hosts NAME=TARGET` overrides a declared host for one run and malformed overrides exit 2.
 
 ---
 

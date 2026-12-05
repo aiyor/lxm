@@ -26,6 +26,18 @@ Precedence for the final decision:
 LXM_WAIT_REQUIRED=true lxm apply config/
 ```
 
+### `LXM_AUTO_APPROVE`
+
+Pre-approves the destructive-plan confirmation gate of `lxm apply`. The value `1`, `true`, or `yes` (case-insensitive) behaves exactly like `--yes`/`--auto-approve`: a plan that deletes or recreates objects runs without prompting. Any other value leaves the gate armed.
+
+The gate only prompts when stdin is an interactive terminal, so non-TTY pipelines never block and do not need this variable. Set it (or pass `--yes`) to make the approval explicit in a script that may run with an allocated TTY:
+
+```bash
+LXM_AUTO_APPROVE=1 lxm apply config/
+```
+
+`--dry-run` and `--format json` never prompt regardless of this variable.
+
 ### `LXM_KNOWN_HOSTS_FILE`
 
 Overrides where `lxm ssh` stores and checks container host keys. The default is `~/.config/lxm/known_hosts` (with a sibling `.lock` file for advisory locking).

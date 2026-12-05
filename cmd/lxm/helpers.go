@@ -33,13 +33,31 @@ func discoverYAMLFiles(target string, includeHidden bool, logger *slog.Logger) (
 		}
 		if strings.HasPrefix(name, "_") && !includeHidden {
 			if logger != nil {
-				logger.Warn("Skipping base config file; remove _ prefix or add 'base: true' if intended as a container", "file", name)
+				logSkippedBaseFile(logger, filepath.Join(target, name), name)
 			}
 			continue
 		}
 		files = append(files, filepath.Join(target, name))
 	}
 	return files, nil
+}
+
+// logSkippedBaseFile reports one `_`-prefixed file that directory discovery
+// left out (issue #24). A valid base is expected to be skipped — leaves pull it
+// in through include:, so it only needs a DEBUG note. A `_` file that is not a
+// base gets the actionable WARN; an unreadable/unparseable one keeps the
+// generic WARN because it cannot be classified.
+func logSkippedBaseFile(logger *slog.Logger, path, name string) {
+	probe, err := probeManifestFile(path)
+	if err != nil {
+		logger.Warn("Skipping base config file; remove _ prefix or add 'base: true' if intended as a container", "file", name)
+		return
+	}
+	if probe.Base {
+		logger.Debug("Skipping valid base config file (not included by any manifest)", "file", name)
+		return
+	}
+	logger.Warn("Skipping '_-prefixed config file that is not a base; add 'base: true' to the file and include: it from an instance manifest, or rename it without the '_' prefix", "file", name)
 }
 
 func hasAnyGroup(groups []string, targets []string) bool {

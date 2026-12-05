@@ -217,6 +217,9 @@ type Config struct {
 	Sockets          []SocketConfig          `yaml:"sockets,omitempty"`
 	VSwitches        []VSwitchConfig         `yaml:"vswitches,omitempty"`
 	NetworkPolicy    *NetworkPolicy          `yaml:"network_policy,omitempty"`
+	Ovs              *OvsConfig              `yaml:"ovs,omitempty"`        // raw OVS state owned by lxm (OVS-SPEC)
+	Routing          *RoutingConfig          `yaml:"routing,omitempty"`    // routing intent (ROUTING-SPEC)
+	Assertions       []AssertionConfig       `yaml:"assertions,omitempty"` // data-plane assertions (ROUTING-SPEC)
 	ImageRemotes     map[string]string       `yaml:"image_remotes,omitempty"`
 	CloudInitInclude []string                `yaml:"cloud-init-include,omitempty"`
 	CloudInit        string                  `yaml:"cloud-init,omitempty"`
@@ -235,6 +238,7 @@ type Config struct {
 
 	ConfigBaseDir string          `yaml:"-"` // directory of root manifest for relative file resolution
 	ConfigFile    string          `yaml:"-"` // root manifest file path (fleet-union conflict attribution)
+	UserAbsent    bool            `yaml:"-"` // manifest omitted user: (adoption keeps the live value, issue #33)
 	presence      map[string]bool `yaml:"-"`
 }
 
@@ -622,6 +626,9 @@ func (conf *Config) Validate(configBaseDir string) error {
 	}
 
 	if conf.Name == "" {
+		if conf.declaresFleetScopedState() {
+			return fmt.Errorf("name must be specified in config or via --name flag: this manifest declares fleet-scoped network state but no instance — mark it 'base: true' and include it from an instance manifest")
+		}
 		return fmt.Errorf("name must be specified in config or via --name flag")
 	}
 
@@ -634,6 +641,9 @@ func (conf *Config) Validate(configBaseDir string) error {
 	}
 
 	if conf.Status == "present" && conf.Image == "" {
+		if conf.declaresFleetScopedState() {
+			return fmt.Errorf("image must be specified when status is 'present': this manifest declares fleet-scoped state (vswitches/network_policy/ovs/assertions) but no image — did you mean to mark it 'base: true' and include it from an instance manifest?")
+		}
 		return fmt.Errorf("image must be specified when status is 'present'")
 	}
 
@@ -642,6 +652,17 @@ func (conf *Config) Validate(configBaseDir string) error {
 	}
 
 	return conf.validateCommon(configBaseDir)
+}
+
+// declaresFleetScopedState reports whether a manifest carries only fleet-scoped
+// declarations (no instance identity). It drives the base-manifest
+// discoverability hints (issue #24).
+func (conf *Config) declaresFleetScopedState() bool {
+	if conf == nil {
+		return false
+	}
+	return len(conf.VSwitches) > 0 || conf.NetworkPolicy != nil || conf.Ovs != nil ||
+		len(conf.Assertions) > 0 || conf.Routing != nil
 }
 
 func (conf *Config) validateCommon(configBaseDir string) error {
@@ -699,6 +720,26 @@ func (conf *Config) validateCommon(configBaseDir string) error {
 
 	if err := conf.validateVSwitches(); err != nil {
 		return err
+	}
+
+	if err := NormalizeOvs(conf.Ovs); err != nil {
+		return err
+	}
+
+	if err := ValidateRouting(conf.Name, conf.Routing); err != nil {
+		return err
+	}
+
+	for i := range conf.Assertions {
+		if err := ValidateAssertion(&conf.Assertions[i]); err != nil {
+			return err
+		}
+	}
+
+	if conf.Image != "" {
+		if err := ValidateImageRef(conf.Image); err != nil {
+			return err
+		}
 	}
 
 	if err := conf.validatePorts(); err != nil {
@@ -1404,6 +1445,26 @@ func MergeConfigs(base, overlay *Config) (*Config, error) {
 		res.NetworkPolicy = copyNetworkPolicy(base.NetworkPolicy)
 	}
 
+	// ovs: fleet-scoped raw-OVS state; presence-wins within an include chain
+	// (like network_policy). Across sibling manifests bridges/hosts are unioned
+	// at the fleet union (CollectOvs).
+	if isPresent(overlay, "ovs", overlay.Ovs) {
+		res.Ovs = CopyOvs(overlay.Ovs)
+	} else {
+		res.Ovs = CopyOvs(base.Ovs)
+	}
+
+	// routing: per-instance intent, presence-wins.
+	if isPresent(overlay, "routing", overlay.Routing) {
+		res.Routing = CopyRouting(overlay.Routing)
+	} else {
+		res.Routing = CopyRouting(base.Routing)
+	}
+
+	// assertions: fleet-scoped list concatenation within an include chain
+	// (like vswitches); the fleet union dedups by assertion name.
+	res.Assertions = append(append([]AssertionConfig(nil), base.Assertions...), overlay.Assertions...)
+
 	// image_remotes: key-wise merge within an include chain (IMAGE-SPEC §2.2)
 	// — a presence-wins merge per remote name, so an overlay redeclares only
 	// the remotes it overrides and inherits the rest. Fleet-wide dedup +
@@ -1700,6 +1761,11 @@ func LoadConfig(configFile string) (*Config, error) {
 	if conf.Status == "" && !isPresent(conf, "status", conf.Status) {
 		conf.Status = "present"
 	}
+	// Adoption semantics (issue #33): a manifest that omits user: keeps the
+	// live instance's user value instead of forcing the default onto an
+	// adopted container. Creation still defaults to ubuntu, so non-adopted
+	// manifests behave exactly as before.
+	conf.UserAbsent = conf.User == ""
 	if conf.User == "" && !isPresent(conf, "user", conf.User) {
 		conf.User = "ubuntu"
 	}

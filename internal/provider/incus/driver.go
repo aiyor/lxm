@@ -276,11 +276,17 @@ func (d *Driver) CreateNetwork(ctx context.Context, net provider.NetworkCreateRe
 		return fmt.Errorf("failed to check cluster state before creating network %q: %w", net.Name, err)
 	}
 	if clustered && net.Type != "ovn" {
+		// Phase 1: stage a pending definition on every member with only the
+		// member-specific config subset (issue #20, NETWORK-SPEC §8.6).
 		if err := d.stageNetworkOnMembers(ctx, net); err != nil {
 			return err
 		}
 	}
 
+	// Phase 2 (clustered) / the only phase (single node or OVN): one
+	// targetless create commits the FULL config. On a cluster this finalizes
+	// the pending definitions staged above; the cluster-wide keys, including
+	// user.* keys, are only legal here (NETWORK-SPEC §8.6).
 	post := api.NetworksPost{
 		NetworkPut: api.NetworkPut{
 			Description: net.Description,
@@ -328,8 +334,12 @@ func (d *Driver) CreateNetwork(ctx context.Context, net provider.NetworkCreateRe
 	return nil
 }
 
-// stageNetworkOnMembers creates the network on each cluster member before the
-// global create finalizes it, so every member hosts a fully configured bridge.
+// stageNetworkOnMembers creates the network in its pending state on each
+// cluster member before the targetless commit finalizes it (issue #20, issue
+// #23, NETWORK-SPEC §8.6). The staged request carries only the member-specific
+// config subset; for today's lxm vswitch fields that subset is EMPTY, so the
+// request holds back every cluster-wide key and every user.* key, which Incus
+// would reject with `Config key "..." may not be used as member-specific key`.
 // Members that already host the network are skipped, and a network that a
 // concurrent apply stages between our probe and create is accepted, making the
 // operation idempotent without relying on error-text matching.
@@ -338,10 +348,11 @@ func (d *Driver) stageNetworkOnMembers(ctx context.Context, net provider.Network
 	if err != nil {
 		return fmt.Errorf("failed to list cluster members for network %q staging: %w", net.Name, err)
 	}
+	memberConfig, _ := provider.SplitStagedNetworkConfig(net)
 	post := api.NetworksPost{
 		NetworkPut: api.NetworkPut{
 			Description: net.Description,
-			Config:      net.Config,
+			Config:      memberConfig,
 		},
 		Name: net.Name,
 		Type: net.Type,

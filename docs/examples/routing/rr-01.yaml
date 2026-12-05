@@ -1,0 +1,34 @@
+schema: lxm/config/v2
+include:
+  - _base.yaml
+name: rr-01
+status: present
+state: running
+image: ubuntu:22.04
+groups: [fabric, rr]
+sudo: false
+inject_ssh_keys: false
+
+# Route reflector: every client peers with it, and it reflects with
+# next_hop_self because the clients live on the compute segment.
+routing:
+  daemon: frr
+  role: reflector
+  local_as: 65000
+  router_id: 10.80.0.2
+  peers:
+    - address: 10.81.0.3
+      remote_as: 65000
+      role: client
+      next_hop_self: true
+    - address: 10.81.0.4
+      remote_as: 65000
+      role: client
+      next_hop_self: true
+  originate:
+    - 10.255.0.1/32
+
+networks:
+  - name: eth0
+    ipv4: 10.80.0.2
+    parent: transit

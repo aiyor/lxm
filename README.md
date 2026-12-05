@@ -13,11 +13,16 @@
 * **Remote & Cluster Management**: Manage fleets over local UNIX sockets or remote HTTPS endpoints with mTLS client certificates and trust-token enrollment, with explicit cluster member targeting (`--target <node>`), project scoping (`--project <name>`), and named remotes (`~/.config/lxm/remotes.yaml`, `lxm remote`).
 * **Containers & Virtual Machines**: Unified management for lightweight LXC system containers and hardware-virtualized QEMU/KVM virtual machines (`type: container` / `type: vm`).
 * **Managed Virtual Switches & Network Segmentation**: Declare `vswitches:` (Linux bridges or multi-node OVN overlay switches) and a group-based `network_policy:` — compiled deterministically into network ACLs with automated CIDR prefix decomposition for isolated, mutually-communicating, and stateful one-way networks.
+* **Cluster-Aware Network Staging**: On an Incus/LXD cluster, networks are created in the daemon's real two-phase shape (pending on every member, then one targetless cluster-wide commit), and `plan` shows the staging/commit phases up front.
+* **Raw Open vSwitch Provider**: Declare `ovs:` bridges, OpenFlow flows (stable `id` → lxm-owned cookie), L3 internal ports, SPAN mirrors, per-port QoS and NetFlow/sFlow — the OVS surface Incus does not expose. A bridge is Incus-managed or lxm-managed, never both; foreign flows are reported and never touched.
+* **Provider-Local Images & Airgapped Clusters**: Reference images that already exist in the provider's store with `image: local:<fingerprint|alias>` (never fetched), and seed a disconnected cluster with `lxm image list` / `lxm image import`.
+* **Data-Plane Assertions**: Declare `routing:` intent and `assertions:` checks; `plan` reports topology-shaped risks (single-reflector SPOF, prefix overlap, next-hop and MTU traps) and `lxm verify` / post-apply probes check the live data plane (FRR BGP state, origination, RIB failure, path diversity, reachability, path MTU) with skips that explain themselves.
+* **Adoption Ergonomics**: Adopt hand-created containers with a clean `0 noop` — derived image identity is reported by `lxm list`, omitted `user:` keeps the live value, and bridges with unmanaged addressing can be adopted instead of rebuilt.
 * **Host Access & External Ingress Grants**: Keep the LXD host reachable under default-deny ACLs (`host_access: true`) and admit selected external IPv4 clients to specific protocols/ports (`network_policy.ingress_allow`), declaratively and revocably.
 * **Declarative Port Publishing**: Declare `ports:` host → instance mappings; lxm compiles them to native LXD/Incus `proxy` devices (marker-managed, idempotent, fleet-wide listener-conflict validation) and supports DNAT `nat: true` (required for virtual machines).
 * **Declarative Unix-Socket Proxying**: Declare `sockets:` Unix-domain socket bridges between the host and containers — including the reverse direction (`bind: instance`) with listening-socket `uid`/`gid`/`mode` ownership — compiled to native `proxy` devices (marker-managed, hotpluggable, per-instance isolation, container-only).
 * **Declarative & Idempotent**: State reconciliation automatically handles instance creation, hardware limits (CPU, memory, disk), VM hypervisor settings, device mounting, network configuration, and image rebuilds.
-* **Structured Machine Interface**: Every command (excluding TTY shells) supports `--format json` with standardized `lxm/result/v1` result envelopes and categorized exit codes (0–7).
+* **Structured Machine Interface**: Every command (excluding TTY shells) supports `--format json` with standardized `lxm/result/v1` result envelopes and categorized exit codes (0–8; `8` = `ASSERTION_FAILED`).
 * **CUE Schema Validation**: Manifest authoring is checked against CUE schemas (`#LXM_AUTHORING` and `#LXM_RESOLVED`) for strict path and security compliance.
 * **Security by Default**: Enforces tool-managed host key verification via `~/.config/lxm/known_hosts` with advisory file locking (`syscall.Flock`). Sudo elevation and key injection are strictly opt-in.
 * **Fleet Selectors & Parallel Execution**: Flexible group union and name targeting (`-g`, `--name`) with parallel execution pools.
@@ -31,7 +36,9 @@
 * **[SOCKETS-SPEC.md](SOCKETS-SPEC.md)** — the authoritative spec for the `sockets:` **feature**: Unix-domain endpoint grammar, `bind: host|instance` direction semantics, listening-socket `uid`/`gid`/`mode` ownership, the shared proxy-device namespace, path-uniqueness/validation rules, daemon-verified socket lifecycle and relay behavior, output surfaces, and the live verification matrix.
 * **[NETWORK-SPEC.md](NETWORK-SPEC.md)** — the authoritative spec for the `vswitches:` / `network_policy:` **feature**: group-based traffic policy compiled into LXD network ACLs, the generator matrix, CIDR decomposition, reconciliation/execution model, and verified integration results.
 * **[STORAGE-SPEC.md](STORAGE-SPEC.md)** — the authoritative spec for the `disks:` **feature**: additional VM data disks in filesystem or block mode, the mode × ownership matrix, verified LXD constraints, and the reconciliation/execution model.
-* **[IMAGE-SPEC.md](IMAGE-SPEC.md)** — the authoritative spec for the `image:` `remote:alias` **feature**: cloud image lookup & fetch, the canonical type-qualified local alias, the cache probe, and the Phase −1 execution model.
+* **[IMAGE-SPEC.md](IMAGE-SPEC.md)** — the authoritative spec for the `image:` `remote:alias` **feature**: cloud image lookup & fetch, provider-local `local:` references, `lxm image list|import`, the canonical type-qualified local alias, the cache probe, derived adoption identity, and the Phase −1 execution model.
+* **[ROUTING-SPEC.md](ROUTING-SPEC.md)** — the authoritative spec for the `routing:` / `assertions:` **feature area** (issues #27–#32): the observation-only model, static topology checks, live FRR/payload probes, skip semantics, severity and exit codes.
+* **[OVS-SPEC.md](OVS-SPEC.md)** — the authoritative spec for the raw Open vSwitch **provider** (issue #26): the `ovs:` schema, flow identity via declared `id` → cookie, canonicalisation rules, the ownership invariant, transport, reconciliation matrix and what lxm never deletes.
 * **[VM-SPEC.md](VM-SPEC.md)** — the authoritative spec for virtual-machine fleet management: VM manifest fields, hardware limits, hypervisor settings, and the VM apply/verify lifecycle.
 * **[SPEC_MANIFEST.md](SPEC_MANIFEST.md)** — the canonical **manifest schema** contract (all fields, CUE validation, inheritance) — including the authoritative `vswitches:`/`network_policy:` (§3.6/§3.7), `disks:` (§3.9), `image:`/`image_remotes:` (§3.10), `ports:` (§3.11), and `sockets:` (§3.12) field tables that the feature specs reference.
 
@@ -253,6 +260,7 @@ The `lxm` CLI binary registers the following subcommands:
 * **`5` (`TARGET_NOT_FOUND`)**: Target container, snapshot, or selector match not found.
 * **`6` (`EXEC_FAILED`)**: Recipe execution error.
 * **`7` (`WAIT_TIMEOUT`)**: Cloud-init or network wait deadline exceeded.
+* **`8` (`ASSERTION_FAILED`)**: A declared data-plane assertion failed — the mutation succeeded but a post-apply `lxm verify`-class check reported drift.
 
 ---
 
