@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 	"testing"
 )
@@ -530,6 +531,18 @@ func TestIsProbeTimeoutSSHShape(t *testing.T) {
 	}
 	if !isProbeTimeout(fmt.Errorf("wrap: %w", sshTimeout)) {
 		t.Error("wrapped ssh SIGALRM timeout not recognised")
+	}
+	// The remote command itself exits 128+SIGALRM over ssh, which reaches us as
+	// an *exec.ExitError with code 142 (no local signal status). Reproduce it
+	// with a real child process.
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available on this host")
+	}
+	exit142 := exec.CommandContext(t.Context(), sh, "-c", "exit 142")
+	runErr := exit142.Run()
+	if !isProbeTimeout(&RunnerError{Command: "ovs-appctl --timeout=5 dpctl/ct-stats-show dp", Err: runErr}) {
+		t.Errorf("exit status 142 (%v) not recognised as a timeout", runErr)
 	}
 	// A genuine "not supported" failure must not be mistaken for a timeout.
 	unsupported := &RunnerError{Command: "ovs-appctl dpctl/ct-stats-show dp", Stderr: "ovs-appctl: ct_dump_start: Operation not supported", Err: errors.New("exit status 1")}
