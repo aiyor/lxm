@@ -86,8 +86,8 @@ func TestSplitStagedNetworkConfig_UserKeysAlwaysClusterWide(t *testing.T) {
 
 // TestSplitStagedNetworkConfig_CurrentVSwitchConfigIsFullyClusterWide documents
 // the phase-1 payload for today's vswitch field set: the member-specific subset
-// is empty, so a staging request carries name/type/description and an empty
-// config map only.
+// is empty, so a staging request carries only name/type and an empty config map
+// (the description is cluster-wide and stays out of the per-member request).
 func TestSplitStagedNetworkConfig_CurrentVSwitchConfigIsFullyClusterWide(t *testing.T) {
 	full := map[string]string{
 		"bridge.driver":                        "openvswitch",

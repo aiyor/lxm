@@ -506,7 +506,9 @@ The phase-1 request carries only the member-specific config subset; for lxm's cu
 field set that subset is **empty**, so the staged request is just name/type plus an empty config
 map. It must **not** carry the description: Incus 6.16+ rejects a member-targeted create that sets
 one (`The network description cannot be set for a specific member`), because the description is
-cluster-wide. The phase-2 targetless commit carries the **full** config, including the description.
+cluster-wide. The phase-2 targetless commit carries the **full** config, including the description
+(current Incus applies it there; on releases whose targetless commit does not set the description it
+is reconciled by the next `apply` as ordinary mutable drift).
 
 **Key classification.** `provider.SplitStagedNetworkConfig` (`internal/provider/net_stage.go`)
 classifies keys by namespace; the classification encodes the daemon contract directly and never
@@ -526,7 +528,7 @@ matches on error text.
 
 1. **Phase 1 — stage per member** (`CreateNetwork` on a clustered provider, `type != "ovn"`):
    list cluster members and target a pending create at **every** member with
-   name/type/description and the member-specific config subset only.
+   name/type and the member-specific config subset only.
    A member-targeted create is the only per-member staging signal: `GetNetwork` is
    cluster-scoped and succeeds for a network staged on *any* member, so a probe-based skip leaves
    the remaining members unstaged and the phase-2 commit fails with
