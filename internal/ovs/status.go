@@ -81,7 +81,7 @@ func (c *Client) hostStatus(ctx context.Context, host string) HostStatus {
 		Target:  c.Target(host),
 		Bridges: make([]BridgeStatus, 0),
 	}
-	versionOut, err := c.run(ctx, host, "ovs-vsctl", "--version")
+	versionOut, err := c.run(ctx, host, "ovs-vsctl", "--timeout="+ovsCLITimeout, "--version")
 	if err != nil {
 		status.Error = err.Error()
 		return status
@@ -89,13 +89,13 @@ func (c *Client) hostStatus(ctx context.Context, host string) HostStatus {
 	status.Available = true
 	status.Version = firstNonEmptyLine(versionOut)
 
-	if out, dpErr := c.run(ctx, host, "ovs-dpctl", "show"); dpErr != nil {
+	if out, dpErr := c.run(ctx, host, "ovs-dpctl", "--timeout="+ovsCLITimeout, "show"); dpErr != nil {
 		status.Warnings = append(status.Warnings, "ovs-dpctl show failed: "+dpErr.Error())
 	} else {
 		status.Datapaths = parseDatapaths(out)
 	}
 
-	if out, typesErr := c.run(ctx, host, "ovs-vsctl", "get", "Open_vSwitch", ".", "datapath_types"); typesErr != nil {
+	if out, typesErr := c.run(ctx, host, "ovs-vsctl", "--timeout="+ovsCLITimeout, "get", "Open_vSwitch", ".", "datapath_types"); typesErr != nil {
 		status.Warnings = append(status.Warnings, "reading Open_vSwitch.datapath_types failed: "+typesErr.Error())
 	} else {
 		status.DatapathTypes = parseOVSDBStringList(out)
@@ -118,7 +118,7 @@ func (c *Client) hostStatus(ctx context.Context, host string) HostStatus {
 		}
 	}
 
-	out, err := c.run(ctx, host, "ovs-vsctl", "--format=json",
+	out, err := c.run(ctx, host, "ovs-vsctl", "--timeout="+ovsCLITimeout, "--format=json",
 		"--columns=name,fail_mode,datapath_id,other_config", "list", "Bridge")
 	if err != nil {
 		status.Warnings = append(status.Warnings, "listing bridges failed: "+err.Error())
@@ -227,12 +227,13 @@ func splitOVSDBList(inner string) []string {
 // rows (an external monitoring application may create/populate them; stock
 // ovs-vswitchd only fills rows it finds, it never creates them — issue #41).
 //
-// ok is false when no row carries a capability map, in which case the caller
-// falls back to the functional conntrack probe. A row that exists but is empty
-// (a monitoring app created it for a datapath this host is not running) is not
-// evidence of anything, so it must not mask the probe.
+// ok is false unless some row actually advertises ct_state, in which case the
+// caller falls back to the functional conntrack probe. Rows that exist but are
+// empty, or that carry only unrelated keys (a monitoring app may create rows
+// for datapaths this host is not running), are not evidence about conntrack and
+// must not mask the probe.
 func (c *Client) configuredDatapathCapabilities(ctx context.Context, host string) (capabilities []string, conntrack bool, ok bool) {
-	out, err := c.run(ctx, host, "ovs-vsctl", "--format=json", "--columns=capabilities", "list", "Datapath")
+	out, err := c.run(ctx, host, "ovs-vsctl", "--timeout="+ovsCLITimeout, "--format=json", "--columns=capabilities", "list", "Datapath")
 	if err != nil {
 		return nil, false, false
 	}
@@ -244,14 +245,15 @@ func (c *Client) configuredDatapathCapabilities(ctx context.Context, host string
 	advertised := false
 	for _, row := range rows {
 		capabilityMap := ovsdbMap(row["capabilities"])
-		if len(capabilityMap) == 0 {
-			continue
-		}
-		advertised = true
 		for key := range capabilityMap {
 			seen[key] = true
 		}
-		if capabilityMap["ct_state"] == "true" {
+		ctState, hasCtState := capabilityMap["ct_state"]
+		if !hasCtState {
+			continue
+		}
+		advertised = true
+		if ctState == "true" {
 			conntrack = true
 		}
 	}
@@ -266,10 +268,12 @@ func (c *Client) configuredDatapathCapabilities(ctx context.Context, host string
 	return names, conntrack, true
 }
 
-// ovsAppctlTimeout bounds every ovs-appctl control-socket query. ovs-appctl
-// itself waits indefinitely for a daemon response, and a wedged vswitchd must
-// not hang `lxm ovs status`/`lxm doctor`.
-const ovsAppctlTimeout = "5"
+// ovsCLITimeout bounds every OVS CLI query issued by the status/doctor probe.
+// Both `ovs-appctl` and `ovs-vsctl`/`ovs-dpctl` otherwise wait indefinitely for
+// a daemon response, so a wedged `ovsdb-server` or `ovs-vswitchd` must not hang
+// `lxm ovs status`/`lxm doctor`. The option has existed for these tools since
+// well before any OVS that can produce the output this probe reads.
+const ovsCLITimeout = "5"
 
 // detectConntrack probes conntrack support functionally on every datapath
 // reported by ovs-vswitchd: dumping the conntrack table succeeds only when the
@@ -279,12 +283,19 @@ const ovsAppctlTimeout = "5"
 // denied, unresponsive daemon) is surfaced as a warning, because then
 // conntrack is merely unknown.
 func (c *Client) detectConntrack(ctx context.Context, host string) (supported bool, warning string) {
-	out, err := c.run(ctx, host, "ovs-appctl", "--timeout="+ovsAppctlTimeout, "dpctl/show")
+	out, err := c.run(ctx, host, "ovs-appctl", "--timeout="+ovsCLITimeout, "dpctl/show")
 	if err != nil {
 		return false, "conntrack probe unavailable: " + err.Error()
 	}
-	for _, datapath := range parseDatapathNames(out) {
-		_, err := c.run(ctx, host, "ovs-appctl", "--timeout="+ovsAppctlTimeout, "dpctl/ct-stats-show", datapath)
+	datapaths := parseDatapathNames(out)
+	if len(datapaths) == 0 {
+		// A running ovs-vswitchd with no datapath yet (no bridge has been
+		// created) says nothing about conntrack; claiming "unsupported" would
+		// be wrong as soon as the first bridge appears.
+		return false, "no datapath present; conntrack support is unknown"
+	}
+	for _, datapath := range datapaths {
+		_, err := c.run(ctx, host, "ovs-appctl", "--timeout="+ovsCLITimeout, "dpctl/ct-stats-show", datapath)
 		if err == nil {
 			return true, ""
 		}

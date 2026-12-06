@@ -534,9 +534,10 @@ argv array.
 
 ### 8.2 Host prerequisites
 
-Each target host needs Open vSwitch CLI tools on `PATH`: `ovs-vsctl` (plus `ovs-dpctl` and
-`ovs-appctl` for status/doctor) from `openvswitch-switch`, and `ovs-ofctl` from `openvswitch-common`
-(the official packages pull both in), together with `iproute2` (`ip`), and the invoking user needs permission to talk to
+Each target host needs the Open vSwitch CLI tools on `PATH`: `ovs-vsctl` and `ovs-dpctl` come from
+`openvswitch-switch`, `ovs-ofctl` and `ovs-appctl` from `openvswitch-common` (the official packages
+depend on each other, so installing `openvswitch-switch` provides all four), together with
+`iproute2` (`ip`), and the invoking user needs permission to talk to
 the OVSDB socket, the `ovs-vswitchd` control socket and to manage interfaces. lxm does not insert
 `sudo`: run it with the required privilege or grant it.
 For ssh targets: key-based authentication that works with `BatchMode=yes`.
@@ -638,21 +639,24 @@ rows: it only fills `capabilities` into rows that already exist (`vswitchd/bridg
 `datapath_reconfigure`), which is why OVS documents the rows as a monitoring-application
 integration point. On a normal host the table is empty, so the status command probes the datapath
 instead: `ovs-appctl dpctl/show` lists the datapaths and `ovs-appctl dpctl/ct-stats-show <dp>`
-(documented as read-only) succeeds exactly when that datapath implements conntrack. Both queries are
-bounded by `--timeout=5`, because `ovs-appctl` otherwise waits indefinitely for a wedged daemon and
-would hang `lxm ovs status`/`lxm doctor`. The Datapath
+(documented as read-only) succeeds exactly when that datapath implements conntrack. Every
+OVS CLI query the status/doctor probe issues (`ovs-vsctl`, `ovs-dpctl`, `ovs-appctl`) is bounded by
+`--timeout=5`, because all of them otherwise wait indefinitely for a wedged `ovsdb-server` or
+`ovs-vswitchd` and would hang `lxm ovs status`/`lxm doctor`. The Datapath
 rows are used when present because they also expose the other capability keys, and take precedence
 over the probe. Conntrack is reported true when **any** datapath supports it; lxm bridges use the
 default datapath, so mixed-datapath hosts are the only place this can over-report. The `Datapath`
 table exists since OVS 2.13; on older OVS the row read fails silently and only the functional probe
 is used (an OVS that also lacks the ct dump command reports conntrack unsupported without a
-warning). The probe needs `ovs-vswitchd` and `ovs-appctl` (both in `openvswitch-switch`); when the
-control channel is unusable (vswitchd down, binary missing, permission denied) conntrack is
+warning). The probe needs `ovs-vswitchd` and `ovs-appctl` (from `openvswitch-switch` and
+`openvswitch-common` respectively); when the control channel is unusable (vswitchd down, binary missing, permission denied) conntrack is
 reported unsupported **with a warning**, because in that case the capability is merely unknown; a
 per-datapath dump that hits the `--timeout` bound is likewise reported as unknown with a warning
-rather than as unsupported. A configured `Datapath` row only counts when it actually carries a
-capability map — an empty row (a monitoring application created it for a datapath this host does not
-run) is ignored and the functional probe is used.
+rather than as unsupported, and a host with no datapath yet (vswitchd up, no bridge created) reports
+conntrack as unknown with a warning instead of "unsupported". A configured `Datapath` row only
+counts when it actually advertises `ct_state` — rows that are empty or carry only unrelated keys
+(a monitoring application created them for datapaths this host does not run) are ignored and the
+functional probe is used.
 
 The doctor rule: **only the marker distinguishes ownership.** OVS has no notion of Incus; a bridge
 without the marker is reported unmanaged/unknown, never assumed to be either.

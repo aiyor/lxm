@@ -146,3 +146,16 @@ func TestRemoteCommandQuotesSSHArgv(t *testing.T) {
 		t.Errorf("remote command = %q, want %q", got, want)
 	}
 }
+
+// TestShellQuoteEmptyArgument pins that an empty argv element survives the ssh
+// transport: dropping it from the remote command would silently change the
+// meaning of the command line.
+func TestShellQuoteEmptyArgument(t *testing.T) {
+	t.Parallel()
+	if got := shellQuote(""); got != "''" {
+		t.Errorf("shellQuote(\"\") = %q, want \"''\"", got)
+	}
+	if got, want := remoteCommand([]string{"ovs-vsctl", "", "list"}), "'ovs-vsctl' '' 'list'"; got != want {
+		t.Errorf("remoteCommand with an empty element = %q, want %q", got, want)
+	}
+}

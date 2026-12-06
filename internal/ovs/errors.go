@@ -73,7 +73,7 @@ func ovsErrorHint(host, command, stderr string, err error) string {
 		strings.Contains(combined, "command not found")
 	if missingBinary {
 		binary := firstCommandWord(command)
-		packageName := "openvswitch-common (ovs-vsctl, ovs-ofctl, ovs-appctl) or openvswitch-switch (ovs-dpctl)"
+		packageName := "openvswitch-switch (ovs-vsctl, ovs-dpctl) and openvswitch-common (ovs-ofctl, ovs-appctl); the official packages install both"
 		if host == "" || host == LocalHost {
 			return binary + " is not installed or not on PATH on this machine (package: " + packageName + "); if this bridge runs on another node, set ovs.bridges[].member and declare that node under ovs.hosts"
 		}

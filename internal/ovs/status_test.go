@@ -43,13 +43,13 @@ func statusFixtureResponderWithDatapathRows(t *testing.T, datapathJSON string) f
 		}
 		joined := joinArgv(argv)
 		switch {
-		case joined == "ovs-vsctl --version":
+		case joined == "ovs-vsctl --timeout=5 --version":
 			return "ovs-vsctl (Open vSwitch) 3.7.1\nDB Schema 8.3.0\n", "", nil
-		case joined == "ovs-dpctl show":
+		case joined == "ovs-dpctl --timeout=5 show":
 			return "system@ovs-system:\n\tlookups: hit:100 missed:0 lost:0\n\tflows: 4\n", "", nil
-		case joined == "ovs-vsctl get Open_vSwitch . datapath_types":
+		case joined == "ovs-vsctl --timeout=5 get Open_vSwitch . datapath_types":
 			return "[netdev, system]\n", "", nil
-		case joined == "ovs-vsctl --format=json --columns=capabilities list Datapath":
+		case joined == "ovs-vsctl --timeout=5 --format=json --columns=capabilities list Datapath":
 			return datapathJSON, "", nil
 		case hasArgvSuffix(joined, "list Bridge"):
 			return bridgeJSON, "", nil
@@ -207,6 +207,13 @@ func TestStatusConntrackFromDatapathCapabilities(t *testing.T) {
 // (issue #41: stock ovs-vswitchd never creates Datapath rows).
 func conntrackProbeResponder(t *testing.T, datapaths string, ctStats bool) func(string, []string) (string, string, error) {
 	t.Helper()
+	return conntrackProbeResponderPerDatapath(t, datapaths, func(string) bool { return ctStats })
+}
+
+// conntrackProbeResponderPerDatapath answers the conntrack dump per datapath
+// name, so a multi-datapath host can model a mixed capability set.
+func conntrackProbeResponderPerDatapath(t *testing.T, datapaths string, ctStats func(datapath string) bool) func(string, []string) (string, string, error) {
+	t.Helper()
 	emptyDatapathRows := ovsdbTableJSON(t, []string{"capabilities"}, nil)
 	bridgeRows := ovsdbTableJSON(t, []string{"name", "fail_mode", "datapath_id", "other_config"}, nil)
 	ifaces := ovsdbTableJSON(t, []string{"name", "_uuid", "type", "ingress_policing_rate", "ingress_policing_burst", "ofport"}, nil)
@@ -217,16 +224,17 @@ func conntrackProbeResponder(t *testing.T, datapaths string, ctStats bool) func(
 	return func(_ string, argv []string) (string, string, error) {
 		joined := joinArgv(argv)
 		switch {
-		case joined == "ovs-vsctl --version":
+		case joined == "ovs-vsctl --timeout=5 --version":
 			return "ovs-vsctl (Open vSwitch) 3.7.1\n", "", nil
-		case joined == "ovs-dpctl show":
+		case joined == "ovs-dpctl --timeout=5 show":
 			return "", "", nil
-		case joined == "ovs-vsctl get Open_vSwitch . datapath_types":
+		case joined == "ovs-vsctl --timeout=5 get Open_vSwitch . datapath_types":
 			return "[netdev, system]\n", "", nil
-		case joined == "ovs-vsctl --format=json --columns=capabilities list Datapath":
+		case joined == "ovs-vsctl --timeout=5 --format=json --columns=capabilities list Datapath":
 			return emptyDatapathRows, "", nil
 		case containsArg(argv, "dpctl/ct-stats-show"):
-			if !ctStats {
+			datapath := argv[len(argv)-1]
+			if !ctStats(datapath) {
 				return "", "ovs-appctl: ct_dump_start: Operation not supported", errTest
 			}
 			return "Connections Stats:\n    Total: 0\n", "", nil
@@ -255,10 +263,12 @@ func conntrackProbeResponder(t *testing.T, datapaths string, ctStats bool) func(
 func TestStatusConntrackFunctionalProbe(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name      string
-		datapaths string
-		ctStats   bool
-		want      bool
+		name               string
+		datapaths          string
+		ctStats            bool
+		ctStatsPerDatapath func(string) bool
+		want               bool
+		wantWarn           string
 	}{
 		{
 			name:      "one datapath supports conntrack",
@@ -275,21 +285,28 @@ func TestStatusConntrackFunctionalProbe(t *testing.T) {
 		{
 			name:      "second of two datapaths supports conntrack",
 			datapaths: "dummy@ovs-dummy:\nnetdev@ovs-netdev:\n  lookups: hit:0 missed:0 lost:0\n",
-			ctStats:   true,
-			want:      true,
+			ctStats:   false,
+			// Only the second datapath answers the conntrack dump.
+			ctStatsPerDatapath: func(datapath string) bool { return datapath == "netdev@ovs-netdev" },
+			want:               true,
 		},
 		{
 			name:      "no datapaths",
 			datapaths: "",
 			ctStats:   false,
 			want:      false,
+			wantWarn:  "no datapath present",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var appctlArgv [][]string
-			responder := conntrackProbeResponder(t, tc.datapaths, tc.ctStats)
+			ctStats := func(string) bool { return tc.ctStats }
+			if tc.ctStatsPerDatapath != nil {
+				ctStats = tc.ctStatsPerDatapath
+			}
+			responder := conntrackProbeResponderPerDatapath(t, tc.datapaths, ctStats)
 			client := NewClientWithRunner(newTestRunner(func(host string, argv []string) (string, string, error) {
 				if argv[0] == "ovs-appctl" {
 					appctlArgv = append(appctlArgv, argv)
@@ -307,8 +324,12 @@ func TestStatusConntrackFunctionalProbe(t *testing.T) {
 			if host.Conntrack != tc.want {
 				t.Errorf("conntrack = %v, want %v", host.Conntrack, tc.want)
 			}
-			if len(host.Warnings) != 0 {
-				t.Errorf("stock host produced warnings: %v", host.Warnings)
+			if tc.wantWarn == "" {
+				if len(host.Warnings) != 0 {
+					t.Errorf("stock host produced warnings: %v", host.Warnings)
+				}
+			} else if len(host.Warnings) != 1 || !strings.Contains(host.Warnings[0], tc.wantWarn) {
+				t.Errorf("warnings = %v, want one containing %q", host.Warnings, tc.wantWarn)
 			}
 			// Both control-socket queries must be bounded: ovs-appctl otherwise
 			// waits indefinitely for a wedged daemon.
@@ -316,7 +337,7 @@ func TestStatusConntrackFunctionalProbe(t *testing.T) {
 				t.Fatal("no ovs-appctl query was issued")
 			}
 			for _, argv := range appctlArgv {
-				if !containsArg(argv, "--timeout="+ovsAppctlTimeout) {
+				if !containsArg(argv, "--timeout="+ovsCLITimeout) {
 					t.Errorf("ovs-appctl query without the timeout bound: %v", argv)
 				}
 			}
@@ -347,6 +368,29 @@ func TestStatusEmptyDatapathRowFallsBackToProbe(t *testing.T) {
 	}
 	if len(host.DatapathCapabilities) != 0 {
 		t.Errorf("datapath capabilities = %v, want none advertised", host.DatapathCapabilities)
+	}
+}
+
+// TestStatusPartialDatapathRowFallsBackToProbe covers the narrower variant of
+// the masking defect: a configured row that carries capabilities but not
+// ct_state says nothing about conntrack, so it must not suppress the probe.
+func TestStatusPartialDatapathRowFallsBackToProbe(t *testing.T) {
+	t.Parallel()
+	base := conntrackProbeResponder(t, "dummy@ovs-dummy:\n  lookups: hit:0 missed:0 lost:0\n", true)
+	partialRow := ovsdbTableJSON(t, []string{"capabilities"}, [][]any{{ovsdbMapValue(t, map[string]string{"recirc": "true"})}})
+	client := NewClientWithRunner(newTestRunner(func(host string, argv []string) (string, string, error) {
+		if hasArgvSuffix(joinArgv(argv), "list Datapath") {
+			return partialRow, "", nil
+		}
+		return base(host, argv)
+	}), nil)
+	status, err := client.Status(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	host := status.Hosts[0]
+	if !host.Conntrack {
+		t.Error("conntrack = false, want true: a row without ct_state must not mask a ct-capable datapath")
 	}
 }
 
@@ -415,7 +459,7 @@ func TestStatusConfiguredDatapathRowsTakePrecedence(t *testing.T) {
 	client := NewClientWithRunner(newTestRunner(func(host string, argv []string) (string, string, error) {
 		joined := joinArgv(argv)
 		switch {
-		case joined == "ovs-vsctl --format=json --columns=capabilities list Datapath":
+		case joined == "ovs-vsctl --timeout=5 --format=json --columns=capabilities list Datapath":
 			return capabilities, "", nil
 		case containsArg(argv, "ovs-appctl"):
 			probed = true
@@ -436,7 +480,10 @@ func TestStatusConfiguredDatapathRowsTakePrecedence(t *testing.T) {
 
 func TestParseDatapathNames(t *testing.T) {
 	t.Parallel()
-	out := "system@ovs-system:\n  lookups: hit:0 missed:0 lost:0\n  flows: 0\n  port 0: ovs-system (internal)\nnetdev@ovs-netdev:\n  lookups: hit:1 missed:2 lost:0\n"
+	// Indented lines (caches, ports, statistics) must not be mistaken for
+	// datapath names even though they end in ':' — e.g. a port line
+	// "  port 0: ovs-system (internal)".
+	out := "system@ovs-system:\n  lookups: hit:0 missed:0 lost:0\n  flows: 0\n  port 0: ovs-system (internal)\n  caches:\nnetdev@ovs-netdev:\n  lookups: hit:1 missed:2 lost:0\n"
 	if got, want := strings.Join(parseDatapathNames(out), ","), "system@ovs-system,netdev@ovs-netdev"; got != want {
 		t.Errorf("parseDatapathNames = %q, want %q", got, want)
 	}
