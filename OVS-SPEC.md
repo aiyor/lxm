@@ -516,8 +516,11 @@ type Runner interface {
 targets execute exactly:
 
 ```
-ssh -o BatchMode=yes -o ConnectTimeout=10 [-p PORT] [USER@]HOST -- BINARY ARGS...
+ssh -o BatchMode=yes -o ConnectTimeout=10 [-p PORT] [USER@]HOST -- 'BINARY' 'ARG'...
 ```
+
+The final ssh argument is one POSIX-shell-quoted command string (see the second bullet), not the raw
+argv array.
 
 * `BatchMode=yes` means a missing key or a host-key prompt fails instead of hanging a plan.
 * The local host runs the argv array directly through `exec`. An ssh invocation joins its command
@@ -531,8 +534,9 @@ ssh -o BatchMode=yes -o ConnectTimeout=10 [-p PORT] [USER@]HOST -- BINARY ARGS..
 
 ### 8.2 Host prerequisites
 
-Each target host needs `openvswitch-switch` (`ovs-vsctl`, `ovs-ofctl`; `ovs-dpctl` and `ovs-appctl`
-for status/doctor) and `iproute2` (`ip`) on `PATH`, and the invoking user needs permission to talk to
+Each target host needs Open vSwitch CLI tools on `PATH`: `ovs-vsctl` (plus `ovs-dpctl` and
+`ovs-appctl` for status/doctor) from `openvswitch-switch`, and `ovs-ofctl` from `openvswitch-common`
+(the official packages pull both in), together with `iproute2` (`ip`), and the invoking user needs permission to talk to
 the OVSDB socket, the `ovs-vswitchd` control socket and to manage interfaces. lxm does not insert
 `sudo`: run it with the required privilege or grant it.
 For ssh targets: key-based authentication that works with `BatchMode=yes`.
@@ -644,7 +648,11 @@ table exists since OVS 2.13; on older OVS the row read fails silently and only t
 is used (an OVS that also lacks the ct dump command reports conntrack unsupported without a
 warning). The probe needs `ovs-vswitchd` and `ovs-appctl` (both in `openvswitch-switch`); when the
 control channel is unusable (vswitchd down, binary missing, permission denied) conntrack is
-reported unsupported **with a warning**, because in that case the capability is merely unknown.
+reported unsupported **with a warning**, because in that case the capability is merely unknown; a
+per-datapath dump that hits the `--timeout` bound is likewise reported as unknown with a warning
+rather than as unsupported. A configured `Datapath` row only counts when it actually carries a
+capability map — an empty row (a monitoring application created it for a datapath this host does not
+run) is ignored and the functional probe is used.
 
 The doctor rule: **only the marker distinguishes ownership.** OVS has no notion of Incus; a bridge
 without the marker is reported unmanaged/unknown, never assumed to be either.

@@ -2,8 +2,12 @@ package ovs
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"os/exec"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 // Bridge ownership classifications reported by Status. OVS itself cannot say
@@ -220,36 +224,46 @@ func splitOVSDBList(inner string) []string {
 }
 
 // configuredDatapathCapabilities reads the optional OVSDB Datapath capability
-// rows (an external monitoring application may create/populate them). ok is
-// false when no row is configured, in which case the caller falls back to the
-// functional conntrack probe: stock ovs-vswitchd fills capabilities into
-// existing rows but never creates them (issue #41).
+// rows (an external monitoring application may create/populate them; stock
+// ovs-vswitchd only fills rows it finds, it never creates them — issue #41).
+//
+// ok is false when no row carries a capability map, in which case the caller
+// falls back to the functional conntrack probe. A row that exists but is empty
+// (a monitoring app created it for a datapath this host is not running) is not
+// evidence of anything, so it must not mask the probe.
 func (c *Client) configuredDatapathCapabilities(ctx context.Context, host string) (capabilities []string, conntrack bool, ok bool) {
 	out, err := c.run(ctx, host, "ovs-vsctl", "--format=json", "--columns=capabilities", "list", "Datapath")
 	if err != nil {
 		return nil, false, false
 	}
 	rows, err := parseOvsdbTable(out)
-	if err != nil || len(rows) == 0 {
+	if err != nil {
 		return nil, false, false
 	}
 	seen := make(map[string]bool)
+	advertised := false
 	for _, row := range rows {
-		for key := range ovsdbMap(row["capabilities"]) {
+		capabilityMap := ovsdbMap(row["capabilities"])
+		if len(capabilityMap) == 0 {
+			continue
+		}
+		advertised = true
+		for key := range capabilityMap {
 			seen[key] = true
 		}
+		if capabilityMap["ct_state"] == "true" {
+			conntrack = true
+		}
+	}
+	if !advertised {
+		return nil, false, false
 	}
 	names := make([]string, 0, len(seen))
 	for name := range seen {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	for _, row := range rows {
-		if ovsdbMap(row["capabilities"])["ct_state"] == "true" {
-			return names, true, true
-		}
-	}
-	return names, false, true
+	return names, conntrack, true
 }
 
 // ovsAppctlTimeout bounds every ovs-appctl control-socket query. ovs-appctl
@@ -270,11 +284,38 @@ func (c *Client) detectConntrack(ctx context.Context, host string) (supported bo
 		return false, "conntrack probe unavailable: " + err.Error()
 	}
 	for _, datapath := range parseDatapathNames(out) {
-		if _, err := c.run(ctx, host, "ovs-appctl", "--timeout="+ovsAppctlTimeout, "dpctl/ct-stats-show", datapath); err == nil {
+		_, err := c.run(ctx, host, "ovs-appctl", "--timeout="+ovsAppctlTimeout, "dpctl/ct-stats-show", datapath)
+		if err == nil {
 			return true, ""
+		}
+		if isProbeTimeout(err) {
+			// A dump that timed out says nothing about the datapath's
+			// capabilities; report the capability as unknown rather than
+			// silently claiming conntrack is unsupported.
+			return false, fmt.Sprintf("conntrack probe timed out on datapath %q; conntrack support is unknown", datapath)
 		}
 	}
 	return false, ""
+}
+
+// isProbeTimeout reports whether a failed ovs-appctl query failed because the
+// command hit its --timeout bound (SIGALRM) instead of answering.
+func isProbeTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	var runnerErr *RunnerError
+	if errors.As(err, &runnerErr) {
+		err = runnerErr.Err
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() && status.Signal() == syscall.SIGALRM {
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "alarm clock") || strings.Contains(msg, "signal: alarm")
 }
 
 // parseDatapathNames extracts datapath names from `ovs-appctl dpctl/show`

@@ -45,17 +45,20 @@ func (e *RunnerError) Error() string {
 	if stderr != "" {
 		msg += ": " + stderr
 	}
-	if hint := ovsErrorHint(host, stderr, e.Err); hint != "" {
+	if hint := ovsErrorHint(host, e.Command, stderr, e.Err); hint != "" {
 		msg += "\n  hint: " + hint
 	}
 	return msg
 }
 
 // ovsErrorHint turns the two failures operators hit first — an unreadable OVS
-// database socket and a missing ovs-vsctl binary — into actionable guidance
-// instead of a raw daemon error (PR-review findings F1/F4). It returns "" when
-// it has nothing specific to add.
-func ovsErrorHint(host, stderr string, err error) string {
+// database socket and a missing OVS CLI binary — into actionable guidance
+// instead of a raw daemon error (PR-review findings F1/F4). The binary name is
+// derived from the failed command, because `ovs-vsctl`, `ovs-ofctl`,
+// `ovs-dpctl` and `ovs-appctl` come from different packages and the status
+// probe now runs more than one of them. It returns "" when it has nothing
+// specific to add.
+func ovsErrorHint(host, command, stderr string, err error) string {
 	combined := strings.ToLower(stderr)
 	if err != nil {
 		combined += " " + strings.ToLower(err.Error())
@@ -69,12 +72,24 @@ func ovsErrorHint(host, stderr string, err error) string {
 		strings.Contains(combined, "not found in $path") ||
 		strings.Contains(combined, "command not found")
 	if missingBinary {
+		binary := firstCommandWord(command)
+		packageName := "openvswitch-common (ovs-vsctl, ovs-ofctl, ovs-appctl) or openvswitch-switch (ovs-dpctl)"
 		if host == "" || host == LocalHost {
-			return "ovs-vsctl is not installed or not on PATH on this machine; if this bridge runs on another node, set ovs.bridges[].member and declare that node under ovs.hosts"
+			return binary + " is not installed or not on PATH on this machine (package: " + packageName + "); if this bridge runs on another node, set ovs.bridges[].member and declare that node under ovs.hosts"
 		}
-		return "ovs-vsctl is not installed or not on PATH on the remote host; install openvswitch-switch there"
+		return binary + " is not installed or not on PATH on the remote host; install " + packageName + " there"
 	}
 	return ""
+}
+
+// firstCommandWord returns the program name of a rendered command line, for
+// hints that must name the missing binary. It returns "an OVS CLI binary" when
+// the command line is empty.
+func firstCommandWord(command string) string {
+	if fields := strings.Fields(command); len(fields) > 0 {
+		return fields[0]
+	}
+	return "an OVS CLI binary"
 }
 
 func (e *RunnerError) Unwrap() error { return e.Err }

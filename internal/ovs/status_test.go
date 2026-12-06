@@ -2,6 +2,7 @@ package ovs
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -287,7 +288,14 @@ func TestStatusConntrackFunctionalProbe(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			client := NewClientWithRunner(newTestRunner(conntrackProbeResponder(t, tc.datapaths, tc.ctStats)), nil)
+			var appctlArgv [][]string
+			responder := conntrackProbeResponder(t, tc.datapaths, tc.ctStats)
+			client := NewClientWithRunner(newTestRunner(func(host string, argv []string) (string, string, error) {
+				if argv[0] == "ovs-appctl" {
+					appctlArgv = append(appctlArgv, argv)
+				}
+				return responder(host, argv)
+			}), nil)
 			status, err := client.Status(context.Background(), nil)
 			if err != nil {
 				t.Fatalf("Status: %v", err)
@@ -302,7 +310,71 @@ func TestStatusConntrackFunctionalProbe(t *testing.T) {
 			if len(host.Warnings) != 0 {
 				t.Errorf("stock host produced warnings: %v", host.Warnings)
 			}
+			// Both control-socket queries must be bounded: ovs-appctl otherwise
+			// waits indefinitely for a wedged daemon.
+			if len(appctlArgv) == 0 {
+				t.Fatal("no ovs-appctl query was issued")
+			}
+			for _, argv := range appctlArgv {
+				if !containsArg(argv, "--timeout="+ovsAppctlTimeout) {
+					t.Errorf("ovs-appctl query without the timeout bound: %v", argv)
+				}
+			}
 		})
+	}
+}
+
+// TestStatusEmptyDatapathRowFallsBackToProbe proves a configured-but-empty
+// Datapath row (created by a monitoring app for a datapath this host is not
+// running) is not evidence of anything: the functional probe must still run.
+func TestStatusEmptyDatapathRowFallsBackToProbe(t *testing.T) {
+	t.Parallel()
+	base := conntrackProbeResponder(t, "dummy@ovs-dummy:\n  lookups: hit:0 missed:0 lost:0\n", true)
+	emptyRow := ovsdbTableJSON(t, []string{"capabilities"}, [][]any{{ovsdbMapValue(t, map[string]string{})}})
+	client := NewClientWithRunner(newTestRunner(func(host string, argv []string) (string, string, error) {
+		if hasArgvSuffix(joinArgv(argv), "list Datapath") {
+			return emptyRow, "", nil
+		}
+		return base(host, argv)
+	}), nil)
+	status, err := client.Status(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	host := status.Hosts[0]
+	if !host.Conntrack {
+		t.Error("conntrack = false, want true: an empty Datapath row must not mask a ct-capable datapath")
+	}
+	if len(host.DatapathCapabilities) != 0 {
+		t.Errorf("datapath capabilities = %v, want none advertised", host.DatapathCapabilities)
+	}
+}
+
+// TestStatusConntrackProbeTimeoutWarns proves a timed-out conntrack dump is
+// reported as unknown instead of silently claiming the datapath lacks
+// conntrack (the probe is bounded by ovs-appctl --timeout).
+func TestStatusConntrackProbeTimeoutWarns(t *testing.T) {
+	t.Parallel()
+	base := conntrackProbeResponder(t, "system@ovs-system:\n  lookups: hit:0 missed:0 lost:0\n", true)
+	client := NewClientWithRunner(newTestRunner(func(host string, argv []string) (string, string, error) {
+		if containsArg(argv, "dpctl/ct-stats-show") {
+			return "", "ovs-appctl: timeout waiting for response", &RunnerError{
+				Command: joinArgv(argv),
+				Err:     errors.New("signal: alarm clock"),
+			}
+		}
+		return base(host, argv)
+	}), nil)
+	status, err := client.Status(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	host := status.Hosts[0]
+	if host.Conntrack {
+		t.Error("conntrack = true after a timed-out probe")
+	}
+	if len(host.Warnings) != 1 || !strings.Contains(host.Warnings[0], "timed out") {
+		t.Errorf("warnings = %v, want a probe-timeout warning", host.Warnings)
 	}
 }
 
