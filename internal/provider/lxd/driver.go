@@ -346,10 +346,12 @@ func (d *Driver) stageNetworkOnMembers(ctx context.Context, net provider.Network
 		return fmt.Errorf("failed to list cluster members for network %q staging: %w", net.Name, err)
 	}
 	memberConfig, _ := provider.SplitStagedNetworkConfig(net)
+	// A member-targeted create must not carry the description: Incus 6.16+
+	// rejects it with "The network description cannot be set for a specific
+	// member" (the field is cluster-wide, only legal in the targetless commit).
 	post := api.NetworksPost{
 		NetworkPut: api.NetworkPut{
-			Description: net.Description,
-			Config:      memberConfig,
+			Config: memberConfig,
 		},
 		Name: net.Name,
 		Type: net.Type,

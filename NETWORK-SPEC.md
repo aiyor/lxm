@@ -503,8 +503,10 @@ incus network create vmbr0 --type=bridge \
 ```
 
 The phase-1 request carries only the member-specific config subset; for lxm's current `vswitches:`
-field set that subset is **empty**, so the staged request is just name/type/description plus an
-empty config map. The phase-2 request carries the **full** config.
+field set that subset is **empty**, so the staged request is just name/type plus an empty config
+map. It must **not** carry the description: Incus 6.16+ rejects a member-targeted create that sets
+one (`The network description cannot be set for a specific member`), because the description is
+cluster-wide. The phase-2 targetless commit carries the **full** config, including the description.
 
 **Key classification.** `provider.SplitStagedNetworkConfig` (`internal/provider/net_stage.go`)
 classifies keys by namespace; the classification encodes the daemon contract directly and never

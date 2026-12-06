@@ -317,6 +317,12 @@ func newClusterNetworkMock(t *testing.T, clustered bool, failMember string) (*cl
 					writeClusterMockError(w, http.StatusBadRequest, fmt.Sprintf("Config key %q may not be used as member-specific key", key))
 					return
 				}
+				// Incus 6.16+ rejects a member-targeted create that sets the
+				// (cluster-wide) description; the staging request must omit it.
+				if post.Description != "" {
+					writeClusterMockError(w, http.StatusBadRequest, "The network description cannot be set for a specific member")
+					return
+				}
 				// Real Incus reports a duplicate member-targeted definition as
 				// 409 Conflict (6.0.3+) or 400 with the same message (6.0.0-6.0.2);
 				// against an already committed network the DB rejects it with
@@ -439,8 +445,14 @@ func TestIncusDriver_CreateNetwork_ClusterStaging(t *testing.T) {
 			t.Fatalf("expected 2 member staging creates, got %d", len(m.staged))
 		}
 		for _, s := range m.staged {
-			if s.Name != req.Name || s.Type != req.Type || s.Description != req.Description {
-				t.Errorf("member staging request lost name/type/description: %+v", s)
+			if s.Name != req.Name || s.Type != req.Type {
+				t.Errorf("member staging request lost name/type: %+v", s)
+			}
+			// The description is cluster-wide: Incus 6.16+ rejects a
+			// member-targeted create that carries one, so it must only appear
+			// in the targetless commit.
+			if s.Description != "" {
+				t.Errorf("member staging request must not carry a description (Incus rejects it): %+v", s)
 			}
 			if s.Config == nil {
 				t.Errorf("member staging request must carry an empty config map, got nil")

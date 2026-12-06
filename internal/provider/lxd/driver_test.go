@@ -422,8 +422,14 @@ func TestLXDDriver_CreateNetwork_ClusterStaging(t *testing.T) {
 			t.Fatalf("expected 2 member staging creates, got %d", len(m.staged))
 		}
 		for _, s := range m.staged {
-			if s.Name != req.Name || s.Type != req.Type || s.Description != req.Description {
-				t.Errorf("member staging request lost name/type/description: %+v", s)
+			if s.Name != req.Name || s.Type != req.Type {
+				t.Errorf("member staging request lost name/type: %+v", s)
+			}
+			// The description is cluster-wide: Incus 6.16+ rejects a
+			// member-targeted create that carries one, so it must only appear
+			// in the targetless commit.
+			if s.Description != "" {
+				t.Errorf("member staging request must not carry a description (Incus rejects it): %+v", s)
 			}
 			if s.Config == nil {
 				t.Errorf("member staging request must carry an empty config map, got nil")
