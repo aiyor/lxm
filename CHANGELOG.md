@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.9.2](https://github.com/aiyor/lxm/compare/v1.9.1...v1.9.2) (2026-12-06)
+
+
+### Bug Fixes
+
+* clustered network staging and raw OVS follow-ups ([#43](https://github.com/aiyor/lxm/issues/43)) ([f70d38e](https://github.com/aiyor/lxm/commit/f70d38e32d20d8bba9ce20cf99f8cd7d7c6767b7))
+
 ## [1.9.1](https://github.com/aiyor/lxm/compare/v1.9.0...v1.9.1) (2026-12-05)
 
 
