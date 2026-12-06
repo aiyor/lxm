@@ -310,13 +310,17 @@ func (c *Client) detectConntrack(ctx context.Context, host string) (supported bo
 }
 
 // isProbeTimeout reports whether a failed ovs-appctl query failed because the
-// command hit its --timeout bound (SIGALRM) instead of answering.
+// command hit its --timeout bound (SIGALRM) instead of answering. Locally the
+// process is signalled; over ssh it exits 128+14 ("exit status 142") with
+// "Alarm clock" on stderr, so the captured stderr must be inspected too.
 func isProbeTimeout(err error) bool {
 	if err == nil {
 		return false
 	}
+	stderr := ""
 	var runnerErr *RunnerError
 	if errors.As(err, &runnerErr) {
+		stderr = runnerErr.Stderr
 		err = runnerErr.Err
 	}
 	var exitErr *exec.ExitError
@@ -324,8 +328,11 @@ func isProbeTimeout(err error) bool {
 		if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() && status.Signal() == syscall.SIGALRM {
 			return true
 		}
+		if code := exitErr.ExitCode(); code == 128+int(syscall.SIGALRM) {
+			return true
+		}
 	}
-	msg := strings.ToLower(err.Error())
+	msg := strings.ToLower(stderr + " " + err.Error())
 	return strings.Contains(msg, "alarm clock") || strings.Contains(msg, "signal: alarm")
 }
 

@@ -3,6 +3,7 @@ package ovs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -509,5 +510,30 @@ func TestStatusConfiguredDatapathRowsUnionAcrossRows(t *testing.T) {
 	}
 	if got, want := strings.Join(host.DatapathCapabilities, ","), "ct_state,max_vlan_headers,recirc"; got != want {
 		t.Errorf("datapath capabilities = %q, want sorted union %q", got, want)
+	}
+}
+
+// TestIsProbeTimeoutSSHShape pins the ssh shape of an ovs-appctl timeout: the
+// remote command is killed by SIGALRM, which ssh relays as "exit status 142"
+// with "Alarm clock" on stderr inside the RunnerError — not as a local
+// WaitStatus (issue #41 final review).
+func TestIsProbeTimeoutSSHShape(t *testing.T) {
+	t.Parallel()
+	sshTimeout := &RunnerError{
+		Host:    "lab",
+		Command: "ovs-appctl --timeout=5 dpctl/ct-stats-show system@ovs-system",
+		Stderr:  "Alarm clock",
+		Err:     errors.New("exit status 142"),
+	}
+	if !isProbeTimeout(sshTimeout) {
+		t.Error("ssh SIGALRM timeout (exit status 142) not recognised")
+	}
+	if !isProbeTimeout(fmt.Errorf("wrap: %w", sshTimeout)) {
+		t.Error("wrapped ssh SIGALRM timeout not recognised")
+	}
+	// A genuine "not supported" failure must not be mistaken for a timeout.
+	unsupported := &RunnerError{Command: "ovs-appctl dpctl/ct-stats-show dp", Stderr: "ovs-appctl: ct_dump_start: Operation not supported", Err: errors.New("exit status 1")}
+	if isProbeTimeout(unsupported) {
+		t.Error("unsupported-datapath failure misclassified as a timeout")
 	}
 }

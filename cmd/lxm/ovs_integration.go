@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"sort"
+	"strings"
 
 	"github.com/aiyor/lxm/internal/config"
 	"github.com/aiyor/lxm/internal/output"
@@ -181,6 +182,28 @@ func ovsConfigFromDir(targetDir string, logger *slog.Logger) (*config.OvsConfig,
 // issue #26): per-host daemon/datapath capability, conntrack support, and the
 // per-bridge ownership classification. A bridge that also exists as an Incus
 // network is flagged as a dual-ownership risk.
+// firstConntrackWarning returns the first conntrack-related probe warning of a
+// host, for doctor messages that must explain why the capability is unknown.
+func firstConntrackWarning(warnings []string) string {
+	for _, warning := range warnings {
+		if strings.Contains(warning, "conntrack") {
+			return warning
+		}
+	}
+	return "capability unknown"
+}
+
+// hasConntrackUnknownWarning reports whether the status probe could not decide
+// the host's conntrack capability (as opposed to deciding it is unsupported).
+func hasConntrackUnknownWarning(warnings []string) bool {
+	for _, warning := range warnings {
+		if strings.Contains(warning, "conntrack") {
+			return true
+		}
+	}
+	return false
+}
+
 func runOvsDoctor(ctx context.Context, svc provider.Driver, cfg *config.OvsConfig, checks *[]string, warnings *[]string) {
 	if cfg == nil || len(cfg.Bridges) == 0 {
 		return
@@ -200,6 +223,12 @@ func runOvsDoctor(ctx context.Context, svc provider.Driver, cfg *config.OvsConfi
 		case !host.Available:
 			*warnings = append(*warnings, fmt.Sprintf("raw OVS host %q is unavailable: %s", name, host.Error))
 			*checks = append(*checks, fmt.Sprintf("[WARN] raw OVS host %s (unavailable)", name))
+		case !host.Conntrack && hasConntrackUnknownWarning(host.Warnings):
+			// The probe could not determine the capability (no datapath yet, a
+			// timed-out dump, or an unusable control channel): say so instead of
+			// asserting that ct_state flows will not enforce.
+			*checks = append(*checks, fmt.Sprintf("[INFO] raw OVS host %s (%s, datapath conntrack unknown — %s)", name, host.Version, firstConntrackWarning(host.Warnings)))
+			*warnings = append(*warnings, fmt.Sprintf("raw OVS host %q: %s", name, firstConntrackWarning(host.Warnings)))
 		case !host.Conntrack:
 			*checks = append(*checks, fmt.Sprintf("[INFO] raw OVS host %s (%s, no datapath conntrack — ct_state flows will not enforce)", name, host.Version))
 		default:
@@ -213,6 +242,13 @@ func runOvsDoctor(ctx context.Context, svc provider.Driver, cfg *config.OvsConfi
 		}
 		if managed > 0 {
 			*checks = append(*checks, fmt.Sprintf("[OK] raw OVS ownership on %s: %d lxm-managed bridge(s)", name, managed))
+		}
+		// Surface probe warnings so a partially usable host is never silent.
+		for _, warning := range host.Warnings {
+			if strings.Contains(warning, "conntrack") {
+				continue // already reported above via the conntrack verdict
+			}
+			*warnings = append(*warnings, fmt.Sprintf("raw OVS host %q: %s", name, warning))
 		}
 	}
 

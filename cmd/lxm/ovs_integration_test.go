@@ -274,3 +274,44 @@ func TestRun_Doctor_OvsStatus(t *testing.T) {
 		}
 	}
 }
+
+// TestRun_Doctor_OvsConntrackUnknown proves an undecidable conntrack capability
+// is reported as unknown (with the probe's reason) instead of asserting that
+// ct_state flows will not enforce (issue #41 review).
+func TestRun_Doctor_OvsConntrackUnknown(t *testing.T) {
+	dir := ovsFleet(t)
+	prev := newOvsStatusProbe
+	newOvsStatusProbe = func(cfg *config.OvsConfig) ovsStatusProbe {
+		return &fakeOvsStatus{status: &ovs.Status{Hosts: []ovs.HostStatus{
+			{
+				Host:      "lab",
+				Available: true,
+				Version:   "ovs-vsctl (Open vSwitch) 3.7.1",
+				Conntrack: false,
+				Warnings:  []string{"no datapath present; conntrack support is unknown"},
+			},
+			{Host: "node2", Available: true, Version: "ovs-vsctl (Open vSwitch) 2.13.0", Conntrack: true},
+		}}}
+	}
+	t.Cleanup(func() { newOvsStatusProbe = prev })
+
+	driver := fake.New()
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"doctor", dir}, &stdout, &stderr, driver)
+	if code != 0 {
+		t.Fatalf("doctor returned %d, want 0. Stderr: %s", code, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "datapath conntrack unknown") {
+		t.Errorf("doctor output must report the capability as unknown:\n%s", out)
+	}
+	if strings.Contains(out, "ct_state flows will not enforce") {
+		t.Errorf("doctor must not claim enforcement is impossible when the probe is undecided:\n%s", out)
+	}
+	if !strings.Contains(out, "no datapath present") {
+		t.Errorf("doctor output must carry the probe reason:\n%s", out)
+	}
+	if !strings.Contains(out, "datapath conntrack available") {
+		t.Errorf("a host with a decided capability must still be reported:\n%s", out)
+	}
+}
