@@ -62,3 +62,33 @@ func TestRunnerErrorNoHintForGenericFailure(t *testing.T) {
 		t.Errorf("unexpected hint for a generic failure:\n%s", msg)
 	}
 }
+
+// The missing-binary hint must name the binary that actually failed: the
+// status probe runs ovs-appctl and ovs-dpctl too, and a wrong name sends
+// operators looking in the wrong place (issue #41 review).
+func TestRunnerErrorMissingBinaryHintNamesFailedBinary(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		command string
+		want    string
+	}{
+		{name: "ovs-appctl", command: "ovs-appctl --timeout=5 dpctl/show", want: "ovs-appctl is not installed or not on PATH"},
+		{name: "ovs-dpctl", command: "ovs-dpctl show", want: "ovs-dpctl is not installed or not on PATH"},
+		{name: "ovs-ofctl", command: "ovs-ofctl dump-flows br0 --no-stats", want: "ovs-ofctl is not installed or not on PATH"},
+		{name: "empty command", command: "", want: "an OVS CLI binary is not installed or not on PATH"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := &RunnerError{Command: tc.command, Stderr: "exec: executable file not found in $PATH", Err: errors.New("exit status 1")}
+			msg := err.Error()
+			if !strings.Contains(msg, tc.want) {
+				t.Errorf("missing-binary hint does not name the failed binary (%q):\n%s", tc.want, msg)
+			}
+			if !strings.Contains(msg, "openvswitch-common") {
+				t.Errorf("missing-binary hint no longer names an installable package:\n%s", msg)
+			}
+		})
+	}
+}

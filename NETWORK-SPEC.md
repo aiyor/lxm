@@ -503,8 +503,12 @@ incus network create vmbr0 --type=bridge \
 ```
 
 The phase-1 request carries only the member-specific config subset; for lxm's current `vswitches:`
-field set that subset is **empty**, so the staged request is just name/type/description plus an
-empty config map. The phase-2 request carries the **full** config.
+field set that subset is **empty**, so the staged request is just name/type plus an empty config
+map. It must **not** carry the description: Incus 6.16+ rejects a member-targeted create that sets
+one (`The network description cannot be set for a specific member`), because the description is
+cluster-wide. The phase-2 targetless commit carries the **full** config, including the description
+(current Incus applies it there; on releases whose targetless commit does not set the description it
+is reconciled by the next `apply` as ordinary mutable drift).
 
 **Key classification.** `provider.SplitStagedNetworkConfig` (`internal/provider/net_stage.go`)
 classifies keys by namespace; the classification encodes the daemon contract directly and never
@@ -523,11 +527,27 @@ matches on error text.
 **What lxm does.**
 
 1. **Phase 1 — stage per member** (`CreateNetwork` on a clustered provider, `type != "ovn"`):
-   list cluster members, skip members that already host the network (probe first), and target a
-   pending create at each remaining member with name/type/description and the member-specific
-   config subset only. Idempotent: if a concurrent apply stages the network between the probe and
-   the create, the create failure is re-checked against live member state and accepted; no
-   error-text matching.
+   list cluster members and target a pending create at **every** member with
+   name/type and the member-specific config subset only.
+   A member-targeted create is the only per-member staging signal: `GetNetwork` is
+   cluster-scoped and succeeds for a network staged on *any* member, so a probe-based skip leaves
+   the remaining members unstaged and the phase-2 commit fails with
+   `Network not defined on nodes: <member>` (issue #42). Idempotency therefore comes from the
+   create itself: a member that already has the definition answers "already defined on
+   member/node", which is success for staging; any other staging error aborts. The daemon dialects
+   are: Incus 6.0.3+ HTTP 409 `Network %q is already defined on member %q`; Incus 6.0.0–6.0.2
+   HTTP 400 with the same message; LXD 5.0.1+ HTTP 400 `The network is already defined on
+   member %q`; LXD 5.0.0 HTTP 400 with "node" instead of "member". The driver matches the status
+   plus the stable `already defined on ` prefix (except that Incus' 409 is unambiguous), so an
+   unrelated 400/409 is never swallowed.
+
+   **Recovery limitation (pre-existing, #20/#23).** A network left in the `Pending` state by an
+   interrupted pre-1.9.2 apply is still visible to `plan` as an existing network, so a plain re-run
+   plans `update_vswitch`; the targetless commit then fails with `Cannot update network global
+   config when not in created state`. Delete the pending network first
+   (`incus network delete <name>` or `lxc network delete <name>`) and re-apply. Concurrent applies
+   can still race at the commit (the loser sees "The network is already created"); only the
+   staging phase is idempotent.
 2. **Phase 2 — commit cluster-wide**: one targetless create with the full config finalizes the
    network on every member; `lxm` then polls until the daemon status leaves `Pending` (§8.3
    timeout behavior).

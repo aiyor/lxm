@@ -55,7 +55,8 @@ func isClusterWideNetworkKey(key string) bool {
 //
 // With the vswitch fields lxm currently sets, every key is cluster-wide, so the
 // member-specific subset is empty and the staging request carries only
-// name/type/description plus an empty config map. Per-member network overrides
+// name/type plus an empty config map (the description is cluster-wide too and
+// must not be sent per member — Incus 6.16+ rejects it). Per-member network overrides
 // are not expressible in the manifest today; when they are added, their keys
 // fall out of this classification as member-specific without changing the
 // provider drivers.

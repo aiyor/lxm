@@ -56,9 +56,15 @@ func (r *execRunner) Run(ctx context.Context, host string, argv []string) (strin
 // command resolves the transport for host and returns the program and argv to
 // execute. For ssh hosts the contract is exactly:
 //
-//	ssh -o BatchMode=yes -o ConnectTimeout=10 [-p PORT] [USER@]HOST -- BINARY ARGS...
+//	ssh -o BatchMode=yes -o ConnectTimeout=10 [-p PORT] [USER@]HOST -- SHELL-QUOTED-COMMAND
 //
-// (OVS-SPEC §8.1). It is split out for direct unit testing without a network.
+// The local host executes the argv array directly. An ssh invocation, however,
+// joins its command arguments with spaces and hands the result to the remote
+// login shell, so an argv element such as `targets=["10.0.0.5:2055"]` would
+// reach ovs-vsctl with the quotes stripped (and any shell metacharacter in a
+// declared name would be interpreted). The remote command is therefore rendered
+// as one POSIX-shell-quoted string (OVS-SPEC §8.1). It is split out for direct
+// unit testing without a network.
 func (r *execRunner) command(host string, argv []string) (string, []string, error) {
 	if len(argv) == 0 {
 		return "", nil, fmt.Errorf("ovs: empty command")
@@ -70,13 +76,12 @@ func (r *execRunner) command(host string, argv []string) (string, []string, erro
 	if local {
 		return argv[0], argv[1:], nil
 	}
-	sshArgs := make([]string, 0, 8+len(argv))
+	sshArgs := make([]string, 0, 8)
 	sshArgs = append(sshArgs, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10")
 	if port != "" {
 		sshArgs = append(sshArgs, "-p", port)
 	}
-	sshArgs = append(sshArgs, dest, "--", argv[0])
-	sshArgs = append(sshArgs, argv[1:]...)
+	sshArgs = append(sshArgs, dest, "--", remoteCommand(argv))
 	return "ssh", sshArgs, nil
 }
 
@@ -107,6 +112,25 @@ func (r *execRunner) targetFor(host string) (local bool, dest string, port strin
 		}
 	}
 	return false, dest, u.Port(), nil
+}
+
+// remoteCommand renders argv as one POSIX-shell-quoted command line for the
+// remote login shell that sshd runs (see command). Single quotes preserve every
+// character except the quote itself, which is spliced as '\”.
+func remoteCommand(argv []string) string {
+	quoted := make([]string, len(argv))
+	for i, arg := range argv {
+		quoted[i] = shellQuote(arg)
+	}
+	return strings.Join(quoted, " ")
+}
+
+// shellQuote quotes one argument for a POSIX shell.
+func shellQuote(arg string) string {
+	if arg == "" {
+		return "''"
+	}
+	return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
 }
 
 // CommandLine renders argv as one diagnostic line. It is not shell-quoted; it

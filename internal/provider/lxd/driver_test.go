@@ -235,14 +235,26 @@ type clusterNetworkMock struct {
 	// rejectedStaged records member-targeted create requests that carried a
 	// cluster-wide or user.* key, with the offending key (issue #20).
 	rejectedStaged []string
+	// duplicateStatus/duplicateFormat model the daemon's "this member already
+	// has the pending definition" response (400 with "member" wording since
+	// LXD 5.0.1, "node" wording in 5.0.0).
+	duplicateStatus int
+	duplicateFormat string
+	// failMemberStatus/failMemberMessage override the generic staging failure.
+	failMemberStatus  int
+	failMemberMessage string
 }
 
 func newClusterNetworkMock(t *testing.T, clustered bool, failMember string) (*clusterNetworkMock, *httptest.Server) {
 	t.Helper()
 	m := &clusterNetworkMock{
-		clustered:  clustered,
-		failMember: failMember,
-		memberHas:  map[string]bool{},
+		clustered:         clustered,
+		failMember:        failMember,
+		memberHas:         map[string]bool{},
+		duplicateStatus:   http.StatusBadRequest,
+		duplicateFormat:   `The network is already defined on member %q`,
+		failMemberStatus:  http.StatusInternalServerError,
+		failMemberMessage: "failed to stage network",
 	}
 	mux := http.NewServeMux()
 
@@ -275,7 +287,7 @@ func newClusterNetworkMock(t *testing.T, clustered bool, failMember string) (*cl
 			target := r.URL.Query().Get("target")
 			if target != "" {
 				if target == m.failMember {
-					writeClusterMockError(w, http.StatusInternalServerError, "failed to stage network")
+					writeClusterMockError(w, m.failMemberStatus, m.failMemberMessage)
 					return
 				}
 				// LXD rejects cluster-wide keys — including every user.* key —
@@ -288,9 +300,34 @@ func newClusterNetworkMock(t *testing.T, clustered bool, failMember string) (*cl
 					writeClusterMockError(w, http.StatusBadRequest, fmt.Sprintf("Config key %q may not be used as member-specific key", key))
 					return
 				}
+				// Real LXD maps the duplicate member-targeted definition to 400
+				// Bad Request ("...on member" since 5.0.1, "...on node" in 5.0.0);
+				// against an already committed network the DB rejects it with
+				// "Network is not in pending state" (500). A driver must attempt
+				// the create to learn any of this; GetNetwork is cluster-scoped
+				// and cannot tell (issue #42).
+				if m.globalHas {
+					writeClusterMockError(w, http.StatusInternalServerError, "Network is not in pending state")
+					return
+				}
+				if m.memberHas[target] {
+					writeClusterMockError(w, m.duplicateStatus, fmt.Sprintf(m.duplicateFormat, target))
+					return
+				}
 				m.staged = append(m.staged, post)
 				m.memberHas[target] = true
 			} else {
+				// The targetless commit only succeeds once every member has a
+				// pending definition (real LXD: "Network not defined on nodes:
+				// node2"), except for OVN which is never staged.
+				if m.clustered && post.Type != "ovn" {
+					for _, member := range []string{"node1", "node2"} {
+						if !m.memberHas[member] {
+							writeClusterMockError(w, http.StatusInternalServerError, fmt.Sprintf("Network not defined on nodes: %s", member))
+							return
+						}
+					}
+				}
 				m.globalPosts = append(m.globalPosts, post)
 				m.globalHas = true
 			}
@@ -303,10 +340,10 @@ func newClusterNetworkMock(t *testing.T, clustered bool, failMember string) (*cl
 
 	mux.HandleFunc("GET /1.0/networks/{name}", func(w http.ResponseWriter, r *http.Request) {
 		name := r.PathValue("name")
-		has := m.globalHas
-		if target := r.URL.Query().Get("target"); target != "" {
-			has = m.memberHas[target]
-		}
+		// Real LXD is cluster-scoped here: once the network exists on any member,
+		// a targeted GET succeeds on every member (issue #42). The mock models
+		// that so the staging loop cannot regress to probing.
+		has := m.globalHas || len(m.memberHas) > 0
 		if !has {
 			writeClusterMockError(w, http.StatusNotFound, "not found")
 			return
@@ -385,8 +422,14 @@ func TestLXDDriver_CreateNetwork_ClusterStaging(t *testing.T) {
 			t.Fatalf("expected 2 member staging creates, got %d", len(m.staged))
 		}
 		for _, s := range m.staged {
-			if s.Name != req.Name || s.Type != req.Type || s.Description != req.Description {
-				t.Errorf("member staging request lost name/type/description: %+v", s)
+			if s.Name != req.Name || s.Type != req.Type {
+				t.Errorf("member staging request lost name/type: %+v", s)
+			}
+			// The description is cluster-wide: Incus 6.16+ rejects a
+			// member-targeted create that carries one, so it must only appear
+			// in the targetless commit.
+			if s.Description != "" {
+				t.Errorf("member staging request must not carry a description (Incus rejects it): %+v", s)
 			}
 			if s.Config == nil {
 				t.Errorf("member staging request must carry an empty config map, got nil")
@@ -427,7 +470,11 @@ func TestLXDDriver_CreateNetwork_ClusterStaging(t *testing.T) {
 		}
 	})
 
-	t.Run("skips members that already host the network", func(t *testing.T) {
+	// Direct regression for issue #42: a pending definition on node1 makes the
+	// cluster-scoped GetNetwork succeed on node2 too, so a probe-based skip would
+	// leave node2 unstaged and the targetless commit rejected. The driver must
+	// attempt node2's targeted create anyway.
+	t.Run("stages a member whose cluster-scoped GetNetwork already succeeds", func(t *testing.T) {
 		m, srv := newClusterNetworkMock(t, true, "")
 		m.memberHas["node1"] = true
 		defer srv.Close()
@@ -436,7 +483,67 @@ func TestLXDDriver_CreateNetwork_ClusterStaging(t *testing.T) {
 			t.Fatalf("CreateNetwork: %v", err)
 		}
 		if len(m.staged) != 1 {
-			t.Fatalf("expected only node2 to be staged, got %d", len(m.staged))
+			t.Fatalf("expected exactly the missing node2 definition to be staged, got %d", len(m.staged))
+		}
+	})
+
+	t.Run("accepts LXD 5.0.0 node duplicate wording for an already-staged member", func(t *testing.T) {
+		m, srv := newClusterNetworkMock(t, true, "")
+		m.memberHas["node1"] = true
+		m.duplicateFormat = `The network is already defined on node %q`
+		defer srv.Close()
+		d := newLXDClusterTestDriver(t, srv)
+		if err := d.CreateNetwork(ctx, req); err != nil {
+			t.Fatalf("CreateNetwork: %v", err)
+		}
+		if len(m.staged) != 1 {
+			t.Fatalf("expected only the missing node2 definition to be staged, got %d", len(m.staged))
+		}
+	})
+
+	t.Run("does not treat an unrelated 400 as an already-staged member", func(t *testing.T) {
+		m, srv := newClusterNetworkMock(t, true, "node1")
+		m.failMemberStatus = http.StatusBadRequest
+		m.failMemberMessage = `Config key "bridge.mtu" may not be used as member-specific key`
+		defer srv.Close()
+		d := newLXDClusterTestDriver(t, srv)
+		err := d.CreateNetwork(ctx, req)
+		if err == nil || !strings.Contains(err.Error(), "may not be used as member-specific key") {
+			t.Fatalf("expected the staging error to propagate, got: %v", err)
+		}
+		if len(m.globalPosts) != 0 {
+			t.Errorf("global create must not run after a staging failure, got %d", len(m.globalPosts))
+		}
+	})
+
+	// A network committed earlier by someone else must not be mistaken for an
+	// already-staged member: the daemon's "not in pending state" failure is a
+	// real error, not idempotent success.
+	t.Run("fails when a committed network already exists", func(t *testing.T) {
+		m, srv := newClusterNetworkMock(t, true, "")
+		m.globalHas = true
+		defer srv.Close()
+		d := newLXDClusterTestDriver(t, srv)
+		err := d.CreateNetwork(ctx, req)
+		if err == nil || !strings.Contains(err.Error(), "not in pending state") {
+			t.Fatalf("expected the committed-network rejection to propagate, got: %v", err)
+		}
+	})
+
+	t.Run("is idempotent when every member already has the pending definition", func(t *testing.T) {
+		m, srv := newClusterNetworkMock(t, true, "")
+		m.memberHas["node1"] = true
+		m.memberHas["node2"] = true
+		defer srv.Close()
+		d := newLXDClusterTestDriver(t, srv)
+		if err := d.CreateNetwork(ctx, req); err != nil {
+			t.Fatalf("CreateNetwork: %v", err)
+		}
+		if len(m.staged) != 0 {
+			t.Fatalf("no member create should have been recorded for already-staged members, got %d", len(m.staged))
+		}
+		if len(m.globalPosts) != 1 {
+			t.Fatalf("expected the finalizing global create, got %d", len(m.globalPosts))
 		}
 	})
 

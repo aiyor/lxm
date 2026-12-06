@@ -334,7 +334,7 @@ Never deleted (warned about instead):
 * **every foreign flow, always.**
 
 Deletion only ever happens through an identity lxm owns: orphaned lxm cookies (by cookie), drifted
-mirrors (the old OVSDB Mirror row), replaced telemetry rows (weak-reference garbage collection),
+mirrors (the old OVSDB Mirror row), replaced telemetry rows (non-root table garbage collection),
 and addresses of a declared L3 port in a declared address family.
 
 ### 6.4 `l3_ports[]` — identity: name
@@ -346,6 +346,7 @@ and addresses of a declared L3 port in a declared address family.
 | declared route missing/different | `ip route replace <to> via <via> dev <port>` (IPv6: `ip -6 route replace …`) |
 | live route on the port not declared | warned/left in place — never deleted |
 | port exists but is not `type=internal` | **hard plan error**: refusing to hijack a foreign port |
+| declared port name equals the bridge name | address/route-only for the bridge's **own local port**: no `add-port` is emitted (OVS creates the local port with the bridge; `add-port <br> <br>` is rejected, issue #41), only `ip link set <br> up` + address/route reconciliation |
 | internal port on a declared lxm bridge not declared | warning `internal port "<port>" on bridge "<bridge>" is not declared; left in place`. The bridge's **own local port** (OVS always creates it with the bridge's name and `type=internal`) is switch infrastructure, not user state, and is excluded — otherwise every lxm-owned bridge would warn on every plan |
 
 Addresses are compared as host CIDRs (`10.90.1.1/24` keeps its host bits); route destinations are
@@ -378,9 +379,13 @@ local port. Declare the fake bridge out of band or ignore the warning; lxm never
 
 ### 6.7 `netflow` / `sflow` — one per bridge
 
-* Create: `ovs-vsctl --id=@netflow create NetFlow targets="…" [active_timeout=N] -- set Bridge <b> netflow=@netflow`
-  (sFlow adds `agent=<bridge>` and `sampling`/`polling`). `Bridge.netflow`/`Bridge.sflow` are weak
-  references, so replacing the reference garbage-collects the previous row.
+* Create: `ovs-vsctl --id=@netflow create NetFlow targets=["<host>:<port>", …] [active_timeout=N] -- set Bridge <b> netflow=@netflow`
+  (sFlow adds `agent=<bridge>` and `sampling`/`polling`). Collector targets are the canonical
+  `host:port` form, and the OVS CLI value parser reserves `:` for map key/value separation: the
+  `targets` argument must therefore be a quoted, bracketed set — a bare
+  `targets=10.0.0.5:2055` is rejected with `unexpected ":" parsing set of 1 or more strings`
+  (issue #41). `Bridge.netflow`/`Bridge.sflow` reference non-root tables, so replacing the reference
+  garbage-collects the previous row.
 * Drift = target set changed (order-insensitive) or a **declared** timeout/sampling/polling changed.
   Undeclared optional fields are not compared (`active_timeout` is left alone if the manifest does
   not declare it).
@@ -511,20 +516,30 @@ type Runner interface {
 targets execute exactly:
 
 ```
-ssh -o BatchMode=yes -o ConnectTimeout=10 [-p PORT] [USER@]HOST -- BINARY ARGS...
+ssh -o BatchMode=yes -o ConnectTimeout=10 [-p PORT] [USER@]HOST -- 'BINARY' 'ARG'...
 ```
 
+The final ssh argument is one POSIX-shell-quoted command string (see the second bullet), not the raw
+argv array.
+
 * `BatchMode=yes` means a missing key or a host-key prompt fails instead of hanging a plan.
-* argv is passed as an argv array — never through a shell — so declared names cannot inject shell
-  syntax.
+* The local host runs the argv array directly through `exec`. An ssh invocation joins its command
+  arguments with spaces and hands the result to the **remote login shell**, so the ssh transport
+  sends one POSIX-shell-quoted command string instead: every argv element (including the binary) is
+  single-quoted, with `'` spliced as `'\''`. That preserves OVS set values such as
+  `targets=["10.0.0.5:2055"]` and means declared strings cannot inject shell syntax on either
+  transport (issue #41: ssh used to strip the quotes, breaking NetFlow/sFlow over ssh).
 * The default (no `member`, or a member resolving to `local`) runs the binary directly on the
   local host.
 
 ### 8.2 Host prerequisites
 
-Each target host needs `openvswitch-switch` (`ovs-vsctl`, `ovs-ofctl`; `ovs-dpctl` for status) and
-`iproute2` (`ip`) on `PATH`, and the invoking user needs permission to talk to the OVSDB socket and
-manage interfaces. lxm does not insert `sudo`: run it with the required privilege or grant it.
+Each target host needs the Open vSwitch CLI tools on `PATH`: `ovs-vsctl` and `ovs-dpctl` come from
+`openvswitch-switch`, `ovs-ofctl` and `ovs-appctl` from `openvswitch-common` (the official packages
+depend on each other, so installing `openvswitch-switch` provides all four), together with
+`iproute2` (`ip`), and the invoking user needs permission to talk to
+the OVSDB socket, the `ovs-vswitchd` control socket and to manage interfaces. lxm does not insert
+`sudo`: run it with the required privilege or grant it.
 For ssh targets: key-based authentication that works with `BatchMode=yes`.
 
 ### 8.3 OVSDB is out of scope for this MVP
@@ -548,10 +563,14 @@ lxm ovs status [--format text|json] [--hosts NAME=TARGET ...]
 ```
 
 Probes the local host by default, or each `--hosts` target. Reports per host: `ovs-vsctl --version`,
-datapaths (`ovs-dpctl show`), datapath types and capabilities (`ovs-vsctl get Open_vSwitch .
-datapath_types` / `datapath_capabilities`), conntrack support (any `ct_*` capability), and every
-bridge classified as `lxm-managed` (marker present) or `unmanaged` (ownership unknown from OVS
-alone; note says it may be Incus-managed). Exits 4 when no host is reachable. See §10.
+datapaths (`ovs-dpctl show`), datapath types (`ovs-vsctl get Open_vSwitch . datapath_types`),
+datapath capability keys when an external monitoring application has populated the optional
+`Datapath` rows (`ovs-vsctl --format=json --columns=capabilities list Datapath`; conntrack support
+is `Datapath.capabilities:ct_state=true`), conntrack support otherwise probed functionally
+(`ovs-appctl dpctl/show` + `ovs-appctl dpctl/ct-stats-show <datapath>` — a datapath that can dump
+its conntrack table supports conntrack), and every bridge classified as `lxm-managed`
+(marker present) or `unmanaged` (ownership unknown from OVS alone; note says it may be
+Incus-managed). Exits 4 when no host is reachable. See §10.
 
 ### 9.2 `lxm ovs plan`
 
@@ -610,9 +629,34 @@ note).
 | Which OVS version/schema? | `ovs-vsctl --version` | `HostStatus.Version` |
 | Which datapath? | `ovs-dpctl show` | `HostStatus.Datapaths` |
 | Which datapath types are available? | `Open_vSwitch.datapath_types` | `HostStatus.DatapathTypes` |
-| Is conntrack available (stateful ACLs)? | `Open_vSwitch.datapath_capabilities` (`ct_state`, `ct_zone`, …) | `HostStatus.Conntrack` |
+| Which datapath capability keys are advertised? | optional `Datapath.capabilities` rows (see below) | `HostStatus.DatapathCapabilities` |
+| Is conntrack available (stateful ACLs)? | `Datapath.capabilities:ct_state=true` when capability rows exist; otherwise the functional `ovs-appctl dpctl/ct-stats-show` probe | `HostStatus.Conntrack` |
 | Is a bridge Incus-managed or lxm-managed? | `other-config:lxm-managed` marker | `BridgeStatus.Ownership` + `Note` |
 | Per-host failures | transport/CLI errors | `HostStatus.Error`/`Warnings` |
+
+**Why conntrack needs a functional probe.** Stock `ovs-vswitchd` does **not** create `Datapath`
+rows: it only fills `capabilities` into rows that already exist (`vswitchd/bridge.c`
+`datapath_reconfigure`), which is why OVS documents the rows as a monitoring-application
+integration point. On a normal host the table is empty, so the status command probes the datapath
+instead: `ovs-appctl dpctl/show` lists the datapaths and `ovs-appctl dpctl/ct-stats-show <dp>`
+(documented as read-only) succeeds exactly when that datapath implements conntrack. Every
+OVS CLI query the status/doctor probe issues (`ovs-vsctl`, `ovs-dpctl`, `ovs-appctl`) is bounded by
+`--timeout=5`, because all of them otherwise wait indefinitely for a wedged `ovsdb-server` or
+`ovs-vswitchd` and would hang `lxm ovs status`/`lxm doctor`. The Datapath
+rows are used when present because they also expose the other capability keys, and take precedence
+over the probe. Conntrack is reported true when **any** datapath supports it; lxm bridges use the
+default datapath, so mixed-datapath hosts are the only place this can over-report. The `Datapath`
+table exists since OVS 2.13; on older OVS the row read fails silently and only the functional probe
+is used (an OVS that also lacks the ct dump command reports conntrack unsupported without a
+warning). The probe needs `ovs-vswitchd` and `ovs-appctl` (from `openvswitch-switch` and
+`openvswitch-common` respectively); when the control channel is unusable (vswitchd down, binary missing, permission denied) conntrack is
+reported unsupported **with a warning**, because in that case the capability is merely unknown; a
+per-datapath dump that hits the `--timeout` bound is likewise reported as unknown with a warning
+rather than as unsupported, and a host with no datapath yet (vswitchd up, no bridge created) reports
+conntrack as unknown with a warning instead of "unsupported". A configured `Datapath` row only
+counts when it actually advertises `ct_state` — rows that are empty or carry only unrelated keys
+(a monitoring application created them for datapaths this host does not run) are ignored and the
+functional probe is used.
 
 The doctor rule: **only the marker distinguishes ownership.** OVS has no notion of Incus; a bridge
 without the marker is reported unmanaged/unknown, never assumed to be either.
@@ -647,8 +691,9 @@ Operational consequences:
 2. **Foreign flows are inviolate.** Only cookies inside the configured prefix are ever deleted. A
    second controller can safely share the datapath if it uses a different cookie tag and a different
    `cookie_prefix` per lxm instance is configured.
-3. **No shell.** Commands are argv arrays through `exec`, with `BatchMode=yes` ssh; declared strings
-   never reach a shell. The one place text is interpreted is the OpenFlow specification handed to
+3. **No shell injection.** Local commands are argv arrays through `exec`; ssh commands are one
+   POSIX-shell-quoted string handed to ssh with `BatchMode=yes` (§8.1), so declared strings never
+   reach a shell unquoted. The one place text is interpreted is the OpenFlow specification handed to
    `ovs-ofctl`, which is the intended interface; raw actions are warned about by plan.
 4. **Least authority.** No `sudo` is injected; lxm needs exactly the privilege of talking to the
    OVSDB socket and configuring interfaces on the target host.
@@ -787,8 +832,10 @@ This change was developed on a machine without OVS. The following must be confir
 
 1. **Argument acceptance** of the emitted commands, especially: `ovs-ofctl dump-flows <bridge>
    --no-stats` option position; `ovs-vsctl --id=@m create Mirror … -- add Bridge <b> mirrors @m`;
-   multi-target `targets="a:1,b:2"` syntax for NetFlow/sFlow; `agent=<bridge>` on `sFlow`;
-   `ingress_policing_burst=0` clearing.
+   `agent=<bridge>` on `sFlow`; `ingress_policing_burst=0` clearing. The NetFlow/sFlow
+   `targets=["<host>:<port>", …]` quoted set is verified against a real `ovs-vsctl` 3.7.1 for
+   single, multiple and IPv6 targets, locally and through the ssh transport's remote-shell
+   encoding (§6.7, §8.1).
 2. **`--format=json` output shape** for OVS versions other than 3.7.1. The Bridge/Port/Interface/
    Mirror/NetFlow/sFlow column sets and heading spelling used by this provider are now confirmed
    against a live OVS 3.7.1 `ovs-vsctl` (issue #38 capture plus an independent real-daemon run, and
@@ -798,8 +845,13 @@ This change was developed on a machine without OVS. The following must be confir
    (the executor resolves names to `ofport` numbers precisely to avoid depending on it).
 4. **Canonical forms for less-common matches** (`vlan_vid`, `ipv6`, `icmp6`, `ct_state`) — only the
    tcp/udp/icmp fixtures above are pinned to real install/dump parity.
-5. **`datapath_capabilities` rendering** used for the conntrack verdict (set vs map form both parsed,
-   but only one form is what the target OVS emits).
+5. **Conntrack detection on a live datapath**: the authoritative `Datapath.capabilities` rows are
+   optional and normally absent, so the status command primarily uses the functional
+   `ovs-appctl dpctl/ct-stats-show` probe. The probe was verified against a real OVS 3.7.1
+   `ovs-vswitchd` sandbox: it reports conntrack on a ct-capable datapath with an empty `Datapath`
+   table, and the configured-row path is covered by real-shaped JSON fixtures. A kernel datapath
+   without the conntrack feature could not be exercised in this environment (the probe then fails
+   on the daemon side and conntrack is reported unsupported).
 6. **Behaviour across OVS versions** other than the prototype's 3.7.1; the tooling is deliberately
    conservative (OF1.0-style dump syntax, `tp_*` ports), but this is unexercised.
 

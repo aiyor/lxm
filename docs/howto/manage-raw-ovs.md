@@ -25,7 +25,7 @@ alone.
 
 * lxm installed ([Installation](../getting-started/installation.md))
 * Open vSwitch installed on every target host (`apt install openvswitch-switch`), with
-  `ovs-vsctl`, `ovs-ofctl` and `ip` on `PATH`
+  `ovs-vsctl`, `ovs-ofctl`, `ovs-dpctl`/`ovs-appctl` (used by `status`/`doctor`) and `ip` on `PATH`
 * Permission on the target host to talk to the OVS database and configure interfaces — lxm never
   injects `sudo`, so run it as a user that can open `/var/run/openvswitch/db.sock` or declare a
   privileged transport (`ssh://root@…`) in `ovs.hosts`
