@@ -252,19 +252,25 @@ func (c *Client) configuredDatapathCapabilities(ctx context.Context, host string
 	return names, false, true
 }
 
+// ovsAppctlTimeout bounds every ovs-appctl control-socket query. ovs-appctl
+// itself waits indefinitely for a daemon response, and a wedged vswitchd must
+// not hang `lxm ovs status`/`lxm doctor`.
+const ovsAppctlTimeout = "5"
+
 // detectConntrack probes conntrack support functionally on every datapath
 // reported by ovs-vswitchd: dumping the conntrack table succeeds only when the
 // datapath implements conntrack (the command is registered read-only). A
 // failed dump is the expected "not supported" answer; only an unusable
 // ovs-appctl control channel (vswitchd down, missing binary, permission
-// denied) is surfaced as a warning, because then conntrack is merely unknown.
+// denied, unresponsive daemon) is surfaced as a warning, because then
+// conntrack is merely unknown.
 func (c *Client) detectConntrack(ctx context.Context, host string) (supported bool, warning string) {
-	out, err := c.run(ctx, host, "ovs-appctl", "dpctl/show")
+	out, err := c.run(ctx, host, "ovs-appctl", "--timeout="+ovsAppctlTimeout, "dpctl/show")
 	if err != nil {
 		return false, "conntrack probe unavailable: " + err.Error()
 	}
 	for _, datapath := range parseDatapathNames(out) {
-		if _, err := c.run(ctx, host, "ovs-appctl", "dpctl/ct-stats-show", datapath); err == nil {
+		if _, err := c.run(ctx, host, "ovs-appctl", "--timeout="+ovsAppctlTimeout, "dpctl/ct-stats-show", datapath); err == nil {
 			return true, ""
 		}
 	}

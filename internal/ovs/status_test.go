@@ -224,13 +224,13 @@ func conntrackProbeResponder(t *testing.T, datapaths string, ctStats bool) func(
 			return "[netdev, system]\n", "", nil
 		case joined == "ovs-vsctl --format=json --columns=capabilities list Datapath":
 			return emptyDatapathRows, "", nil
-		case joined == "ovs-appctl dpctl/show":
-			return datapaths, "", nil
-		case strings.HasPrefix(joined, "ovs-appctl dpctl/ct-stats-show"):
+		case containsArg(argv, "dpctl/ct-stats-show"):
 			if !ctStats {
 				return "", "ovs-appctl: ct_dump_start: Operation not supported", errTest
 			}
 			return "Connections Stats:\n    Total: 0\n", "", nil
+		case strings.HasPrefix(joined, "ovs-appctl "):
+			return datapaths, "", nil
 		case hasArgvSuffix(joined, "list Bridge"):
 			return bridgeRows, "", nil
 		case hasArgvSuffix(joined, "list Port"):
@@ -345,7 +345,7 @@ func TestStatusConfiguredDatapathRowsTakePrecedence(t *testing.T) {
 		switch {
 		case joined == "ovs-vsctl --format=json --columns=capabilities list Datapath":
 			return capabilities, "", nil
-		case strings.HasPrefix(joined, "ovs-appctl"):
+		case containsArg(argv, "ovs-appctl"):
 			probed = true
 		}
 		return base(host, argv)

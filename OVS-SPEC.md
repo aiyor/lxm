@@ -634,7 +634,9 @@ rows: it only fills `capabilities` into rows that already exist (`vswitchd/bridg
 `datapath_reconfigure`), which is why OVS documents the rows as a monitoring-application
 integration point. On a normal host the table is empty, so the status command probes the datapath
 instead: `ovs-appctl dpctl/show` lists the datapaths and `ovs-appctl dpctl/ct-stats-show <dp>`
-(documented as read-only) succeeds exactly when that datapath implements conntrack. The Datapath
+(documented as read-only) succeeds exactly when that datapath implements conntrack. Both queries are
+bounded by `--timeout=5`, because `ovs-appctl` otherwise waits indefinitely for a wedged daemon and
+would hang `lxm ovs status`/`lxm doctor`. The Datapath
 rows are used when present because they also expose the other capability keys, and take precedence
 over the probe. Conntrack is reported true when **any** datapath supports it; lxm bridges use the
 default datapath, so mixed-datapath hosts are the only place this can over-report. The `Datapath`
