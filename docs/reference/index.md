@@ -6,7 +6,7 @@ Every signature, manifest field, exit code, and example on these pages is verifi
 
 | Page | What it covers |
 |---|---|
-| [CLI Reference](cli.md) | All 16 subcommands, signatures, flags, arguments, exit codes |
+| [CLI Reference](cli.md) | All 22 subcommands, signatures, flags, arguments, exit codes |
 | [Manifest Reference](manifest.md) | Every manifest field, with compile-valid examples |
 | [Results & Exit Codes](results-and-exit-codes.md) | The `lxm/result/v1` JSON envelope and the 0–8 exit-code catalog |
 | [Environment Variables](environment-variables.md) | Compile-time and runtime `LXM_*` variables and precedence |

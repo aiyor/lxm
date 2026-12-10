@@ -35,6 +35,14 @@ $ echo $?
 
 Warnings do **not** change the exit code. `[SKIP]` lines never do either: they say doctor could not safely run an optional probe.
 
+!!! note
+
+    Doctor checks the provider connection and host capabilities; it does **not** probe the
+    `hosts:`/`ovs.hosts:` transports or your right to change kernel state. Host-route failures
+    (no `CAP_NET_ADMIN`, missing `ip`, BatchMode ssh problems) surface on `lxm plan`/`lxm apply`
+    with an explanatory hint — see
+    [Host-route command or permission failures](../troubleshooting.md#host-route-command-or-permission-failures).
+
 ## 2. Check the manifest side
 
 Point doctor at a fleet directory to check that every manifest is on the v2 schema. It scans `*.yaml`/`*.yml` in the directory (not subdirectories), skips files that are not lxm manifests, and warns about legacy v1 configs:

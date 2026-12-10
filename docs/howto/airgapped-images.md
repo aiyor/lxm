@@ -79,7 +79,7 @@ Apply and list the fleet:
 
 ```console
 $ lxm apply .
-Applied 1 step(s) across 1 container(s)
+Applied 1 change(s) across 1 instance(s); 0 unchanged
 $ lxm list
 NAME   TYPE       STATUS   MANAGED  GROUPS  IMAGE              IP          PORTS  SOCKETS
 app01  container  Running  true     -       local:lab-ubuntu   10.0.0.123  -      -

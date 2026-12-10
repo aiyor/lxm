@@ -114,22 +114,45 @@ mounts:
 
 ### 2.5 Wait & Readiness Policies (`wait:`)
 
-Virtual machines require additional time for firmware boot, kernel startup, and `lxd-agent` initialization:
+Virtual machines require additional time for firmware boot, kernel startup, and `lxd-agent`
+initialization. The readiness gates are the same ones `SPEC_MANIFEST.md` §6 specifies; this section
+records the VM-specific gate and the shared fall-through contract.
 
 ```yaml
 wait:
-  agent: 2m           # Wait deadline for guest lxd-agent communication (VMs only)
-  cloud_init: 10m     # Wait deadline for cloud-init completion
-  network: 60s        # Wait deadline for IPv4 address assignment
-  poll: 5s            # Polling frequency
-  required: true      # Fail-closed (exit code 7) on deadline exceed
+  agent: 2m           # VMs only: guest lxd-agent boot-completion gate (default 2m)
+  cloud_init: 10m     # Wait deadline for cloud-init completion (default 10m)
+  exec: 60s           # optional explicit exec-reachability gate (default: unset)
+  network: 60s        # Wait deadline for IPv4 address assignment (default 60s)
+  poll: 5s            # Polling frequency (default 5s)
+  required: true      # Fail-closed (exit code 7) on an enabled gate's timeout (default true)
 ```
 
-- **`wait.agent`**: Duration string (e.g. `"2m"`, `"120s"`). Specifies how long `lxm` polls for `lxd-agent` before failing.
+- **Gate order** (per mutating step, before recipes; a pure `noop` step with no recipe work probes
+  nothing): VM agent/boot-completion → cloud-init → `wait.exec` → `wait.network`.
+- **`wait.agent`**: Duration string (e.g. `"2m"`, `"120s"`). Specifies how long `lxm` polls the
+  guest agent before failing.
   - Defaults to `"2m"` for VMs (`type: "virtual-machine"`).
-  - Omitted from resolved manifests for containers (`type: "container"`), as containers use direct kernel execution and do not require `lxd-agent`.
-  - Expiry with `required: true` exits with **code 7 (`WAIT_TIMEOUT`)**.
-  - Expiry with `required: false` logs a warning and proceeds (exit code 0).
+  - Omitted from resolved manifests for containers (`type: "container"`), as containers use direct
+    kernel execution and do not require `lxd-agent`.
+  - **Boot-completion gate:** a probe is ready only when `systemctl is-system-running` exits 0 or
+    reports `running`/`degraded`. `starting` (exit 1) is **not** ready — mere agent reachability is
+    no longer accepted (issue #48 F3). `degraded` is accepted deliberately: failed units are common
+    on fresh images and not necessarily fatal for provisioning. If the probe is unsupported (agent
+    answers but there is no `systemctl`, or exit 127), agent reachability is accepted.
+  - Expiry with `required: true` exits with **code 7 (`WAIT_TIMEOUT`)** and the message
+    `agent wait timed out after <d> on virtual machine "<name>"`.
+  - Expiry with `required: false` logs a warning (`... (soft wait)`) and proceeds (exit code 0).
+- **cloud-init fall-through:** a missing cloud-init no longer returns early. It warns
+  `cloud-init not installed on virtual machine "<name>"; falling back to exec readiness` and
+  continues to the `wait.exec` / `wait.network` gates, so a VM image without cloud-init can still
+  be waited on.
+- **`wait.exec`:** the opt-in fail-closed fallback for images without a usable cloud-init. Polls
+  `/bin/sh -c "exit 0"` until `wait.exec` expires; with `required: true` a timeout exits 7
+  (`exec readiness probe timed out after <d> on virtual machine "<name>"`), otherwise it warns.
+- **`required` semantics preserve issue #34:** a missing cloud-init alone does not fail a
+  successful create; failing closed is opt-in via `wait.exec`. `--wait` forces
+  `required: true`; `LXM_WAIT_REQUIRED` overrides the manifest for one run.
 
 ---
 
@@ -207,6 +230,7 @@ The CUE schema is updated with precise deltas, aligning byte units with LXD's `P
 #WaitConfig: close({
 	agent?:      string
 	cloud_init?: string | *"10m"
+	exec?:       string
 	network?:    string | *"60s"
 	poll?:       string | *"5s"
 	required?:   bool   | *true
@@ -240,6 +264,7 @@ The CUE schema is updated with precise deltas, aligning byte units with LXD's `P
 	recipes?: [...((string & != "" & !~"^\\s*#") | close({root: [...(string & != "" & !~"^\\s*#")] & [_, ...]}) | close({
 		run_as?: string | *"root"
 		scripts: [...(string & != "" & !~"^\\s*#")] & [_, ...]
+		rerun?: "always" | "on_change"
 	}))]
 
 	"cloud-init-include"?: [...string]
@@ -290,6 +315,7 @@ The CUE schema is updated with precise deltas, aligning byte units with LXD's `P
 	recipes: [...close({
 		run_as:  string
 		scripts: [...string] & [_, ...]
+		rerun?:  "always" | "on_change"
 	})]
 
 	"cloud-init-include"?: [...string]
@@ -391,6 +417,7 @@ type Mount struct {
 type WaitConfig struct {
 	Agent     string          `yaml:"agent,omitempty"`
 	CloudInit string          `yaml:"cloud_init,omitempty"`
+	Exec      string          `yaml:"exec,omitempty"`
 	Network   string          `yaml:"network,omitempty"`
 	Poll      string          `yaml:"poll,omitempty"`
 	Required  bool            `yaml:"required,omitempty"`
@@ -1105,95 +1132,69 @@ if manifest.Type == "virtual-machine" && manifest.VM != nil && manifest.VM.RawQE
 
 In containers, commands (`lxc exec`, `cloud-init status`) execute directly via host kernel namespaces. In VMs, commands execute over a `vsock` socket connection to the guest's **`lxd-agent`**.
 
-### Implementation in `internal/apply/apply.go:checkWaitPolicy`:
+### Implementation (`internal/apply/apply.go:checkWaitPolicy`)
+
+`checkWaitPolicy` runs the gates in the order fixed by `SPEC_MANIFEST.md` §6.1. The VM-specific
+part is gate 0:
 
 ```go
-var transientAgentErrors = []string{
-    "The LXD agent is not running on this instance",
-    "LXD agent not running",
-    "Failed to connect to lxd-agent",
-    "Failed to connect to instance socket",
-    "websocket: close 1006 (abnormal closure)",
-}
-
-func isTransientAgentError(errMsg string) bool {
-    for _, pattern := range transientAgentErrors {
-        if strings.Contains(errMsg, pattern) {
-            return true
-        }
+// 0. VM Agent/Boot Handshake Gate (VM instances only). Gates boot completion,
+//    not mere agent reachability (issue #48 F3).
+if running && isVirtualMachine(inst) {
+    agentTimeout := 120 * time.Second
+    if p := step.WaitPolicy; p != nil && p.Agent != "" {
+        if d, err := time.ParseDuration(p.Agent); err == nil { agentTimeout = d }
     }
-    return false
-}
-
-func (e *defaultExecutor) checkWaitPolicy(ctx context.Context, step plan.Step, opts ApplyOpts) (*ErrorInfo, string) {
-    inst, _, err := e.lxdSvc.GetInstance(step.Container)
-    if err != nil || inst == nil || (inst.Status != "Running" && inst.StatusCode != 103) {
-        return nil, ""
+    agentReady := func() bool {
+        res, err := exec(step.Container, []string{"systemctl", "is-system-running"}, 3*time.Second)
+        if err != nil {
+            if IsTransientAgentError(err.Error()) { return false }
+            return true // agent answered; probe unsupported (no systemctl)
+        }
+        out := strings.ToLower(res.Stdout)
+        if res.ExitCode == 0 || strings.Contains(out, "running") || strings.Contains(out, "degraded") {
+            return true // degraded accepted deliberately
+        }
+        if res.ExitCode == 127 || strings.Contains(out, "not found") { return true }
+        return false // e.g. exit 1 "starting": NOT ready
     }
-
-    // 1. VM Agent Handshake Gate (VM instances only)
-    if inst.Type == "virtual-machine" {
-        agentTimeout := 120 * time.Second
-        if step.WaitPolicy != nil && step.WaitPolicy.Agent != "" {
-            if d, err := time.ParseDuration(step.WaitPolicy.Agent); err == nil {
-                agentTimeout = d
-            }
+    ...poll every wait.poll until agentCtx (agentTimeout) expires...
+    if !ready {
+        if required {
+            return WAIT_TIMEOUT "agent wait timed out after %s on %s %q"
         }
-
-        agentCtx, cancelAgent := context.WithTimeout(ctx, agentTimeout)
-        defer cancelAgent()
-
-        agentReady := false
-        ticker := time.NewTicker(2 * time.Second)
-        defer ticker.Stop()
-
-    agentLoop:
-        for {
-            select {
-            case <-agentCtx.Done():
-                break agentLoop
-            case <-ticker.C:
-                // Attempt exec with short 3-second context to prevent blocking the full deadline
-                execCtx, cancelExec := context.WithTimeout(agentCtx, 3*time.Second)
-                _, execErr := e.lxdSvc.ExecInstanceContext(execCtx, step.Container, []string{"systemctl", "is-system-running"}, 0, nil)
-                cancelExec()
-
-                if execErr == nil {
-                    agentReady = true
-                    break agentLoop
-                }
-
-                if !isTransientAgentError(execErr.Error()) {
-                    // Non-agent error, agent is communicating
-                    agentReady = true
-                    break agentLoop
-                }
-            }
-        }
-
-        if !agentReady {
-            if step.WaitPolicy != nil && step.WaitPolicy.Required {
-                return &ErrorInfo{
-                    Code:      "WAIT_TIMEOUT", // Exit Code 7
-                    Container: step.Container,
-                    Message:   fmt.Sprintf("lxd-agent wait timed out after %s on %q", agentTimeout, step.Container),
-                }, ""
-            }
-            return nil, fmt.Sprintf("lxd-agent wait timed out after %s on VM %q (soft wait)", agentTimeout, step.Container)
-        }
+        warn("agent wait timed out after %s on %s %q (soft wait)")
     }
-
-    // 2. Proceed to cloud-init status --wait and network polling...
-    // ...
 }
 ```
+
+If the agent gate passes (or the step is a container), the shared gates run:
+
+1. **cloud-init**: `cloud-init status --wait`. A missing binary warns
+   `cloud-init not installed on %s %q; falling back to exec readiness` and **continues** to the
+   later gates (no early return, issue #48 F1).
+2. **`wait.exec`**: poll `/bin/sh -c "exit 0"`; when cloud-init was detected missing, warn
+   `waiting for exec on %q (no cloud-init)` first. Timeout with `required: true` exits 7.
+3. **`wait.network`**: poll `hostname -I` for a non-empty address; a missing `hostname` warns and
+   skips the gate.
+
+Every diagnostic uses the live instance type (`container` / `virtual machine`) via
+`instanceLabel(inst)`, falling back to the neutral word `instance`; see `SPEC_MANIFEST.md` §6.3 for
+the exact strings.
 
 ---
 
 ## 7. Operational & Lifecycle Integration
 
 ### 7.1 Snapshots & Rollbacks for VMs
-- Automatic pre-recipe snapshots (`user.lxm.snapshot.*`) and manual snapshot commands (`lxm snapshot create`, `lxm rollback`, `lxm snapshot gc`) use LXD's native instance snapshot API (`CreateInstanceSnapshot`, `RestoreInstanceSnapshot`).
+- Automatic pre-recipe snapshots use the `user.lxm.snap.` prefix (`user.lxm.snap.<instance>-<unix-nanos>`,
+  at most one per instance step and only when a recipe that actually runs has `snapshot: true`).
+  Manual snapshot commands (`lxm snapshot create`, `lxm rollback`, `lxm snapshot gc`) use LXD's
+  native instance snapshot API (`CreateInstanceSnapshot`, `RestoreInstanceSnapshot`).
+- Recipe idempotency state is stored in the lxm-owned `user.lxm.recipe.` namespace
+  (`user.lxm.recipe.<id>.hash` = `v2:<hex>`, plus `user.lxm.recipe.order`); a rebuild preserves
+  `user.*`, which is why `recreate` re-runs every declared recipe explicitly
+  (`SPEC_MANIFEST.md` §3.16, `IMAGE-SPEC.md` §4.5).
 - **VM Snapshot Semantics:** Pre-recipe VM snapshots are **stateless and crash-consistent**. Stateful snapshots (preserving guest RAM) require LXD `migration.stateful: true` and are not created automatically.
 
 ### 7.2 SSH Operations & Key Lifecycle

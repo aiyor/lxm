@@ -32,11 +32,12 @@ Pass `--format json` to any command (except the interactive `shell` and `ssh` ca
 | `command` | string | The executed subcommand (`plan`, `apply`, `list`, …). |
 | `ok` | bool | `true` if and only if `exit_code` is `0`. |
 | `target` | string | The first positional argument passed to the command, when any. |
-| `plan` | object | `summary` (per-action counts), `steps`, `network_steps`, `ovs_steps`, and `checks` for `plan`/`apply`; otherwise an empty `summary`. |
-| `results` | array | Per-container operation results (`container`, `action`, `changed`, `ok`, `duration_ms`); `list`/`status` add the additive `published_ports` and `published_sockets` arrays |
+| `plan` | object | `summary` (per-action counts across every executable plane), additive `summary_details`, `steps`, `network_steps`, `ovs_steps`, `route_steps`, and `checks` for `plan`/`apply`; otherwise an empty `summary`. |
+| `results` | array | Per-instance operation results (`container`, additive `type`, `action`, `changed`, `ok`, `duration_ms`, additive `recipes_run`/`recipes_skipped`); `list`/`status` add the additive `published_ports` and `published_sockets` arrays |
 | `ovs_results` | array | Per-step raw-OVS execution outcomes from `apply` (`kind`, `bridge`, `host`, `changed`, `ok`, `error`). Present only when the manifests declare `ovs:`. |
+| `route_results` | array | Per-step host-route execution outcomes from `apply` (`kind`, `member`, `destination`, `changed`, `ok`, `duration_ms`, `error`). Present only when the plan contains host-route steps. |
 | `images` | array | Provider-local image inventory from `lxm image list` (`fingerprint`, `type`, `architecture`, `aliases`, `os`, `release`). |
-| `warnings` | array | Warning message strings emitted during execution. |
+| `warnings` | array | Warning message strings emitted during execution. Unaffected by `--quiet-warnings` (that flag only hides text-mode `Warning:` lines). |
 | `errors` | array | Error objects (`code`, `container`, `message`, `retryable`) when `exit_code != 0`. |
 | `exit_code` | int | The categorized process exit code (0–8). |
 
@@ -54,11 +55,11 @@ Pass `--format json` to any command (except the interactive `shell` and `ssh` ca
 | **0** | `""` | Success. | Command completed with no errors. |
 | **1** | `INTERNAL_ERROR` | Unhandled panic or internal failure. | Unexpected runtime failure, interrupt/cancellation. |
 | **2** | `USAGE_ERROR` | Invalid arguments, flag syntax, or interactive carve-out. | `--prune` on a single file; `--format json` on `shell`/`ssh`. |
-| **3** | `CONFIG_ERROR` | YAML/schema validation failure or unbound variable. | Unknown key, bad mount path, unbound `{{ .Env.X }}`. |
-| **4** | `PROVIDER_ERROR` | LXD daemon/API error, socket error, or ETag conflict. | Connection refused, ETag `412` drift. |
-| **5** | `TARGET_NOT_FOUND` | Container, snapshot, or target set not found. | Selector matches zero containers; missing file. |
+| **3** | `CONFIG_ERROR` | YAML/schema validation failure, unbound variable, conflicting fleet targeting, a recipe plan error, or a host-route declaration/foreign-route conflict. | Unknown key, bad mount path, unbound `{{ .Env.X }}`, manifests disagreeing on `target:`, a declared recipe file missing, "refusing to hijack a foreign route". |
+| **4** | `PROVIDER_ERROR` | LXD daemon/API error, socket error, ETag conflict, or a host-route transport/verification failure. | Connection refused, ETag `412` drift, route command denied (no CAP_NET_ADMIN), `ip` missing, ssh BatchMode auth failure, post-apply route verification failure. |
+| **5** | `TARGET_NOT_FOUND` | Instance, snapshot, or target set not found. | Selector matches zero instances; missing file. |
 | **6** | `EXEC_FAILED` | Recipe or script execution failed. | A recipe script exits non-zero. |
-| **7** | `WAIT_TIMEOUT` | Readiness wait timed out. | Cloud-init/network wait deadline exceeded. |
+| **7** | `WAIT_TIMEOUT` | Readiness wait timed out. | Cloud-init, exec, network, or VM agent boot gate deadline exceeded. |
 | **8** | `ASSERTION_FAILED` | A declared data-plane assertion (or post-apply check) failed. The fleet mutation itself succeeded. | `lxm verify` drift with `severity: error`; `lxm apply` completed but a live assertion failed. |
 
 ### Exit code → error code mapping
@@ -81,6 +82,155 @@ Two error details worth knowing:
 
 * `retryable: true` appears on ETag (drift) errors — re-computing the plan and re-applying will resolve them.
 * `CONFIG_WARN_EMPTY_RECIPE` is emitted as a **warning** (not an error) by `lxm compile` when it prunes a recipe group with empty/comment-only scripts.
+
+Fleet-level and recipe cases that also map to exit `3` (`CONFIG_ERROR`):
+
+* **Conflicting fleet targeting.** Two loaded manifests declare different `target:` (or `remote:`,
+  `provider:`, `project:`) values; one invocation can only resolve a single value per plane.
+* **Missing/unreadable recipe at plan time.** A declared recipe file or recipe metadata file cannot
+  be read, or fails `lxm/recipe/v1` validation — plan and apply must not disagree about the recipe
+  set.
+* **Recipe hash-key collision.** Two recipes of one instance resolve to the same
+  `user.lxm.recipe.<id>.hash` key (for example `a-b.sh` and `a_b.sh`); rename one or give it a
+  metadata `name`.
+
+## Warnings and `--quiet-warnings`
+
+Warnings are informational: they never change the exit code. Text mode prints them as
+`Warning: <message>` lines on **stderr**; JSON mode carries the same strings in the top-level
+`warnings` array.
+
+`lxm --quiet-warnings <command>` (or `--quiet-warnings` after the command) suppresses the
+`Warning:` lines **only**. The JSON `warnings` array is unchanged, and a warning never becomes an
+error, so machine consumers cannot be blinded by the flag.
+
+Warnings printed inline under their owning plan step (raw-OVS and host-route `warning:` lines) are
+removed from the aggregate text `Warning:` block, so text mode never renders one warning twice; the
+JSON envelope keeps the complete set once in the top-level `warnings` array.
+
+**Warning order.** `plan` output is deterministic — warnings follow declaration/step order and
+map-derived names are sorted — so repeated plans produce byte-identical stderr and JSON. `apply` is
+deterministic for the fleet-scoped phases (network, raw OVS, host routes), but its **instance**
+steps run concurrently: per-step warnings (readiness fallbacks, recipe skips) are appended in
+step-completion order and may appear in a different order between runs. The set is stable; do not
+compare apply stderr byte-for-byte or depend on instance-warning order.
+
+Typical recurring warnings are the never-delete notices for lxm-managed objects that are no longer
+declared (networks, ACLs, OVS bridges/telemetry); each message names its remedies (re-declare,
+`lxm vswitch gc`, manual deletion) and the `--quiet-warnings` opt-out.
+
+## Plan summary details and recipe fields
+
+`plan.summary` keeps the seven stable v1 keys but counts every executable plane; `plan.summary_details`
+breaks that down additively and is omitted when there is no network/raw-OVS plane and no recipe work:
+
+| Field | Meaning |
+|---|---|
+| `summary_details.instances` | Instance-step counters (always present when `summary_details` is). |
+| `summary_details.network` | Network-step counters, omitted when the fleet has no network steps. |
+| `summary_details.ovs` | Raw-OVS step counters, omitted when the fleet has no `ovs:` steps. |
+| `summary_details.routes` | Host-route step counters, omitted when the fleet has no route steps. `check_route` observations count as `noop`. |
+| `summary_details.recipes_to_run` | Predicted recipe executions (`run_recipe` + `reorder_recipes`), omitted when zero. |
+
+Recipe drift is deliberately invisible in the instance `action` (a recipe-only change must not look
+like a config update), so `plan.steps[].recipes[]` carries the detail:
+
+```json
+"recipes": [
+  {
+    "path": "recipes/install.sh",
+    "run_as": "root",
+    "key": "user.lxm.recipe.recipes_install_sh.hash",
+    "action": "run_recipe",
+    "reason": "changed",
+    "hash": "v2:<hex>",
+    "stored_hash": "v2:<hex>",
+    "changed": true
+  }
+]
+```
+
+`action` is `run_recipe`, `noop_recipe`, `reorder_recipes`, or `forget_recipe`; `reason` is `new`,
+`changed`, `order`, `rerun_always`, `force`, `create`, `recreate`, or `removed`. Apply
+reports execution per instance with the additive `results[].recipes_run` (names) and
+`results[].recipes_skipped` (count) fields. A recipe-only run makes its result `changed: true`
+because real work happened, even though no `plan.summary` counter moved.
+
+Final state-machine notes:
+
+* `reorder_recipes` re-runs every declared recipe, but it is emitted only when the *relative order*
+  of the recipe keys common to the stored and declared lists changed. Adding a recipe yields
+  `run_recipe … (new)` only; removing one yields `forget_recipe … (removed)` only.
+* `reason: new` also covers a retry: a selected recipe whose previous run failed, was interrupted,
+  or was deferred on a stopped/recreated guest has its stored digest cleared, so the next plan has
+  no baseline and reports `new`.
+* `recipes_skipped` counts declared recipes that did not execute for **any** reason (digest match,
+  stopped/planned-stop guest, deferred recreate, converged noop) — it is not only digest-match
+  skips; it is not set when a recipe fails. A dry run predicts the same names/skips as the real
+  apply on the common paths (the known exception is a `recreate` power-state edge: an in-place
+  rebuild keeps a running guest running and `--no-start` does not stop it).
+
+`results[].container` remains the stable v1 key for the instance **name** even though text output
+says "instance"; `results[].type` (`container` / `virtual-machine`, emitted by `list`/`status`) is
+the additive field to read when the type matters.
+
+## Route plane fields
+
+Fleets that declare [`host_routes:`](manifest.md#host-routes-host_routes) — or member-homed vswitch
+segments — add a fleet-scoped route plane. It is fully additive to `lxm/result/v1`:
+
+* **`plan.route_steps[]`** — `{kind, member, destination, via?, device?, metric?, override?, derived?,
+  changed, summary?, diff?, warnings?}`. `kind` is `create_route`, `update_route`, `delete_route`,
+  or `check_route`; `check_route` is an observation (`changed: false`, never executed) that carries
+  warnings only. `derived: "vswitch:<name>"` marks a route generated from a member-homed vswitch
+  segment instead of an explicit entry. `metric` is omitted for an unpinned route (the kernel's
+  family default is not part of the declared intent and is never compared); a `check_route`
+  observation carries the observed metric (which may be `0`).
+* **`plan.summary_details.routes`** — the route plane's seven counters; folds into `plan.summary`
+  (`create_route`→`create`, `update_route`→`update`, `delete_route`→`delete`,
+  `check_route`→`noop`).
+* **`route_results[]`** — `apply` execution outcomes, in execution order:
+  `{kind, member, destination, changed, ok, duration_ms?, error?}`. `ok: false` means the command
+  failed, or the post-apply verification failed (the executor re-observes the FIB and proves the
+  declared route actually won; a surviving foreign route or missing managed route is exit `4`).
+  Route changes are also folded into the apply headline's change count, and the
+  `; N host-route step(s)` suffix reports the number of planned route steps.
+* **Phase ordering.** Routes apply after the pre-instance network phase and before any instance
+  mutation; a failure aborts the apply before instances are touched. `--dry-run` executes no host
+  command and emits no `route_results`, but still counts pending **changed** route steps as changes.
+* **Exit mapping.** Declaration problems and foreign-route conflicts are `CONFIG_ERROR` (exit `3`);
+  transport failures (permission/CAP_NET_ADMIN, missing `ip`, ssh BatchMode) and failed
+  post-apply verification are `PROVIDER_ERROR` (exit `4`). When the best-effort rollback of an
+  already-executed step fails too, the secondary rollback failure is included in the step's
+  `error` string and the apply error text alongside the primary failure.
+
+Verified excerpt from `lxm apply --format json` (route installed inside a throwaway network
+namespace; the anchor instance is a converged `noop`):
+
+```json
+"plan": {
+  "summary": {"create": 0, "update": 1, "recreate": 0, "delete": 0, "start": 0, "stop": 0, "noop": 1},
+  "summary_details": {
+    "instances": {"create": 0, "update": 0, "recreate": 0, "delete": 0, "start": 0, "stop": 0, "noop": 1},
+    "routes":    {"create": 0, "update": 1, "recreate": 0, "delete": 0, "start": 0, "stop": 0, "noop": 0}
+  },
+  "route_steps": [
+    {
+      "kind": "update_route",
+      "member": "lab",
+      "destination": "10.99.13.0/24",
+      "via": "10.30.1.108",
+      "changed": true,
+      "summary": "via 10.30.1.107 -> 10.30.1.108",
+      "diff": [{"field": "via", "old": "10.30.1.107", "new": "10.30.1.108", "requires_recreate": false}]
+    }
+  ]
+},
+"route_results": [
+  {"kind": "update_route", "member": "lab", "destination": "10.99.13.0/24",
+   "changed": true, "ok": true, "duration_ms": 3}
+]
+```
 
 ## Verified envelopes
 
@@ -118,7 +268,7 @@ Two error details worth knowing:
   "errors": [
     {
       "code": "TARGET_NOT_FOUND",
-      "message": "no containers found matching filter criteria",
+      "message": "no instances found matching filter criteria",
       "retryable": false
     }
   ],
@@ -193,6 +343,46 @@ lxm apply config/ --format json > result.json
 jq -e '.plan.summary.create == 0' result.json > /dev/null && echo "nothing to create"
 ```
 
+**Gate on any pending change across planes (including network, raw-OVS and host-route steps):**
+
+```bash
+# Fails (exit 1) when anything is pending in any folded counter.
+jq -e '([.plan.summary[]] | add) - .plan.summary.noop == 0' result.json > /dev/null \
+  && echo "converged" || echo "changes pending"
+```
+
+**Gate on pending route drift (route-only changes are folded into `summary`, but the per-plane
+view is easier to report):**
+
+```bash
+# Any changed host-route step?
+jq -e '[.plan.route_steps[]? | select(.changed)] | length == 0' plan.json > /dev/null \
+  && echo "routes converged" || echo "route changes pending"
+
+# Which routes change and on which member?
+jq -r '.plan.route_steps[]? | select(.changed) | "\(.kind) \(.destination) on \(.member) via \(.via)"' plan.json
+
+# Did every executed route step verify (ok=false includes a failed post-apply check)?
+jq -e '[.route_results[]? | select(.ok != true)] | length == 0' result.json > /dev/null \
+  && echo "routes verified" || echo "route failure — see .route_results[].error"
+```
+
+**Gate on recipe drift (recipe-only drift leaves the instance action `noop`):**
+
+```bash
+jq -e '.plan.summary_details.recipes_to_run // 0 > 0' plan.json > /dev/null \
+  && echo "recipes would run"
+
+# Which recipes and why?
+jq -r '.plan.steps[].recipes[]? | select(.action != "noop_recipe") | "\(.action) \(.path) (\(.reason))"' plan.json
+```
+
+**Check what recipes actually ran in an apply:**
+
+```bash
+jq -r '.results[] | select((.recipes_run // []) | length > 0) | "\(.container): \(.recipes_run | join(", "))"' result.json
+```
+
 **Print the first error message:**
 
 ```bash
@@ -218,6 +408,13 @@ exit_code=$(lxm plan config/ --format json | jq -r '.exit_code')
 Fleets that use [`vswitches:` / `network_policy:`](manifest.md#virtual-switches-vswitches) produce
 an additional, additive surface in the envelope:
 
+* **`plan.summary` is folded across planes.** A network-only change is counted in the same seven
+  counters (`create_acl`/`create_vswitch` → `create`, `update_acl`/`update_vswitch` → `update`,
+  `delete_vswitch` → `delete`), so `jq -e '.plan.summary.create == 0 and .plan.summary.update == 0'`
+  no longer passes while a network step is pending. The same is true for raw-OVS and host-route
+  steps (the query must look at the whole summary, not only instance steps).
+  `plan.summary_details.network` carries the network counters separately when you need the old
+  instance-only view.
 * **`plan.checks`** — static routing/topology checks (and, after `apply`, live data-plane assertion
   results). Each entry is `{name, kind, status, message, static, severity?}` where `status` is
   `ok`, `drift`, `warn`, or `skip`. See `ROUTING-SPEC.md` in the repository root (§4 static, §5 live).
@@ -240,6 +437,9 @@ an additional, additive surface in the envelope:
 ```bash
 # Show the network steps a fleet needs:
 lxm plan config/ --format json | jq '.plan.network_steps[] | [.kind, .name]'
+
+# Show the per-plane counts behind the folded summary:
+lxm plan config/ --format json | jq '.plan.summary_details'
 
 # Fail a pipeline when a static topology check reports drift:
 lxm plan config/ --format json | jq -e '[.plan.checks[]? | select(.status == "drift")] | length == 0'
@@ -316,7 +516,7 @@ A socket field change appears as an ordinary field diff, and `lxm diff` renders 
 
 ```text
 $ lxm diff --provider lxd sockets-demo-changed.yaml sockets-demo
-Diff for container sockets-demo (action: update, changed: true):
+Diff for instance sockets-demo (action: update, changed: true):
   - sockets[broker].mode: old=0600 -> new=0660
 ```
 

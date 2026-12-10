@@ -64,6 +64,9 @@ All core LXM features must be validated across the supported hypervisors and con
 | **Provider-Local Images (`local:`)** | Supported (unit + fake store) | Supported (unit + fake store) | N/A | `lxm image list|import`; no-fetch plan/create |
 | **Raw OVS Provider (`ovs:`)** | Supported (host OVS, CLI transport) | Supported | N/A | No live OVS in this environment; add `test-ovs-e2e.sh` |
 | **Routing Assertions (`routing:`/`assertions:`)** | Supported (unit + live ping/path-MTU) | Supported | N/A | FRR fabric gate pending; static rules and payload probes exercised |
+| **Recipe provisioning (`recipes:`, digest state, drift visibility)** | Supported (fake-driver unit + CLI tests; live gate pending) | Supported (same) | N/A | Pillar 1 scenarios 5–8; `internal/plan/recipes_test.go`, `internal/apply/recipes_test.go`, `internal/recipe/recipe_test.go`, `cmd/lxm/recipes_test.go` |
+| **Readiness gates (`wait:`, VM boot completion, exec fallback)** | Supported (scripted fake-driver units) | Supported (same) | N/A | Pillar 1 scenario 8; `internal/apply/readiness_test.go`, `cmd/lxm/recipes_test.go` (`TestRun_WaitExecFailClosed`) |
+| **Host routes & member-homed L3 routing (`host_routes:`, `hosts:`, `vswitches[].member`, issues #45/#46)** | Supported (unit + command-level; real-kernel netns E2E) | Supported (same) | N/A | `make -C simulation test-host-routes` (manual, root); `internal/routes/*_test.go`, `internal/config/{hosts,host_routes}_test.go`, `cmd/lxm/{host_routes_integration,member_segments}_test.go`, `internal/apply/route_phase_test.go`; live multi-host cluster gate pending (Pillar 10) |
 
 > **Per-provider OVN note**: OVN e2e coverage is only meaningful when the gate (`test-ovn-e2e.sh`)
 > has passed live against **each** daemon. A single run against whichever CLI happens to be present
@@ -89,11 +92,14 @@ gate has passed live against **each** supported provider it touches.
 | Declarative deletion & `--prune` | `internal/plan`, `internal/apply` | **(gap — no E2E gate yet)** | — | Pillar 1 §3 scenario 4 |
 | Cloud images (`image_remotes`) | `internal/config/image.go` | **(gap — no E2E gate yet)** | — | — |
 | Clustered network staging (`vswitches:` on a cluster, issues #20/#23) | `internal/provider/{incus,lxd}` (mock enforces the member-specific rejection), `internal/plan`, `cmd/lxm` | `simulation/incus` cluster placement gate + a staged-create scenario (pending: no live cluster in this environment) | Incus/LXD cluster | §4 Step 3 |
-| Provider-local images & airgapped (`image: local:`, `lxm image list|import`, issues #21/#34) | `internal/config/image.go`, `internal/plan`, `cmd/lxm/image.go` | **(gap — needs a live provider store; import/list unit tests with the fake driver cover the logic)** | LXD; Incus | New |
+| Provider-local images & airgapped (`image: local:`, `lxm image list\|import`, issues #21/#34) | `internal/config/image.go`, `internal/plan`, `cmd/lxm/image.go` | **(gap — needs a live provider store; import/list unit tests with the fake driver cover the logic)** | LXD; Incus | New |
 | Adoption ergonomics (omitted `user:`, unmanaged-subnet adoption, derived image identity, issue #33) | `internal/config`, `internal/plan`, `internal/fleet` | `internal/fleet` + live `lxm list`/`lxm plan` comparison against a hand-created container (LXD verified during development; add to `test-lxd-e2e.sh`) | LXD; Incus | §4 Step 2 |
 | Post-create failure semantics (issue #34) | `internal/apply` | Fake-driver unit tests (exec-not-found soft skip; created-and-managed message); live-image case covered by the non-cloud-init scenario | LXD; Incus | Pillar 1 |
 | Routing & data-plane assertions (`routing:`, `assertions:`, `lxm verify`, issues #27–#32) | `internal/assert` (static rules + FRR JSON fixtures), `cmd/lxm` (plan/apply/verify integration), `internal/config` | **(gap — needs a live FRR fabric for the BGP probes; payload/reachability probes were exercised on a real LXD container)** | FRR inside LXD/Incus containers | New |
 | Raw Open vSwitch provider (`ovs:`, issue #26) | `internal/ovs` (runner/canonicalisation/reconciler/status; 82% coverage), `cmd/lxm` (plan/apply/doctor/ovs) | **(gap — no OVS daemon in this environment; add a `test-ovs-e2e.sh` on a node with `openvswitch-switch`)** | Hosts running OVS | New |
+| Fleet host routes & member-homed segment routing (`hosts:`, `host_routes:`, `vswitches[].member`/`via`, issues #45/#46) | `internal/routes` (parser/drift table/executor/resolve incl. IPv6, metric pin, override add-first + rollback, exact deletion, verification), `internal/config` (`hosts`, `host_routes`, vswitch member/via, union/CUE/migrator), `internal/hostexec` (shared transport), `internal/plan` + `internal/apply` (route steps, summary folding, Phase 1.5 ordering, abort/dry-run), `cmd/lxm` (plan/apply text+JSON, exit 3/4, bounded scope, re-home guard, derived routes, placement warnings) | **`make -C simulation test-host-routes`** (`simulation/scripts/test-host-routes-e2e.sh`; root + netns + reachable provider; stages: create/converge, IPv6, update, foreign conflict, override, override+metric, failed add, removal, plane-only cleanup, unrelated-host scope, permission hint, ssh transport) — **Tier-2 manual gate**; live multi-host cluster run for derived `member:` routes pending | Any Linux host with iproute2/`ip -j`; provider daemon for apply's instance phases | §4 Step 2 (host) + Pillar 10 |
+| Recipe provisioning, drift visibility & state migration (`recipes:`, issues #47/#48) | `internal/plan` (`recipes_test.go`: create/unchanged/new/changed/run_as/reorder/recreate/removal/collision/missing file), `internal/apply` (`recipes_test.go`: per-recipe skip, force, recreate, order, stopped instance, failure persistence; `readiness_test.go`), `internal/recipe` (digest v2 coverage + legacy tolerance), `cmd/lxm` (`recipes_test.go`, `output_test.go`: plan/apply/diff text + JSON) | **live Pillar 1 scenarios 5–8 (fake-driver today; add to `test-lxd-e2e.sh` for the LXD host gate)** | LXD; Incus | §4 Step 2 + Pillar 1 |
+| Docs examples & CLI conformance (user-guide gates) | — (offline static gate) | `.github/workflows/docs.yml`: `lxm <cmd> --help` Usage-line conformance for every non-interactive command, `docs/examples/` + every per-tutorial subdirectory compile with zero `CONFIG_WARN`, `plan` on `dev-station.yaml`/`sockets-demo.yaml`, `doctor --skip-remote docs/examples/`, `mkdocs build --strict`, markdown-link-check | Any | `.github/workflows/docs.yml` (runs on `docs/**`/`mkdocs.yml` changes) |
 
 **Coverage rule.**
 - *Major feature* (new provider backend, new network type, new resource lifecycle) ⇒ a dedicated
@@ -147,6 +153,68 @@ sequenceDiagram
    - Delete instance from manifest.
    - Run `lxm apply --prune .`.
    - Assert orphaned instances are cleanly stopped and deleted.
+5. **Recipe drift visibility & state (issues #47/#48)**:
+   - Add `recipes:` to an already-converged instance; `lxm plan` must print
+     `Recipes: N to run, 0 unchanged` plus one `run_recipe ... (new)` line per recipe while the
+     instance line stays `noop`; `lxm apply` runs them and reports `; N recipe(s) run`.
+   - Re-plan: `Recipes: 0 to run, N unchanged`; apply executes **zero** recipes.
+   - Edit one script: plan shows `run_recipe <name> on <instance> (changed <old8>→<new8>)`; apply
+     re-runs **only that recipe** (per-recipe skip), not the whole instance's recipe set.
+   - Add a recipe to the middle of the list: plan shows `run_recipe <new> ... (new)` for **only**
+     the added recipe; apply runs only it and re-runs no survivor.
+   - Change the group list order (a relative-order change of the recipes present in both the stored
+     and declared order): plan shows `reorder_recipes <recipe> on <instance> (order)` per recipe;
+     apply re-runs every declared recipe in the new declared order. A pure add/remove is **not**
+     reorder drift.
+   - Remove a recipe from the manifest: plan shows `forget_recipe ... (removed)` and apply deletes
+     the stale `user.lxm.recipe.*.hash` key without executing anything and without re-running the
+     survivors.
+   - Legacy-digest migration: seed a live instance with a matching pre-v2 bare 64-hex digest;
+     plan/apply report the recipe unchanged, apply upgrades the value to `v2:<hex>` **without**
+     running it (no mass re-run on upgrade).
+   - `lxm plan --force` previews the forced re-run (`reason: force`) and `lxm apply --force` runs
+     every declared recipe; a recreate with preserved digests re-runs all recipes **without**
+     `--force` (the rebuild preserves `user.*`).
+6. **Recipe failure semantics**:
+   - Make the second of two recipes fail; assert exit 6, the post-mutation annotation ("instance
+     ... was created/updated ... re-running apply is safe"), the first recipe's digest persisted,
+     the failed recipe's selected-but-uncompleted digest **cleared** (not left matching), and the
+     next apply — without `--force` — reports `run_recipe ... (new)` for the failed recipe only and
+     runs only it.
+   - Interrupt an apply mid-recipe: the interrupted recipe's digest is cleared using a short
+     detached-context write, so the next plan retries it instead of claiming convergence.
+   - Fail a recipe during a `recreate`: the rebuild preserves `user.*`, so the failed recipe's old
+     matching digest must be cleared; the next apply retries only that recipe.
+7. **Stopped-instance recipe skip**:
+   - Declare `state: stopped` with a new recipe; apply must skip execution with the warning
+     `<container|virtual machine> "<name>" is not running; skipping N recipe(s)`, **not** reconcile
+     the order key (a pending reorder must retry after start), and leave the digest absent so a
+     later start+apply runs it.
+   - Reorder recipes on a stopped instance, then start it and apply: the reorder is retried (the
+     order key was not written while the guest was stopped) and every recipe runs in the new order.
+   - A stopped **recreate** is the exception: the rebuild replaced the root filesystem, so the
+     skipped recipes' digests are cleared and they run after a later start.
+8. **Readiness fallback & fail-closed `wait.exec`**:
+   - On an image without cloud-init: apply warns `cloud-init not installed on <type> "<name>";
+     falling back to exec readiness`, then `waiting for exec on "<name>" (no cloud-init)`, and
+     succeeds when the exec probe succeeds (issue #34 preservation: a missing cloud-init alone must
+     not fail a successful create).
+   - On an image without cloud-init and no explicit `wait.network`/`wait.exec`: the implicit
+     `wait.network: 60s` gate is skipped and apply warns
+     `no readiness gate available on <type> "<name>" (no cloud-init; declare wait.exec to fail closed)`.
+   - On an image without cloud-init but with an **explicit** `wait.network` (or `wait.exec`):
+     the network gate stays active and can fail with exit 7 as declared.
+   - Network gate with a missing `hostname` binary (exit 127 **or** the daemon's
+     `executable file not found` exec error): warns `hostname not installed on <type> "<name>"
+     (skipping network wait)` and skips the gate instead of polling to the timeout.
+   - With `wait.exec` + `required: true` and an exec probe that never succeeds: exit 7 with
+     `exec readiness probe timed out after ...`; with `required: false` the same case warns only.
+   - A cloud-init **exec error** (the daemon could not run the probe, not a missing binary) is
+     `PROVIDER_ERROR`/exit 4 for both `required: true` and `required: false` — `required` governs
+     gate timeouts, not provider exec failures.
+   - VM boot gate: scripted `systemctl is-system-running` returning exit 1 / `starting` is **not**
+     ready; `running`/`degraded` is; a required agent timeout exits 7 and the message says
+     `virtual machine`.
 
 ---
 
@@ -334,6 +402,67 @@ exit 3, warning propagation).
 5. **Surfaces**: `lxm plan` prints `OVS: N step(s)` and serialises `plan.ovs_steps[]`; warnings reach the plan warning surface; `lxm apply` runs the steps before the network/instance phases and records `ovs_results[]`; `lxm ovs plan|status` are read-only; `lxm doctor` reports host capability/ownership when the target dir declares `ovs:`.
 6. **Operator diagnostics (PR-review F1/F2/F4)**: a `Permission denied` database-socket failure adds the privilege/socket/transport hint; a missing `ovs-vsctl` explains the local-host default and how to declare `bridges[].member`; `lxm ovs plan --hosts NAME=TARGET` overrides a declared host for one run and malformed overrides exit 2.
 
+### Pillar 10: Fleet Host Routes & Member-Homed Segments (`host_routes:`, `hosts:`, `vswitches[].member`; issues #45/#46)
+
+Validates the fleet host-route plane and the routing half of member-homed segments. The full
+feature contract is [`ROUTES-SPEC.md`](ROUTES-SPEC.md); the network object is NETWORK-SPEC §8.7.
+Unit/command-level coverage lives in `internal/routes` (observation parser, drift table, executor,
+resolver, error hints), `internal/config` (`hosts`/`host_routes`/vswitch member+via, union, CUE,
+migrator), `internal/plan`/`internal/apply` (route steps, summary folding, Phase-1.5 ordering,
+abort and dry-run), `cmd/lxm` (plan/apply text+JSON, derived routes, re-home guard, placement
+warnings) and `internal/hostexec` (shared transport).
+
+#### Test Scenarios:
+1. **Create/update/delete & idempotency**: apply installs a `proto 88` route; re-plan converges;
+   changing `via` plans `update_route`; removing the last declaration plans `delete_route`; only
+   lxm-tagged routes are mutated and unrelated routes are untouched.
+2. **IPv6 & metrics**: an IPv6 destination applies and converges despite the kernel's `metric
+   1024` default; a pinned nonzero IPv6 metric converges; `metric: 0` on IPv6 is rejected at
+   config load (exit 3). IPv4 override with a pinned metric must remove the connected route
+   (FIB-key change), not leave it winning.
+3. **Foreign routes & override**: a foreign route with different intent is exit 3 without
+   `override: true`; with it, the exact foreign/connected route is replaced and post-apply
+   verification fails (exit 4) if a foreign route survives. A foreign route with identical intent
+   is an observation, never adopted.
+4. **Override safety/rollback**: an override whose add fails (unreachable gateway) leaves the
+   connected route intact (add-first); a pinned-metric collision exact-deletes with rollback; a
+   verification failure rolls back executed actions and reports `route_results[].ok=false` with the
+   error (and any rollback failure) on the result and the apply error.
+5. **Removal/cleanup scope**: `entries: []` with an explicit `members:` scope deletes orphaned
+   managed routes; the home member of each declared member-homed vswitch is part of the
+   observation scope (so re-home is detectable and another segment's home host is cleaned);
+   unrelated `hosts:`/`ovs.hosts:` keys and unrelated cluster members are never contacted and can
+   never lose routes; deleting the whole block unmanages and leaves routes.
+6. **Derived member-homed routing (#45)**: a `vswitches[].member` segment derives one override
+   route per other cluster member via the home underlay (URL, explicit ssh target, or `via:`);
+   explicit `host_routes` entries win with a warning; a single-member cluster derives nothing; a
+   non-clustered provider / OVN segment / unknown member / unresolvable underlay exits 3; an
+   unreadable cluster state during an online plan/apply exits 4; re-homing a segment fails the plan
+   with remediation instead of looping traffic.
+7. **Placement warnings**: a live instance NIC (`network:`/`parent:`, profile-expanded devices) on
+   a non-home member, and a leaf manifest `target:` on a non-home member before creation, warn;
+   never an error (placement is a provider scheduling property).
+8. **Forwarding advisories**: `net.ipv4.ip_forward=0` (and IPv6 `conf/all/forwarding` for v6 route
+   work) warns on affected members including the home member of a homed segment; an unreadable
+   `/proc` warns instead of failing; the exit code is unchanged.
+9. **Transport & exit codes**: `hosts:`/`ovs.hosts` merged-view conflicts are exit 3; an
+   unresolvable member is exit 3; a transport/`ip` failure is exit 4 with the permission / missing
+   iproute2 / old-`ip -j` / ssh auth-vs-connection hint; `--target` does not filter route members;
+   the interactive destructive gate counts `delete_route` steps and a declined prompt preserves the
+   routes.
+
+#### Manual real-kernel gate
+
+`sudo make -C simulation test-host-routes` runs `simulation/scripts/test-host-routes-e2e.sh`:
+root, iproute2 6.x, a reachable LXD/Incus daemon for apply's instance phases, and a built lxm
+binary. The local-transport stages run inside a dedicated network namespace (create/converge,
+IPv6, update, foreign conflict, override, override+metric, failed add, removal, plane-only
+cleanup, bounded scope, permission hint); the ssh stage runs in the host namespace and is skipped
+gracefully when no BatchMode ssh to localhost is usable. This is a **manual Tier-2 pre-release
+gate**, not a CI workflow. Live multi-host verification of derived `member:` routes is still
+pending (no privileged multi-host cluster in CI) and must be run on the lab cluster before the
+member-homed feature is claimed live-verified.
+
 ---
 
 ## 4. Pre-Release Test Execution Procedures
@@ -358,6 +487,44 @@ golangci-lint run ./...
 go build -o bin/lxm ./cmd/lxm
 ```
 
+**Docs examples & CLI-reference gate** (mirrors `.github/workflows/docs.yml`; run whenever a change
+touches user-visible strings, flags, or `docs/**`):
+
+```bash
+# 1. Every documented command Usage line must match the binary byte-for-byte
+doc=docs/reference/cli.md
+for cmd in apply plan diff list status init run script snapshot rollback shell include compile doctor completion; do
+  usage="$(./bin/lxm "$cmd" --help 2>&1 | sed -n '/^Usage:/{n;p;}')"
+  grep -qF -- "$usage" "$doc" || { echo "MISSING usage: $cmd -> $usage"; exit 1; }
+done
+grep -qF -- "  lxm ssh <name> [ssh_args...]" "$doc"
+
+# 2. Every example manifest directory compiles with zero CONFIG_WARN
+targets=(docs/examples/)
+for d in docs/examples/*/; do
+  grep -lE '^name:|^schema:|^base:|^image:' "$d"*.yaml "$d"*.yml >/dev/null 2>&1 && targets+=("$d")
+done
+for target in "${targets[@]}"; do
+  out="$(./bin/lxm compile "$target" 2>&1)" || { echo "$out"; exit 1; }
+  echo "$out" | grep -q CONFIG_WARN && { echo "warnings in $target"; exit 1; }
+done
+
+# 3. Offline plan gates and doctor smoke
+mkdir -p /tmp/projects && ./bin/lxm plan docs/examples/dev-station.yaml
+./bin/lxm plan docs/examples/sockets-demo.yaml
+./bin/lxm doctor --skip-remote docs/examples/
+
+# 4. Site build (strict) when MkDocs is available
+mkdocs build --strict
+```
+
+> **Root specs are not built by MkDocs.** `.github/workflows/docs.yml` only triggers on
+> `docs/**`/`mkdocs.yml` changes, so a change confined to root specs (`ROUTES-SPEC.md`,
+> `SPEC_MANIFEST.md`, …) does not run the site gate. When a spec edit adds or renumbers a section
+> that another spec or `docs/**` references as `§N`, verify every added cross-reference by grepping
+> the target file for the heading (there is no automated anchor checker today), and run the docs
+> gate locally if the change also touches `docs/**`.
+
 ---
 
 ### Step 2: Canonical LXD Live Verification (Host)
@@ -376,6 +543,10 @@ PROVIDER_CLI=lxc ./simulation/scripts/test-ovn-e2e.sh
 
 # 4. Execute automated Unix-socket proxy E2E test (bind=instance, bind=host, DAC, isolation, cleanup)
 PROVIDER_CLI=lxc ./simulation/scripts/test-sockets-e2e.sh
+
+# 5. Execute the fleet host-route E2E gate (root + network namespace; Tier-2 manual gate).
+#    Needs a reachable provider for apply's instance phases; the ssh stage skips without sshd/key.
+sudo LXM_BIN="$PWD/bin/lxm" make -C simulation test-host-routes
 ```
 
 > OVN on LXD requires the daemon to expose the `network_ovn` + `network_acl` extensions (the script
@@ -495,6 +666,11 @@ PROVIDER_CLI=incus ./simulation/scripts/test-sockets-e2e.sh
 
 # 7. Verify in-guest script execution, snapshots, and idempotency
 lxc exec lxm-incus-lab -- su - lxm -c 'lxm plan /opt/lxm-src/simulation/incus/vm/lab/single-node'
+
+# 8. Member-homed segment routing (#45) on the multi-node lab cluster — apply a
+#    vswitches[].member fleet (with hosts: transports) and verify the derived
+#    override routes on the other member(s), plan convergence, and the re-home
+#    rejection. Manual: no privileged multi-host cluster in CI.
 ```
 
 ---

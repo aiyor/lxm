@@ -2,9 +2,12 @@ package remote_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/pem"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -116,5 +119,59 @@ func TestResolveDriver_ServerCertificateAndFingerprintValidation(t *testing.T) {
 	_, err = remote.ResolveDriver(optsInsecureFP)
 	if err == nil || !strings.Contains(err.Error(), "contradictory configuration") {
 		t.Fatalf("expected error rejecting insecure: true with server_fingerprint, got: %v", err)
+	}
+}
+
+// TestResolveDriver_UnixRemoteIsLocalEndpoint proves a named remotes.yaml entry
+// with a UNIX-socket address is constructed as a host-local unix driver, so
+// IsLocalEndpoint is true and host-executing features resolve the local member
+// instead of refusing it as a remote endpoint (R2-P2-2).
+func TestResolveDriver_UnixRemoteIsLocalEndpoint(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("LXM_CONFIG_DIR", tmpDir)
+	socket := filepath.Join(tmpDir, "incus.socket")
+
+	var listenConfig net.ListenConfig
+	listener, err := listenConfig.Listen(context.Background(), "unix", socket)
+	if err != nil {
+		t.Fatalf("listening on unix socket: %v", err)
+	}
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/1.0" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"type":"sync","status":"Success","status_code":200,"metadata":{"environment":{"server_name":"unixbox"}}}`))
+	})}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+
+	driver, err := remote.ResolveDriver(remote.ResolveOptions{
+		RemoteName: "unixnode",
+		ManifestRemotes: map[string]remote.RemoteEntry{
+			"unixnode": {
+				Address:  "unix://" + socket,
+				Provider: provider.ProviderTypeIncus,
+				Protocol: "unix",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ResolveDriver: %v", err)
+	}
+	if driver == nil || !driver.IsLocalEndpoint() {
+		t.Fatalf("a unix:// remote must be a local endpoint, got %+v", driver)
+	}
+	if driver.TargetNode() != "" {
+		t.Errorf("TargetNode = %q, want empty", driver.TargetNode())
+	}
+	name, err := driver.LocalMemberName(t.Context())
+	if err != nil {
+		t.Fatalf("LocalMemberName: %v", err)
+	}
+	if name != "" {
+		// Not clustered in this mock: an empty ServerName is expected.
+		t.Logf("LocalMemberName = %q", name)
 	}
 }

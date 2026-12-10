@@ -61,7 +61,7 @@ LXD requires every `type: nic` device to declare a `nictype`; lxm sets `bridged`
 
 ```text
 $ lxm apply config/dev.yaml
-Applied 1 step(s) across 1 container(s)
+Applied 1 change(s) across 1 instance(s); 0 unchanged
 ```
 
 The container is created with `eth0` attached to `lxdbr0` at the static address. Confirm the device on the container:
@@ -81,8 +81,8 @@ and the assigned address:
 
 ```text
 $ lxm list --name web-01
-NAME    STATUS   MANAGED  GROUPS  IMAGE   IP
-web-01  Running  true     web     ubuntu  10.171.13.120
+NAME    TYPE       STATUS   MANAGED  GROUPS  IMAGE   IP             PORTS  SOCKETS
+web-01  container  Running  true     web     ubuntu  10.171.13.120  -      -
 ```
 
 ## When things go wrong
@@ -272,6 +272,55 @@ network_policy:
 with `internet: true`. Entries outside the defaults are the ones that matter: a
 `192.168.77.0/24` declaration adds nothing, because the default `192.168.0.0/16` already covers it.
 
+### Per-node L3 segments (`member`)
+
+Incus/LXD has no member-local managed network: creating a network instantiates it on **every**
+cluster member, and a "pending" definition cannot be attached to an instance. A bridge vswitch
+therefore has a synthetic (unreachable) address on every non-home member, and remote members
+black-hole the segment's subnet.
+
+To home a subnet on one cluster member, declare `member:` on the bridge vswitch. lxm then derives
+managed override routes for the subnet on every **other** cluster member, via the home member's
+underlay address — the declarative form of the manual `ip route replace` fix:
+
+```yaml
+# _base.yaml
+hosts:
+  lab: local
+  node2: ssh://root@10.30.1.107
+
+vswitches:
+  - name: l3-lab
+    ipv4: 10.99.11.1/24
+    member: lab
+  - name: l3-node2
+    ipv4: 10.99.12.1/24
+    member: node2
+    via: 10.30.1.107       # optional underlay next hop for the derived routes
+```
+
+The home member keeps its connected route; every other member gets a `proto`-tagged override. The
+derived steps appear in `lxm plan` as ordinary host-route steps marked
+`(derived from vswitch:<name>)`, and are removed when the vswitch declaration is removed (while the
+route plane stays enabled). The full task guide — privilege, verification, conflicts and cleanup —
+is [Managing host routes and member-homed L3 segments](manage-host-routes.md).
+
+!!! note
+
+    The segment is routed to its home member, but every member still holds the bridge and its
+    address (the Incus contract). **Place instances that attach to a member-homed segment on its
+    home member** (`target: <member>` on the manifest); an instance elsewhere cannot use the
+    segment. `plan` warns when a live instance or a manifest `target:` disagrees with the home.
+
+!!! note
+
+    **Re-homing an existing segment is not applied live.** Moving `member:` destroys/replaces the
+    override on the new home, and the connected route the previous override removed is not restored
+    by the kernel. lxm fails such a plan with exit `3` and remediation instructions (re-create the
+    Incus network on the new home, or remove the stale override manually, then apply). Forwarding
+    must also be enabled on every member that forwards the segment (`net.ipv4.ip_forward=1`); lxm
+    warns when it is off but never changes sysctls.
+
 ### Caveats
 
 * **`nat: false` with `internet: true` drops egress.** If a grouped virtual switch disables NAT (`nat: false`) while keeping internet access (`internet: true`), `lxm plan` emits a warning: instances will send egress traffic without source NAT, and packets with RFC1918 source IPs will be dropped upstream by the host or router firewall.
@@ -294,6 +343,7 @@ with `internet: true`. Entries outside the defaults are the ones that matter: a
 * [Mounting Host Directories](mount-host-dirs.md) — combine mounts with networking.
 * [Cloud-Init Bootstrapping](cloud-init-bootstrapping.md) — network configuration via cloud-init.
 * [Publishing Ports](publish-ports.md) — expose services running inside a container or VM on host ports.
+* [Managing host routes](manage-host-routes.md) — cross-host L3 segments and explicit host routes.
 * [Manifest Reference](../reference/manifest.md#networks) — the networks field reference.
 * [Conntrack lifecycle](../reference/conntrack-lifecycle.md) — what happens when you tighten policy
   with live traffic.

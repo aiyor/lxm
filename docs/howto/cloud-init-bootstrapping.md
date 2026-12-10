@@ -130,16 +130,34 @@ ssh_keys:
 
 ## 6. Gate recipes on cloud-init readiness
 
-Cloud-init runs before your recipes for a reason: recipes assume a bootstrapped system. lxm waits for cloud-init to finish before running recipes, controlled by the manifest `wait` block:
+Cloud-init runs before your recipes for a reason: recipes assume a bootstrapped system. lxm waits
+for cloud-init to finish before running recipes, controlled by the manifest `wait` block. The gates
+run in order: VM agent/boot completion → cloud-init → `wait.exec` → network.
 
 ```yaml
 wait:
   cloud_init: 10m     # default
+  exec: 60s           # optional explicit exec-reachability check
   network: 60s        # default
   required: true      # default: fail-closed
 ```
 
-With `required: true` (the default), a timeout is a hard failure (`exit 7`) and recipes are skipped. See [Provisioning with Recipes](provision-with-recipes.md) for the recipe side.
+With `required: true` (the default), a timeout in an enabled gate is a hard failure (`exit 7`) and
+recipes are skipped.
+
+**Images without cloud-init.** A missing cloud-init binary is not a failure — lxm prints
+`cloud-init not installed on <type> "<name>"; falling back to exec readiness` and continues to the
+remaining gates. Two details matter:
+
+* The **implicit default** `wait.network` gate is suppressed after a missing cloud-init (so an image
+  without cloud-init does not fail an otherwise successful create — the issue #34 contract). The
+  network gate still runs when you explicitly declare `wait.network` or declare `wait.exec`.
+* If cloud-init is missing and neither fallback gate was declared, lxm also warns
+  `no readiness gate available on <type> "<name>" (no cloud-init; declare wait.exec to fail closed)`
+  and proceeds without waiting. Declare `wait.exec` (with `required: true`) to make provisioning
+  fail closed on such an image; a probe that never becomes ready then exits `7`.
+
+See [Provisioning with Recipes](provision-with-recipes.md) for the recipe side.
 
 ## When things go wrong
 
@@ -150,6 +168,8 @@ With `required: true` (the default), a timeout is a hard failure (`exit 7`) and 
 | Container boots without your packages | Fragment/inline merge not as expected | Preview `user.user-data` with `plan --format json` (step 4). |
 | `network-config` has no effect | The container was created by an older binary that did not emit `user.network-config` | Re-apply the manifest so `user.network-config` is sent on the config update, or set it manually with `lxc config set <name> user.network-config '...'`. |
 | `wait` timeout (exit 7) | Cloud-init did not finish in `cloud_init` | Increase `wait.cloud_init` or fix cloud-init errors inside the container. |
+| `cloud-init not installed on …; falling back to exec readiness` (warning) | The image has no cloud-init | Not a failure. Declare `wait.exec` (with `required: true`) if you want an explicit fail-closed readiness gate. |
+| `exec readiness probe timed out after …` (exit 7) | `wait.exec` is declared with `required: true` and the instance never became exec-reachable | Raise `wait.exec`, or fix the guest boot; use `required: false` for a warning instead. |
 
 ## Next steps
 

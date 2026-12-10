@@ -122,12 +122,22 @@ func ovsError(context string, err error) error {
 	return &exitError{code: 4, err: fmt.Errorf("%s: %w", context, err)}
 }
 
-// printOvsSteps renders the planned raw-OVS steps for text plan output.
-func printOvsSteps(w io.Writer, steps []plan.OVSStep) {
+// printOvsSteps renders the planned raw-OVS steps for text plan output. It
+// counts changes separately from steps (observational steps are not changes)
+// and returns the warnings it printed inline so the caller can avoid printing
+// the same warning twice (issue #47 nearby defect N8).
+func printOvsSteps(w io.Writer, steps []plan.OVSStep, quiet bool) []string {
 	if len(steps) == 0 {
-		return
+		return nil
 	}
-	fmt.Fprintf(w, "OVS: %d step(s)\n", len(steps))
+	changes := 0
+	for _, step := range steps {
+		if step.Changed {
+			changes++
+		}
+	}
+	fmt.Fprintf(w, "OVS: %d change(s), %d step(s)\n", changes, len(steps))
+	var printedWarnings []string
 	for _, step := range steps {
 		host := step.Host
 		if host == "" {
@@ -144,10 +154,14 @@ func printOvsSteps(w io.Writer, steps []plan.OVSStep) {
 		for _, d := range step.Diff {
 			fmt.Fprintf(w, "      %s: %v -> %v\n", d.Field, d.Old, d.New)
 		}
-		for _, warn := range step.Warnings {
-			fmt.Fprintf(w, "      warning: %s\n", warn)
+		if !quiet {
+			for _, warn := range step.Warnings {
+				fmt.Fprintf(w, "      warning: %s\n", warn)
+				printedWarnings = append(printedWarnings, warn)
+			}
 		}
 	}
+	return printedWarnings
 }
 
 // ovsConfigFromDir best-effort loads the manifests under targetDir and unions

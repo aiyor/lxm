@@ -90,6 +90,9 @@ func newVerifyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 			if liveRequested {
 				driver, resolveErr := resolveFleetService(getSvc, loaded, opts, remote.ResolveDriver)
 				if resolveErr != nil {
+					if isFleetConflict(resolveErr) {
+						return &exitError{code: 3, err: resolveErr}
+					}
 					if hasExplicitTargeting(opts, loaded) {
 						return &exitError{code: 4, err: fmt.Errorf("resolving provider for live probes: %w", resolveErr)}
 					}

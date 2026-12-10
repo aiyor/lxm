@@ -45,26 +45,31 @@ lxm runs a recipe when its script content changes, and skips it when the stored 
 
 * **Guard one-shot steps.** "Add this line to `.bashrc` if absent", "install this package only if not installed", "create this user if missing" — idempotent forms fail cleanly when run a second time.
 * **Prefer declarative installers.** A script that runs `apt-get install` is mostly idempotent on its own; one that appends to config files needs the guard. Where your tooling offers one (mise, pyenv, uv), use the installer's own "already present" behavior instead of writing your own.
-* **Let the hash work for you.** A script change re-runs that recipe on the next `apply` — that is the mechanism, not a bug. When you want the new version of a script to take effect, commit the change and `apply`; the container converges.
-* **`--force` is the deliberate escape hatch.** It re-runs every recipe regardless of stored hashes, and lxm says so:
+* **Let the hash work for you.** A script change re-runs **that recipe only** on the next `apply` (idempotency is per recipe) — that is the mechanism, not a bug. The recipe's effective `run_as`, `sudo`, `snapshot`, `retries`, and `env` are part of the digest too, so changing them also re-runs it. When you want the new version to take effect, commit the change and `apply`; the instance converges.
+* **Reordering is state; membership is not.** Only a change in the relative order of the declared recipes re-runs every declared recipe in the new order. Adding or removing a recipe does **not** re-run the survivors — adding runs only the new recipe (`new`), removing only forgets the stale key. Don't reorder for cosmetics.
+* **`--force` is the deliberate escape hatch.** It re-runs every recipe regardless of stored hashes, and it is also the flag that permits a snapshot-destroying recreate. lxm says both when they apply:
 
 ```text
 $ lxm apply --force bp-recipe.yaml
 time=2026-08-09T13:52:40.213+10:00 level=INFO msg="Force mode enabled. Will re-run recipes even if hashes match."
-Applied 1 step(s) across 1 container(s)
+Applied 1 change(s) across 1 instance(s); 0 unchanged; 1 recipe(s) run
 ```
 
-Use it when you know the script is safe to re-run, or when the container state is already broken and you want the script to repair it.
+Use it when you know the script is safe to re-run, or when the instance state is already broken and
+you want the script to repair it. Preview exactly what it will do with `lxm plan --force`.
 
 !!! warning
 
     `--force` re-executes every recipe even when its stored hash matches. Provisioning scripts are not always safe to run twice — installers, user creation, and config writes can fail or duplicate state on re-run. Prefer changing the script (which re-runs just that recipe) over forcing everything.
 
-**Every recipe run is snapshot-protected.** Before the first recipe of an apply runs, lxm snapshots the container, and the hash trail shows you what is stored:
+**Every recipe run is snapshot-protected by default.** Before the first recipe that actually runs,
+lxm takes at most one `user.lxm.snap.*` snapshot (unless the recipe metadata sets
+`snapshot: false`), and the hash trail shows you the stored digests:
 
 ```text
 $ lxm status ug5-bp
-Container:     ug5-bp
+Instance:      ug5-bp
+Type:          container
 Status:        Running (Code 103)
 Architecture:  x86_64
 IP Address:    10.171.13.208
@@ -72,7 +77,7 @@ Managed:       true
 Groups:        ug5
 
 Recipe Hash Trail:
-  - hello_sh: 7fa88e111c39acc718c42743e60475b76e2498d9722859a4049a84e57c853a8b
+  - hello_sh: v2:6322fe6f318f5558d5be063fa59c6fb818cb0bc0274a5f674e2607f186fa6361
 
 $ lxm snapshot list ug5-bp
 SNAPSHOT                                  STATEFUL  CREATED
@@ -105,16 +110,19 @@ A workable cadence for a dev fleet:
 
 ## Tune wait policies for slow images
 
-`apply` waits for the container to be ready before it runs recipes — cloud-init first, then the network. The defaults are generous for most images (a plan on a manifest without a `wait:` block shows them):
+`apply` waits for the instance to be ready before it runs recipes — VM boot completion, then
+cloud-init, then an explicit `wait.exec`, then the network gate. The defaults are generous for most
+images (a plan on a manifest without a `wait:` block shows them):
 
 ```text
 $ lxm plan no-wait.yaml --format json | jq '.plan.steps[0].wait_policy'
 {
+  "Agent": "",
   "CloudInit": "10m",
   "Network": "60s",
+  "Exec": "",
   "Poll": "5s",
-  "Required": true,
-  "Presence": {}
+  "Required": true
 }
 ```
 
@@ -129,7 +137,13 @@ wait:
   network: 120s
 ```
 
-The `required` field is the fail-closed switch: with `required: true` (the default) a timed-out wait fails the apply with `exit 7`; with `required: false` the same timeout is a warning and provisioning continues. For an interactive first bring-up, a soft wait plus a manual check is often nicer; for CI, keep it required and let `LXM_WAIT_REQUIRED=true` force fail-closed readiness for a single run without editing manifests (see [Environment Variables](reference/environment-variables.md)).
+The `required` field is the fail-closed switch: with `required: true` (the default) a timed-out wait
+fails the apply with `exit 7`; with `required: false` the same timeout is a warning and provisioning
+continues. For an interactive first bring-up, a soft wait plus a manual check is often nicer; for CI,
+keep it required and let `LXM_WAIT_REQUIRED=true` force fail-closed readiness for a single run
+without editing manifests (see [Environment Variables](reference/environment-variables.md)). If an
+image has no cloud-init, lxm warns and falls through to the other gates instead of failing — declare
+`wait.exec` (with `required: true`) when you want that case to fail closed.
 
 A wait timeout is a signal, not just a failure: the container is taking longer than your policy expects. [Troubleshooting](troubleshooting.md#wait-timeout) walks through what to check when it fires.
 
@@ -166,10 +180,35 @@ Virtual switches (`vswitches:`) and traffic policies (`network_policy:`) give yo
 * **Verify OVN health with doctor:**
   * Run `lxm doctor` before applying OVN manifests to verify that the provider daemon has `network_ovn` enabled and that OVS/OVN database connectivity is healthy.
 
+### Cross-host L3 segments and host routes
+
+When a subnet has to live behind one cluster member, prefer **declarative routing** over hand-typed
+`ip route` commands:
+
+* **Home the segment, then place workloads on it.** Declare `member:` on the bridge vswitch so lxm
+  derives the override routes for every other member, and put instances that attach to that segment
+  on the home member (`target:`). `plan` warns when the placement disagrees with the home.
+* **Use the general `hosts:` registry, not per-feature copies.** Declare each member's transport
+  once (`local` or `ssh://root@…`) in `_base.yaml`; raw OVS (`ovs.hosts:`) falls back to it, and host
+  routes resolve through it.
+* **Give each fleet its own `proto` tag.** Kernel routes have no metadata; the protocol tag is the
+  only ownership marker. Two lxm fleets sharing hosts and a tag will own each other's routes.
+* **Grant `override:` deliberately.** It is the explicit permission to replace a foreign/connected
+  route; without it lxm refuses rather than silently leaving traffic wrong. Review overrides like
+  any other destructive permission.
+* **Keep routes under change control, not just installed once.** Routes are kernel state and do not
+  survive a reboot — re-run `lxm apply` from your convergence automation. To retire routes, keep a
+  cleanup-only `host_routes: {members: [...]}` block so orphan deletion is planned; deleting the
+  whole block disables the plane and leaves routes behind.
+* **Enable forwarding where segments are routed.** `net.ipv4.ip_forward=1` (and IPv6 forwarding for
+  v6 routes) must be on for every forwarding member; lxm warns when it is off but never changes
+  sysctls. Treat that warning as a blocker for routed segments.
+
 ## Next steps
 
 * [Troubleshooting](troubleshooting.md) — exit-code matrix and failure signatures.
 * [Authoring Manifests](howto/author-manifests.md) — the base-manifest mechanics in full.
 * [Configuring Networking](howto/configure-networking.md) — virtual switch and network policy guide.
+* [Managing host routes](howto/manage-host-routes.md) — cross-host L3 segments and host-route ownership.
 * [Provisioning with Recipes](howto/provision-with-recipes.md) — recipe semantics and the `--force` gate.
 * [Pruning Orphans](howto/prune-orphans.md) — the exact scope rules that keep `--prune` safe.

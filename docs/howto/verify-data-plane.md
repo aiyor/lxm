@@ -136,7 +136,7 @@ change the plan or its exit code.
 
 ```text
 $ lxm plan docs/examples/routing/
-Plan: 3 to create, 0 to update, 0 to recreate, 0 to delete, 0 noop across 3 manifest(s)
+Plan: 5 to create, 0 to update, 0 to recreate, 0 to delete, 0 noop across 3 manifest(s)
 Network: 2 step(s)
   create_vswitch transit
   create_vswitch compute
@@ -144,8 +144,9 @@ Checks: 1 static
 WARN [routing] routing/single-reflector: single route reflector rr-01 is a control-plane SPOF for 2 client(s); at 3–4 nodes prefer full-mesh iBGP or eBGP to every border, at larger sizes run at least two reflectors with the same cluster-id
 ```
 
-The excerpt above is real output for the example manifests; a plan on a host that still has
-undeclared networks also prints unrelated "left unmanaged" warnings. The routing checks are the
+The excerpt above is real output for the example manifests; the headline folds the two network
+creates into `to create` (3 instance creates + 2 vswitch creates), and a plan on a host that still
+has undeclared networks also prints unrelated "left unmanaged" warnings. The routing checks are the
 `Checks:` block. A clean fabric prints no `Checks:` block at all.
 
 ### 4. Run the live probes with lxm verify

@@ -60,7 +60,7 @@ type LimitsConfig struct {
 	CPU      CPUCount        `yaml:"cpu,omitempty"`
 	Memory   string          `yaml:"memory,omitempty"`
 	Disk     string          `yaml:"disk,omitempty"`
-	Presence map[string]bool `yaml:"-"`
+	Presence map[string]bool `yaml:"-" json:"-"`
 }
 
 func (l *LimitsConfig) UnmarshalYAML(value *yaml.Node) error {
@@ -80,7 +80,7 @@ type VMConfig struct {
 	BootMode   string          `yaml:"boot_mode,omitempty"`
 	Hugepages  bool            `yaml:"hugepages,omitempty"`
 	RawQEMU    string          `yaml:"raw_qemu,omitempty"`
-	Presence   map[string]bool `yaml:"-"`
+	Presence   map[string]bool `yaml:"-" json:"-"`
 }
 
 func (v *VMConfig) UnmarshalYAML(value *yaml.Node) error {
@@ -99,9 +99,10 @@ type WaitConfig struct {
 	Agent     string          `yaml:"agent,omitempty"`
 	CloudInit string          `yaml:"cloud_init,omitempty"`
 	Network   string          `yaml:"network,omitempty"`
+	Exec      string          `yaml:"exec,omitempty"`
 	Poll      string          `yaml:"poll,omitempty"`
 	Required  bool            `yaml:"required,omitempty"`
-	Presence  map[string]bool `yaml:"-"`
+	Presence  map[string]bool `yaml:"-" json:"-"`
 }
 
 // DefaultWaitConfig returns standard default wait policy deadlines.
@@ -148,6 +149,9 @@ func (w *WaitConfig) UnmarshalYAML(value *yaml.Node) error {
 		}
 		if w.Presence["network"] {
 			w.Network = rw.Network
+		}
+		if w.Presence["exec"] {
+			w.Exec = rw.Exec
 		}
 		if w.Presence["poll"] {
 			w.Poll = rw.Poll
@@ -217,9 +221,11 @@ type Config struct {
 	Sockets          []SocketConfig          `yaml:"sockets,omitempty"`
 	VSwitches        []VSwitchConfig         `yaml:"vswitches,omitempty"`
 	NetworkPolicy    *NetworkPolicy          `yaml:"network_policy,omitempty"`
-	Ovs              *OvsConfig              `yaml:"ovs,omitempty"`        // raw OVS state owned by lxm (OVS-SPEC)
-	Routing          *RoutingConfig          `yaml:"routing,omitempty"`    // routing intent (ROUTING-SPEC)
-	Assertions       []AssertionConfig       `yaml:"assertions,omitempty"` // data-plane assertions (ROUTING-SPEC)
+	Ovs              *OvsConfig              `yaml:"ovs,omitempty"`         // raw OVS state owned by lxm (OVS-SPEC)
+	Hosts            map[string]string       `yaml:"hosts,omitempty"`       // fleet host transport registry (ROUTES-SPEC)
+	HostRoutes       *HostRoutesConfig       `yaml:"host_routes,omitempty"` // kernel host routes owned by lxm (ROUTES-SPEC)
+	Routing          *RoutingConfig          `yaml:"routing,omitempty"`     // routing intent (ROUTING-SPEC)
+	Assertions       []AssertionConfig       `yaml:"assertions,omitempty"`  // data-plane assertions (ROUTING-SPEC)
 	ImageRemotes     map[string]string       `yaml:"image_remotes,omitempty"`
 	CloudInitInclude []string                `yaml:"cloud-init-include,omitempty"`
 	CloudInit        string                  `yaml:"cloud-init,omitempty"`
@@ -460,6 +466,18 @@ type VSwitchConfig struct {
 	MTU        int               `yaml:"mtu,omitempty"`         // Maps to bridge.mtu on OVN
 	Config     map[string]string `yaml:"config,omitempty"`      // Backend passthrough options
 	HostAccess bool              `yaml:"host_access,omitempty"` // ingress allow from the vswitch gateway
+	// Member homes a segment on one cluster member (issue #45). Incus/LXD
+	// cannot create a member-local managed network (a --target create only
+	// stages a pending, unusable definition), so lxm keeps the network
+	// cluster-wide and installs managed override routes on every *other*
+	// member pointing the subnet at this member (NETWORK-SPEC §8.7,
+	// ROUTES-SPEC §6).
+	Member string `yaml:"member,omitempty"`
+	// Via optionally pins the IPv4 underlay address other members use as the
+	// next hop for this segment's derived routes. It overrides the address
+	// derived from hosts: or the cluster member URL, which is useful when the
+	// home member is local or its API URL is not the routing underlay.
+	Via string `yaml:"via,omitempty"`
 }
 
 func (v *VSwitchConfig) EffectiveType() string {
@@ -538,11 +556,16 @@ func (rs *Recipes) UnmarshalYAML(value *yaml.Node) error {
 			rg = RecipeGroup{RunAs: "root", Scripts: []string{elem.Value}}
 		case yaml.MappingNode:
 			runAs := "root"
+			rerun := ""
 			var scripts, rootScripts []string
 			for i := 0; i+1 < len(elem.Content); i += 2 {
 				switch elem.Content[i].Value {
 				case "run_as", "run-as":
 					if err := elem.Content[i+1].Decode(&runAs); err != nil {
+						return err
+					}
+				case "rerun":
+					if err := elem.Content[i+1].Decode(&rerun); err != nil {
 						return err
 					}
 				case "scripts":
@@ -555,7 +578,10 @@ func (rs *Recipes) UnmarshalYAML(value *yaml.Node) error {
 					}
 				}
 			}
-			rg = RecipeGroup{RunAs: runAs, Scripts: filterRunnableScriptList(append(scripts, rootScripts...))}
+			if !validRecipeRerun(rerun) {
+				return fmt.Errorf("recipe group rerun %q: expected %q or %q", rerun, RecipeRerunOnChange, RecipeRerunAlways)
+			}
+			rg = RecipeGroup{RunAs: runAs, Scripts: filterRunnableScriptList(append(scripts, rootScripts...)), Rerun: rerun}
 			if !hasRunnableScript(rg.Scripts) {
 				continue // empty/comment-only group: pruned like Transform 8
 			}
@@ -566,6 +592,24 @@ func (rs *Recipes) UnmarshalYAML(value *yaml.Node) error {
 	}
 	*rs = out
 	return nil
+}
+
+// Recipe rerun policies. The empty string means "unset" and behaves like
+// on_change; canonicalising an unset policy is the responsibility of the
+// config author (the resolved schema keeps it optional for byte-compatible
+// compile output).
+const (
+	RecipeRerunOnChange = "on_change"
+	RecipeRerunAlways   = "always"
+)
+
+// validRecipeRerun reports whether value is an accepted rerun policy.
+func validRecipeRerun(value string) bool {
+	switch value {
+	case "", RecipeRerunOnChange, RecipeRerunAlways:
+		return true
+	}
+	return false
 }
 
 func hasRunnableScript(scripts []string) bool {
@@ -594,6 +638,16 @@ func filterRunnableScriptList(scripts []string) []string {
 type RecipeGroup struct {
 	RunAs   string   `yaml:"run_as"`
 	Scripts []string `yaml:"scripts"`
+	// Rerun is the rerun policy for this group: "" (unset = on_change),
+	// "on_change", or "always" (the explicit opt-out of digest idempotency for
+	// genuinely imperative scripts).
+	Rerun string `yaml:"rerun,omitempty"`
+}
+
+// RerunAlways reports whether the group opts out of change detection and
+// re-runs on every apply.
+func (rg RecipeGroup) RerunAlways() bool {
+	return rg.Rerun == RecipeRerunAlways
 }
 
 // RecipeHashKey returns a path-qualified key for recipe idempotency tracking.
@@ -642,7 +696,7 @@ func (conf *Config) Validate(configBaseDir string) error {
 
 	if conf.Status == "present" && conf.Image == "" {
 		if conf.declaresFleetScopedState() {
-			return fmt.Errorf("image must be specified when status is 'present': this manifest declares fleet-scoped state (vswitches/network_policy/ovs/assertions) but no image — did you mean to mark it 'base: true' and include it from an instance manifest?")
+			return fmt.Errorf("image must be specified when status is 'present': this manifest declares fleet-scoped state (vswitches/network_policy/ovs/hosts/host_routes/assertions) but no image — did you mean to mark it 'base: true' and include it from an instance manifest?")
 		}
 		return fmt.Errorf("image must be specified when status is 'present'")
 	}
@@ -662,6 +716,7 @@ func (conf *Config) declaresFleetScopedState() bool {
 		return false
 	}
 	return len(conf.VSwitches) > 0 || conf.NetworkPolicy != nil || conf.Ovs != nil ||
+		len(conf.Hosts) > 0 || conf.HostRoutes != nil ||
 		len(conf.Assertions) > 0 || conf.Routing != nil
 }
 
@@ -688,7 +743,7 @@ func (conf *Config) validateCommon(configBaseDir string) error {
 
 		cleanPath := filepath.Clean(m.Path)
 		if cleanPath == "/" || cleanPath == "/proc" || cleanPath == "/sys" || cleanPath == "/dev" {
-			return fmt.Errorf("mount %d: invalid container destination path %q", i, m.Path)
+			return fmt.Errorf("mount %d: invalid instance destination path %q", i, m.Path)
 		}
 
 		if _, err := os.Stat(m.Source); err != nil {
@@ -698,7 +753,7 @@ func (conf *Config) validateCommon(configBaseDir string) error {
 			return fmt.Errorf("mount %d: source path %q must be absolute", i, m.Source)
 		}
 		if !filepath.IsAbs(m.Path) {
-			return fmt.Errorf("mount %d: container path %q must be absolute", i, m.Path)
+			return fmt.Errorf("mount %d: instance destination path %q must be absolute", i, m.Path)
 		}
 	}
 
@@ -722,7 +777,18 @@ func (conf *Config) validateCommon(configBaseDir string) error {
 		return err
 	}
 
-	if err := NormalizeOvs(conf.Ovs); err != nil {
+	if err := NormalizeOvs(conf.Ovs, conf.Hosts); err != nil {
+		return err
+	}
+	if err := ValidateHosts(conf.Hosts); err != nil {
+		return err
+	}
+	if conf.Ovs != nil {
+		if err := ValidateHostTransportConflicts(conf.Hosts, conf.Ovs.Hosts); err != nil {
+			return err
+		}
+	}
+	if err := NormalizeHostRoutes(conf.HostRoutes); err != nil {
 		return err
 	}
 
@@ -787,6 +853,15 @@ func ValidatePostMerge(conf *Config) error {
 			return fmt.Errorf("duplicate network name %q (network %d)", name, i)
 		}
 		seenNetworks[name] = true
+	}
+
+	// Recipe rerun policies are validated here as well as in the YAML loader so
+	// programmatically constructed configs fail at load time, not at plan time
+	// with a confusing "always" vs "on_change" typo.
+	for i, rg := range conf.Recipes {
+		if !validRecipeRerun(rg.Rerun) {
+			return fmt.Errorf("recipe group %d: rerun %q: expected %q or %q", i, rg.Rerun, RecipeRerunOnChange, RecipeRerunAlways)
+		}
 	}
 
 	seenDisks := make(map[string]bool)
@@ -1171,6 +1246,10 @@ func MergeConfigs(base, overlay *Config) (*Config, error) {
 				res.WaitPolicy.Network = effectiveOverlayWait.Network
 				res.WaitPolicy.Presence["network"] = true
 			}
+			if effectiveOverlayWait.Presence["exec"] {
+				res.WaitPolicy.Exec = effectiveOverlayWait.Exec
+				res.WaitPolicy.Presence["exec"] = true
+			}
 			if effectiveOverlayWait.Presence["poll"] {
 				res.WaitPolicy.Poll = effectiveOverlayWait.Poll
 				res.WaitPolicy.Presence["poll"] = true
@@ -1452,6 +1531,24 @@ func MergeConfigs(base, overlay *Config) (*Config, error) {
 		res.Ovs = CopyOvs(overlay.Ovs)
 	} else {
 		res.Ovs = CopyOvs(base.Ovs)
+	}
+
+	// hosts: fleet-wide transport registry; presence-wins within an include
+	// chain (like ovs:). Across sibling manifests the maps are unioned at the
+	// fleet union (CollectHosts / EffectiveHostTransports).
+	if isPresent(overlay, "hosts", overlay.Hosts) {
+		res.Hosts = maps.Clone(overlay.Hosts)
+	} else {
+		res.Hosts = maps.Clone(base.Hosts)
+	}
+
+	// host_routes: fleet-scoped kernel routes owned by lxm; presence-wins
+	// within an include chain (like ovs:). Across sibling manifests entries are
+	// unioned at the fleet union (CollectHostRoutes).
+	if isPresent(overlay, "host_routes", overlay.HostRoutes) {
+		res.HostRoutes = CopyHostRoutes(overlay.HostRoutes)
+	} else {
+		res.HostRoutes = CopyHostRoutes(base.HostRoutes)
 	}
 
 	// routing: per-instance intent, presence-wins.

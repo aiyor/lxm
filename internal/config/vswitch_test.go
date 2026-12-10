@@ -339,3 +339,121 @@ func TestValidateVSwitch_OVN_InvalidMTU_Error(t *testing.T) {
 		}
 	}
 }
+
+// TestLoadConfig_VSwitchMemberHomed covers issue #45's authoring surface:
+// `member:` is accepted on a vswitch, survives the resolved-schema check, and a
+// malformed member name is rejected by the CUE authoring gate.
+func TestLoadConfig_VSwitchMemberHomed(t *testing.T) {
+	dir := t.TempDir()
+	base := `schema: lxm/config/v2
+base: true
+vswitches:
+  - name: l3-a
+    ipv4: 10.99.11.1/24
+    member: node3
+`
+	leaf := `schema: lxm/config/v2
+include: [_base.yaml]
+name: box1
+`
+	if err := writeFile(dir+"/_base.yaml", base); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(dir+"/leaf.yaml", leaf); err != nil {
+		t.Fatal(err)
+	}
+	conf, err := config.LoadConfig(dir + "/leaf.yaml")
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if len(conf.VSwitches) != 1 || conf.VSwitches[0].Member != "node3" {
+		t.Fatalf("member not preserved: %+v", conf.VSwitches)
+	}
+
+	bad := `schema: lxm/config/v2
+base: true
+vswitches:
+  - name: l3-a
+    ipv4: 10.99.11.1/24
+    member: "node 3"
+`
+	if err := writeFile(dir+"/bad.yaml", bad); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.LoadConfig(dir + "/bad.yaml"); err == nil {
+		t.Fatal("expected a malformed member name to be rejected by the authoring schema")
+	}
+}
+
+// TestLoadConfig_VSwitchVia covers the vswitch-level underlay override for
+// member-homed segments (issue #45, P2-5): via: is authorable, survives the
+// resolved schema check, and non-IPv4 values are rejected.
+func TestLoadConfig_VSwitchVia(t *testing.T) {
+	dir := t.TempDir()
+	base := `schema: lxm/config/v2
+base: true
+vswitches:
+  - name: l3-a
+    ipv4: 10.99.11.1/24
+    member: node3
+    via: 10.30.1.107
+`
+	leaf := `schema: lxm/config/v2
+include: [_base.yaml]
+name: box1
+`
+	if err := os.WriteFile(dir+"/_base.yaml", []byte(base), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+"/leaf.yaml", []byte(leaf), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	conf, err := config.LoadConfig(dir + "/leaf.yaml")
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if len(conf.VSwitches) != 1 || conf.VSwitches[0].Via != "10.30.1.107" {
+		t.Fatalf("via not preserved: %+v", conf.VSwitches)
+	}
+
+	for name, badVia := range map[string]string{
+		"hostname": "not-an-ip",
+		"ipv6":     "2001:db8::1",
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := `schema: lxm/config/v2
+base: true
+vswitches:
+  - name: l3-a
+    ipv4: 10.99.11.1/24
+    member: node3
+    via: "` + badVia + `"
+`
+			if err := os.WriteFile(dir+"/bad.yaml", []byte(bad), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := config.LoadConfig(dir + "/bad.yaml"); err == nil {
+				t.Fatalf("via %q must be rejected by the authoring schema", badVia)
+			}
+		})
+	}
+}
+
+// TestValidateVSwitch_ViaRequiresMember covers issue #45's optional underlay
+// pin: `via:` only means something when the segment has a home member, so a
+// stray via is rejected instead of silently ignored.
+func TestValidateVSwitch_ViaRequiresMember(t *testing.T) {
+	conf := &config.Config{
+		Base: true,
+		VSwitches: []config.VSwitchConfig{{
+			Name: "l3-a", Status: "present", IPv4: "10.99.11.1/24", Via: "10.30.1.149",
+		}},
+	}
+	if err := conf.Validate(""); err == nil || !strings.Contains(err.Error(), "requires member") {
+		t.Fatalf("expected via-without-member error, got %v", err)
+	}
+	conf.VSwitches[0].Member = "lab"
+	if err := conf.Validate(""); err != nil {
+		t.Fatalf("via with member must validate: %v", err)
+	}
+}

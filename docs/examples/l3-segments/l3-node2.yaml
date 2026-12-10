@@ -1,0 +1,13 @@
+schema: lxm/config/v2
+include:
+  - _base.yaml
+name: l3-node2-01
+status: present
+image: ubuntu:24.04
+sudo: false
+inject_ssh_keys: false
+target: node2                     # must be the home member of the attached segment
+networks:
+  - name: eth0
+    ipv4: 10.99.12.10
+    parent: l3-node2

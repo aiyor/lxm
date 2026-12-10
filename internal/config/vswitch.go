@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/netip"
 )
 
 // validateVSwitches enforces the Go-side vswitch constraints that CUE cannot
@@ -48,6 +49,9 @@ func (conf *Config) validateVSwitches() error {
 		if err := vs.ValidateHostAccess(); err != nil {
 			return err
 		}
+		if err := validateVSwitchVia(vs); err != nil {
+			return err
+		}
 
 		_, ipnet, err := net.ParseCIDR(vs.IPv4)
 		if err != nil {
@@ -70,6 +74,27 @@ func (conf *Config) validateVSwitches() error {
 		}
 	}
 
+	return nil
+}
+
+// validateVSwitchVia checks the optional explicit underlay address used by the
+// derived routes of a member-homed segment (issue #45). It must be a unicast
+// IPv4 address: it becomes a route gateway.
+func validateVSwitchVia(vs VSwitchConfig) error {
+	if vs.Via == "" {
+		return nil
+	}
+	if vs.Member == "" {
+		return fmt.Errorf("vswitch %q: via %q requires member: (via pins the underlay address of the segment's home member; without a home it has no meaning)", vs.Name, vs.Via)
+	}
+	addr, err := netip.ParseAddr(vs.Via)
+	if err != nil || !addr.Unmap().Is4() {
+		return fmt.Errorf("vswitch %q: via %q must be an IPv4 address (it is the next hop for the segment's derived routes)", vs.Name, vs.Via)
+	}
+	addr = addr.Unmap()
+	if addr.IsUnspecified() || addr.IsMulticast() || addr.IsLoopback() {
+		return fmt.Errorf("vswitch %q: via %q must be a usable unicast IPv4 underlay address", vs.Name, vs.Via)
+	}
 	return nil
 }
 

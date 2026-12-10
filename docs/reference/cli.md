@@ -1,6 +1,6 @@
 # CLI Reference
 
-This page is the authoritative, user-facing reference for the `lxm` command line. It covers all 16 subcommands, their exact signatures, flags, arguments, and exit codes.
+This page is the authoritative, user-facing reference for the `lxm` command line. It covers all 22 subcommands (plus the generated `help` command), their exact signatures, flags, arguments, and exit codes.
 
 Every signature block below is a verbatim copy of `lxm <command> --help` output from the shipped binary. The docs CI workflow re-checks this page against the binary on every pull request, so it cannot drift.
 
@@ -10,28 +10,29 @@ If a command is not listed here, it does not exist — run `lxm --help` to see t
 
 ```
 lxm
-├── apply       Reconcile desired state (manifests) against live LXD/Incus containers and VMs
+├── apply       Reconcile desired state (manifests) against live instances
 ├── compile     Emit resolved v2 manifests and migrate legacy v1 configs
-├── completion  Generate shell completion scripts (bash, zsh, fish, powershell)
-├── diff        Show Plan scoped to a single container
-├── disk        Manage storage disks and custom volumes (gc)
-├── doctor      Run fleet and host diagnostic checks (socket, extensions, OVN probes)
-├── image       Inspect and seed the provider's local image store (list, import)
+├── completion  Generate the autocompletion script for the specified shell
+├── diff        Show Plan scoped to a single instance
+├── disk        Manage storage disks and custom volumes
+├── doctor      Run fleet and host diagnostic checks
+├── help        Help about any command
+├── image       Inspect and seed the provider's local image store
 ├── include     Add an include directive to all configs in a directory
 ├── init        Scaffold a new fleet directory with base config and template manifests
-├── list        List fleet inventory (managed containers and live state)
-├── ovs         Inspect raw Open vSwitch state owned by lxm (plan, status)
+├── list        List fleet inventory (managed instances and live state)
+├── ovs         Inspect raw Open vSwitch state that lxm owns (bridges, flows, L3, SPAN)
 ├── plan        Compute and print the reconciliation Plan without mutating live state
-├── remote      Manage Incus and LXD remote endpoints and trust authentication (add, list, remove, ...)
+├── remote      Manage Incus and LXD remote endpoints and trust authentication
 ├── rollback    Restore an instance to a previous snapshot
-├── run         Run a script across targeted fleet containers
-├── script      Run a single script on a container
-├── shell       Open an interactive shell in a container
-├── snapshot    Manage instance snapshots (create, list, delete, gc)
-├── ssh         Open an SSH session to a container (hardened host-key verification)
-├── status      Show cloud-init, network, recipe, and snapshot status for a container
+├── run         Run a script across targeted fleet instances
+├── script      Run a single script on an instance
+├── shell       Open an interactive shell in an instance
+├── snapshot    Manage instance snapshots
+├── ssh         Open an SSH session to an instance (hardened host-key verification)
+├── status      Show cloud-init, network, recipe, and snapshot status for an instance
 ├── verify      Run declared data-plane assertions against the live fleet
-└── vswitch     Manage virtual switches and network ACLs (gc)
+└── vswitch     Manage virtual switches and network ACLs
 ```
 
 ## Global persistent flags
@@ -42,15 +43,17 @@ These flags are defined on the `lxm` root command and are available on every sub
 Flags:
       --debug                   Show verbose output
       --dry-run                 Show what would change without applying
-      --exclude-group strings   Exclude containers matching ANY tag (OR)
-      --force                   Re-run recipes even if hashes match
+      --exclude-group strings   Exclude instances matching ANY tag (OR)
+      --force                   Re-run recipes even if hashes match, and allow destructive recreate/rebuild gates
       --format string           Output format (text, json) (default "text")
-  -g, --group strings           Filter to containers matching ANY tag (OR)
+  -g, --group strings           Filter to instances matching ANY tag (OR)
+  -h, --help                    help for lxm
       --include-hidden          Include _-prefixed base config files
-      --project string          Target project name
-      --provider string         Target provider type (incus, lxd, auto)
-      --remote string           Target remote name from remotes.yaml
-      --target string           Cluster member target node
+      --project string          Project for this invocation; overrides every manifest
+      --provider string         Provider type for this invocation (incus, lxd, auto); overrides every manifest
+      --quiet-warnings          Suppress warning lines in text output (warnings stay in --format json)
+      --remote string           Remote for this invocation, from remotes.yaml; overrides every manifest
+      --target string           Cluster member node for this invocation; overrides every manifest's target:
   -v, --version                 version for lxm
       --wait                    Wait for cloud-init to finish
 ```
@@ -58,20 +61,25 @@ Flags:
 | Flag | Description |
 |---|---|
 | `--debug` | Enable verbose debug logging. |
-| `--dry-run` | Show what would change without applying any mutation. No container, snapshot, or recipe state changes. |
-| `--exclude-group` | Exclude containers matching **any** of the given group tags (OR). |
-| `--force` | Re-run recipes even if their idempotency hashes match. |
+| `--dry-run` | Show what would change without applying any mutation. No instance, snapshot, or recipe state changes; the summary is prefixed `Dry-run:`. |
+| `--exclude-group` | Exclude instances matching **any** of the given group tags (OR). |
+| `--force` | Two meanings: re-run every declared recipe even when its stored digest matches, **and** allow the destructive recreate/rebuild gates (snapshot-purging rebuild / recreate fallback). Preview the recipe half with `lxm plan --force`. |
 | `--format` | Output format: `text` (default) or `json` (`lxm/result/v1` envelope, see [Results & Exit Codes](results-and-exit-codes.md)). Rejected with exit code 2 on the interactive `shell` and `ssh` commands. |
-| `-g, --group` | Filter to containers matching **any** of the given group tags (OR union). Repeatable, and comma-separated values are accepted. |
+| `-g, --group` | Filter to instances matching **any** of the given group tags (OR union). Repeatable, and comma-separated values are accepted. |
 | `--include-hidden` | Include `_`-prefixed base config files during directory discovery. |
-| `--project` | Target specific multi-tenant project name on the provider. |
-| `--provider` | Target provider driver type (`incus`, `lxd`, or `auto`). |
-| `--remote` | Target remote endpoint name configured in `~/.config/lxm/remotes.yaml`. |
-| `--target` | Target specific cluster member node in a cluster environment. |
-| `--wait` | Wait for cloud-init readiness before executing recipes. Overrides `wait.required`. |
+| `--project` | Project for this invocation; overrides every manifest. |
+| `--provider` | Provider driver type for this invocation (`incus`, `lxd`, or `auto`); overrides every manifest. |
+| `--quiet-warnings` | Suppress `Warning:` lines in **text** output only. The JSON `warnings` array and all exit codes are unchanged. |
+| `--remote` | Remote endpoint name for this invocation (from `~/.config/lxm/remotes.yaml`); overrides every manifest. |
+| `--target` | Cluster member node for this invocation; overrides every manifest's `target:`. It is not a per-instance placement control — see [Fleet targeting](#fleet-targeting-is-one-target-per-invocation). |
+| `--wait` | Wait for cloud-init readiness before executing recipes; forces `wait.required: true`. |
 | `-v, --version` | Print the version and exit. |
 
 Targeting (`--group` × `--name`) is described in [Selector algebra](#selector-algebra) below.
+`--provider`/`--remote`/`--target`/`--project` are **invocation-wide overrides**: when any is set,
+all four targeting planes resolve from the flags (with `LXM_REMOTE`/remotes.yaml defaults for the
+ones not passed) and the manifests' targeting fields are ignored. See
+[Fleet targeting](#fleet-targeting-is-one-target-per-invocation).
 
 ## Exit codes
 
@@ -81,7 +89,7 @@ Every command returns one of the categorized exit codes in [Results & Exit Codes
 
 ## `lxm apply`
 
-Reconcile desired state (manifests) against live LXD containers.
+Reconcile desired state (manifests) against live instances.
 
 ```
 Usage:
@@ -90,33 +98,82 @@ Usage:
 
 | Flag | Description |
 |---|---|
-| `--name string` | Filter container name by pattern |
-| `--no-start` | Do not start stopped containers after apply |
-| `--prune` | Garbage-collect orphaned managed containers (deletes containers with `user.lxm.managed=true` missing from target dir) |
-| `--rename-to string` | Rename container (single-file target only) |
-| `-y, --yes` | Approve the plan without the interactive confirmation gate (destructive plans only) |
 | `--auto-approve` | Approve the plan without the interactive confirmation gate (alias of `--yes`) |
+| `-j, --jobs int` | Number of concurrent instance operations (default 5) |
+| `--name string` | Filter instance name by pattern |
+| `--no-start` | Do not start stopped instances after apply |
+| `--prune` | Garbage-collect orphaned managed instances (deletes instances with `user.lxm.managed=true` missing from target dir) |
+| `--rename-to string` | Rename instance (single-file target only) |
+| `-y, --yes` | Approve the plan without the interactive confirmation gate (destructive plans only) |
 
 **Arguments:** exactly one — a manifest file or a directory of manifests.
 
-**Exit codes:** `0` success · `1` internal or a cancelled confirmation prompt · `2` `--prune` on a single file, `--rename-to` on a directory · `3` config load/validation error · `4` LXD error (including ETag conflicts) or raw-OVS transport failure · `5` target not found or selector matches nothing · `6` recipe execution failed · `7` wait timeout · `8` a declared data-plane assertion failed after the mutation succeeded.
+**Exit codes:** `0` success · `1` internal or a cancelled confirmation prompt · `2` `--prune` on a single file, `--rename-to` on a directory · `3` config load/validation error, conflicting fleet targeting, a recipe plan error, or a host-route declaration/foreign-route conflict · `4` LXD/Incus error (including ETag conflicts), raw-OVS transport failure, or host-route transport/verification failure · `5` target not found or selector matches nothing · `6` recipe execution failed · `7` wait timeout · `8` a declared data-plane assertion failed after the mutation succeeded.
 
 **Notes:**
 
 * `--prune` is only allowed on directory targets; on a single file it exits `2`. See [Prune scope](#prune-scope-rules).
 * `--rename-to` is only allowed on single-file targets; on a directory it exits `2`.
-* `apply` prints the same plan summary shape as `plan` while it works, then applies the plan. Raw-OVS steps (`ovs:`) execute before the network/instance phases; network staging runs inside the daemon phase; recipes/targeted waits run per instance as before.
+* `apply` does **not** print the plan headline; it prints a single applied-changes line when it
+  finishes (see below). Run `lxm plan` first when you want the full summary. Raw-OVS steps (`ovs:`)
+  execute before the network/instance phases; network staging runs inside the daemon phase; host
+  routes execute after networks and before any instance mutation; recipes/targeted waits run per
+  instance.
+* **Headline semantics.** `Applied <C> change(s) across <M> instance(s); <K> unchanged` counts
+  instance-step outcomes: `<C>` results that really changed, `<K>` converged steps, `<M>` distinct
+  instances (never the manifest count). A recipe-only run on a converged instance counts as a
+  change, and changed host-route results are folded in as well. `; <N> network step(s)`,
+  `; <H> host-route step(s)` and `; <R> recipe(s) run` are appended only when non-zero; a dry run is
+  prefixed `Dry-run:` and says `recipe(s) would run` instead. In a dry run, pending **changed**
+  host-route steps count as changes (observations do not) even though no route is executed.
+  `; <H> host-route step(s)` reports the number of planned route steps (changed and observations),
+  matching the `Host routes:` section of `lxm plan`.
 * If the manifests declare `assertions:`, the live data-plane probes run after the fleet converges and are printed as `Data-plane checks:`. A failed `severity: error` check exits `8` (`ASSERTION_FAILED`) but does **not** roll back the applied changes — re-run `lxm verify` after fixing the topology/config.
-* Before executing a plan that deletes or recreates objects, `apply` asks for confirmation on stderr: `Plan will delete 2 object(s). Apply this plan? [y/N]: `. Only `y`/`yes` (case-insensitive) proceeds; anything else — including just Enter or EOF — cancels with exit `1` before any object is touched. The prompt only appears when stdin is an interactive terminal, so pipelines never block. It is also skipped when `--dry-run` or `--format json` is in effect, and pre-approved with `--yes`/`-y`, `--auto-approve`, or `LXM_AUTO_APPROVE=1`.
+* Before executing a plan that deletes or recreates objects, `apply` asks for confirmation on stderr. The prompt names each destructive kind it found — instance `delete`/`recreate` outcomes, network `delete_vswitch` steps, raw-OVS `delete_bridge` steps, and host-route `delete_route` steps — e.g. `Plan will delete 2 object(s). Apply this plan? [y/N]: ` or `Plan will delete 1 object(s) and delete 2 host route(s). Apply this plan? [y/N]: `. Only `y`/`yes` (case-insensitive) proceeds; anything else — including just Enter or EOF — cancels with exit `1` before any object is touched. The prompt only appears when stdin is an interactive terminal, so pipelines never block. It is also skipped when `--dry-run` or `--format json` is in effect, and pre-approved with `--yes`/`-y`, `--auto-approve`, or `LXM_AUTO_APPROVE=1`.
 
 Example (text):
 
 ```text
 $ lxm apply config/dev.yaml
-Applied 1 step(s) across 1 container(s)
+Applied 1 change(s) across 1 instance(s); 0 unchanged
 $ echo $?
 0
 ```
+
+A converged re-run reports the unchanged work and omits the suffixes:
+
+```text
+$ lxm apply config/dev.yaml
+Applied 0 change(s) across 1 instance(s); 1 unchanged
+```
+
+`--force` re-runs every declared recipe even when digests match, and is also required to accept a
+recreate/rebuild that permanently destroys snapshots:
+
+```text
+$ lxm apply --force config/recipes-demo.yaml
+Applied 1 change(s) across 1 instance(s); 0 unchanged; 2 recipe(s) run
+```
+
+A host-route-only fleet reports the route plane on the same headline (real output, route installed
+inside a throwaway network namespace so the host FIB is untouched):
+
+```text
+$ lxm apply config/route-fleet.yaml
+Applied 1 change(s) across 1 instance(s); 1 unchanged; 1 host-route step(s)
+$ lxm apply config/route-fleet.yaml --dry-run
+Dry-run: 1 change(s) would apply across 1 instance(s); 1 unchanged; 1 host-route step(s)
+```
+
+**Readiness gates before recipes.** `apply` (and the per-instance wait) runs, in order: the VM
+agent/boot-completion gate (VMs), cloud-init, an explicit `wait.exec`, then the network gate. A
+missing cloud-init is never a failure: lxm warns `cloud-init not installed on <type> "<name>";
+falling back to exec readiness` and — when nothing else was declared — also
+`no readiness gate available on <type> "<name>" (no cloud-init; declare wait.exec to fail closed)`.
+The implicit default `wait.network` gate is only used after a missing cloud-init when it was
+explicitly declared or `wait.exec` is set; declare `wait.exec` to fail closed on images without
+cloud-init. A required gate timeout is exit `7`. See
+[Wait & readiness](manifest.md#wait-readiness).
 
 ---
 
@@ -132,17 +189,49 @@ Usage:
 | Flag | Description |
 |---|---|
 | `--format string` | Output format (text\|json) (default "text") |
-| `--name string` | Filter container name |
-| `--prune` | Garbage-collect orphaned managed containers (deletes containers with `user.lxm.managed=true` missing from target dir) |
+| `--name string` | Filter instance name |
+| `--prune` | Garbage-collect orphaned managed instances (deletes instances with `user.lxm.managed=true` missing from target dir) |
 
 **Arguments:** exactly one — a manifest file or a directory of manifests.
 
-**Exit codes:** `0` success · `2` `--prune` on a single file or invalid `--format` · `3` config error · `5` target not found or selector matches nothing.
+**Exit codes:** `0` success · `2` `--prune` on a single file, invalid `--format`, or a declared
+remote/target that cannot be resolved · `3` config error (including conflicting fleet targeting,
+a missing/unreadable recipe file, a recipe-key collision, or a host-route declaration/foreign-route
+conflict) · `4` provider extension gate, or a host-route transport failure · `5` target not found or
+selector matches nothing.
 
 **Notes:**
 
 * `plan` never mutates state. If LXD is unreachable it plans against an empty live state rather than failing, so you can preview what a fresh host would create.
-* With `--format json` the full step list is emitted in the envelope's `plan` field.
+* **Headline.** The summary line folds every executable plane — instance steps, network steps
+  (`vswitches:`/`network_policy:`), raw-OVS steps (`ovs:`), and fleet host-route steps
+  (`host_routes:` plus routes derived from member-homed vswitch segments) — into the same counters:
+  `Plan: <c> to create, <u> to update, <r> to recreate, <d> to delete[, <s> to start][, <t> to stop],
+  <n> noop across <m> manifest(s)`. The `to start`/`to stop` clauses appear only when non-zero.
+  Observational (`noop`) steps — including host-route `check_route` observations — are never
+  counted as changes; static checks are not counted at all. Host routes fold as
+  `create_route`→`create`, `update_route`→`update`, `delete_route`→`delete`, `check_route`→`noop`.
+* **Recipe drift is plan-visible.** When instances declare `recipes:`, a `Recipes: <n> to run,
+  <m> unchanged` header follows the headline, with one line for every recipe that runs, reorders, or
+  is forgotten, e.g.
+  `run_recipe install on drift-demo (changed e838b372→a9a04546)`. Recipe-only drift leaves the
+  instance's own `action` as `noop` by design (a config rewrite would be wrong), so this section —
+  and `plan.summary_details.recipes_to_run` in JSON — is the signal to gate on.
+* **Recipe membership vs order.** Only a change in the **relative order** of the declared recipes
+  re-runs them: `plan` prints one `reorder_recipes <recipe> on <instance> (order)` line per declared
+  recipe and the next apply re-runs every declared recipe in the new order. Adding a recipe prints
+  `run_recipe <recipe> ... (new)` for the added one only; removing a recipe prints
+  `forget_recipe <recipe> ... (removed)` only — existing recipes do not re-run. A retry after a
+  failed/interrupted run is also `(new)`, because lxm clears the digest of a selected recipe that
+  did not complete.
+* **Host-route section.** After the network/raw-OVS sections, fleets that declare `host_routes:`
+  (or member-homed vswitch segments) print a bounded-scope section; see
+  [Host routes and member-homed segments](#host-routes-and-member-homed-segments) below.
+* **`--force` preview.** `lxm plan --force` marks every declared recipe `run_recipe` with reason
+  `force` so the preview matches what `apply --force` will execute.
+* With `--format json` the full step list is emitted in the envelope's `plan` field, plus the
+  additive `summary_details` breakdown and `steps[].recipes[]` arrays (see
+  [Results & Exit Codes](results-and-exit-codes.md#plan-summary-details-and-recipe-fields)).
 * Published ports appear as `ports[<name>]` diffs (an anomalous marker-carrying device under a non-`proxy-<name>` name is retired with `devices[<device>]`); non-loopback listens, profile-shadowed proxy devices and listener handoffs add warnings.
 * Unix-socket proxies appear as `sockets[<name>]` diffs (and `sockets[<name>].listen|connect|bind|uid|gid|mode` field changes); `bind: host` host-local exposure, non-canonical managed devices, profile-shadowed socket devices and host-side listener handoffs add warnings.
 * A duplicate published listener across manifests, an unmarked `proxy-<name>` collision, or an invalid NAT/endpoint configuration exits `3` before any daemon mutation. Sockets add their own exit-3 validation (duplicate host-side socket path, duplicate instance-side listen path, `sockets:` on a VM, invalid Unix endpoint, `uid`/`gid`/`mode`) and exit `4` when the daemon lacks the `proxy_unix` capability.
@@ -156,32 +245,69 @@ $ echo $?
 0
 ```
 
+A fleet that declares recipes and fleet-scoped networks (real output for the repository examples;
+the `Recipes:` section lists the provisioning work alongside the instance and network steps):
+
+```text
+$ lxm plan docs/examples/
+Plan: 13 to create, 0 to update, 0 to recreate, 0 to delete, 1 noop across 10 manifest(s)
+Recipes: 2 to run, 0 unchanged
+  run_recipe bootstrap on recipes-demo (create)
+  run_recipe user-setup on recipes-demo (create)
+Network: 4 step(s)
+  create_acl lxm-ovnbr0
+  create_acl lxm-vmbr0
+  create_vswitch vmbr0
+  create_vswitch ovnbr0
+```
+
+A host-route fleet adds its own section after the network plane (real output; `lab` is declared
+`local` and the command ran inside a throwaway network namespace):
+
+```text
+$ lxm plan config/route-fleet.yaml
+Plan: 1 to create, 0 to update, 0 to recreate, 0 to delete, 1 noop across 1 manifest(s)
+Host routes: 1 step(s) on members lab
+  * create_route 10.99.13.0/24 on lab via 10.30.1.107
+```
+
+`*` marks a changed step and `-` an observation (`check_route`, never executed); `members <scope>` is
+the bounded set of hosts whose FIB this fleet observes, or `(none)` for an enabled block with an
+empty scope. A route that already exists unchanged prints `Host routes: 0 step(s) on members lab`;
+a disabled route plane prints no section.
+
 ---
 
 ## `lxm diff`
 
-Show Plan scoped to a single container.
+Show Plan scoped to a single instance.
 
 ```
 Usage:
-  lxm diff <config-file> <container> [flags]
+  lxm diff <config-file> <instance> [flags]
 ```
 
 | Flag | Description |
 |---|---|
 | `--format string` | Output format (text\|json) (default "text") |
 
-**Arguments:** exactly two — a manifest file path and the container name.
+**Arguments:** exactly two — a manifest file path and the instance name.
 
 **Exit codes:** `0` success · `2` invalid `--format` · `3` config error.
 
-**Notes:** `diff` loads one manifest, applies it to the named container, and prints the field-level differences for that container's first step. Port diffs use `ports[<name>]` and `ports[<name>].listen|connect|proto|nat` field names; socket diffs use `sockets[<name>]` and `sockets[<name>].listen|connect|bind|uid|gid|mode`.
+**Notes:** `diff` loads one manifest, applies it to the named instance, and prints the field-level
+differences for that instance's first step as
+`Diff for instance <name> (action: <action>, changed: <bool>):`. It also prints the same `Recipes:`
+section as `plan` — even when the instance action is `noop`, because recipe drift is deliberately
+invisible in the instance action. Port diffs use `ports[<name>]` and
+`ports[<name>].listen|connect|proto|nat` field names; socket diffs use `sockets[<name>]` and
+`sockets[<name>].listen|connect|bind|uid|gid|mode`.
 
 Example (text):
 
 ```text
 $ lxm diff docs/examples/dev-station.yaml dev-station
-Diff for container dev-station (action: create, changed: true):
+Diff for instance dev-station (action: create, changed: true):
   - status: old=absent -> new=present
   - image: old=<nil> -> new=ubuntu:22.04
 ```
@@ -190,15 +316,24 @@ A socket field change reports just that field (produced against LXD 6.10.1):
 
 ```text
 $ lxm diff --provider lxd sockets-demo-changed.yaml sockets-demo
-Diff for container sockets-demo (action: update, changed: true):
+Diff for instance sockets-demo (action: update, changed: true):
   - sockets[broker].mode: old=0600 -> new=0660
+```
+
+Recipe drift is reported even for a converged instance (real output against the fake provider):
+
+```text
+$ lxm diff drift.yaml drift-demo
+Diff for instance drift-demo (action: noop, changed: false):
+Recipes: 1 to run, 0 unchanged
+  run_recipe install on drift-demo (changed e838b372→a9a04546)
 ```
 
 ---
 
 ## `lxm list`
 
-List fleet inventory (managed containers and live state).
+List fleet inventory (managed instances and live state).
 
 ```
 Usage:
@@ -208,13 +343,15 @@ Usage:
 | Flag | Description |
 |---|---|
 | `--format string` | Output format (text\|json) (default "text") |
-| `--name string` | Filter container name by pattern |
+| `--name string` | Filter instance name by pattern |
 
 **Arguments:** none.
 
-**Exit codes:** `0` success · `2` invalid `--format` · `4` LXD error · `5` no containers match the filter criteria.
+**Exit codes:** `0` success · `2` invalid `--format` · `4` LXD error · `5` no instances match the filter criteria (`Error: no instances found matching filter criteria`).
 
-**Notes:** `--name` is a regex pattern. `--group` and `--exclude-group` also apply.
+**Notes:** `--name` is a regex pattern. `--group` and `--exclude-group` also apply. The `TYPE`
+column is the live instance type; `--format json` adds the additive `type` field to each result
+(the `container` key keeps the instance name for compatibility).
 
 Example (text):
 
@@ -247,7 +384,7 @@ sockets-demo    container        Running  true     -       ubuntu   10.171.13.10
 
 ## `lxm status`
 
-Show cloud-init, network, recipe, and snapshot status for a container.
+Show cloud-init, network, recipe, and snapshot status for an instance.
 
 ```
 Usage:
@@ -258,17 +395,24 @@ Usage:
 |---|---|
 | `--format string` | Output format (text\|json) (default "text") |
 
-**Arguments:** exactly one — the target container name.
+**Arguments:** exactly one — the target instance name.
 
-**Exit codes:** `0` success · `2` invalid `--format` · `4` LXD error · `5` container not found.
+**Exit codes:** `0` success · `2` invalid `--format` · `4` LXD error · `5` instance not found.
 
-**Notes:** the recipe hash trail lists the stored idempotency hashes lxm uses to decide whether a recipe needs to run again. The `Published Ports:` block lists the effective local + profile proxy devices with ownership and NAT markers; the `Unix Sockets:` block lists the effective Unix-socket proxies with `bind=` and any declared `uid`/`gid`/`mode` plus ownership (or `(none)` when there are none). `--format json` carries the same data as `results[0].published_ports` and `results[0].published_sockets`.
+**Notes:** the header starts with `Instance:` and `Type:` (the live instance type). The recipe hash
+trail lists the stored idempotency digests lxm uses to decide whether a recipe needs to run again
+(`user.lxm.recipe.<id>.hash`, values `v2:<hex>`). The `Published Ports:` block lists the effective
+local + profile proxy devices with ownership and NAT markers; the `Unix Sockets:` block lists the
+effective Unix-socket proxies with `bind=` and any declared `uid`/`gid`/`mode` plus ownership (or
+`(none)` when there are none). `--format json` carries the same data as
+`results[0].published_ports` and `results[0].published_sockets`, plus the additive `type` field.
 
 Example (text):
 
 ```text
 $ lxm status dev-station
-Container:     dev-station
+Instance:      dev-station
+Type:          virtual-machine
 Status:        Running (Code 103)
 Architecture:  x86_64
 IP Address:    10.171.13.47
@@ -289,7 +433,8 @@ A container with both socket directions declared (produced against LXD 6.10.1):
 
 ```text
 $ lxm status --provider lxd sockets-demo
-Container:     sockets-demo
+Instance:      sockets-demo
+Type:          container
 Status:        Running (Code 103)
 Architecture:  x86_64
 IP Address:    10.171.13.109
@@ -343,7 +488,7 @@ $ echo $?
 
 ## `lxm run`
 
-Run a script across targeted fleet containers.
+Run a script across targeted fleet instances.
 
 ```
 Usage:
@@ -352,14 +497,14 @@ Usage:
 
 | Flag | Description |
 |---|---|
-| `--dry-run` | Preview execution without modifying containers |
+| `--dry-run` | Preview execution without modifying instances |
 | `--env strings` | Environment variables |
 | `--format string` | Output format (text\|json) (default "text") |
 | `--run-as string` | User to run script as (default "root") |
 
-**Arguments:** exactly two — the target (a container name, or a manifest file/directory), and the local script path.
+**Arguments:** exactly two — the target (an instance name, or a manifest file/directory), and the local script path.
 
-**Exit codes:** `0` success · `2` invalid `--format` or selector error · `3` config error or invalid `--env` key · `4` LXD error · `5` target not found or selector matches nothing · `6` a script failed on one or more containers.
+**Exit codes:** `0` success · `2` invalid `--format` or selector error · `3` config error or invalid `--env` key · `4` LXD error · `5` target not found or selector matches nothing · `6` a script failed on one or more instances.
 
 **Notes:** `--env` takes repeatable `KEY=VAL` entries. Keys must match the POSIX identifier regex `^[a-zA-Z_][a-zA-Z0-9_]*$`.
 
@@ -367,7 +512,7 @@ Usage:
 
 ## `lxm script`
 
-Run a single script on a container.
+Run a single script on an instance.
 
 ```
 Usage:
@@ -376,14 +521,14 @@ Usage:
 
 | Flag | Description |
 |---|---|
-| `--dry-run` | Preview execution without modifying container |
+| `--dry-run` | Preview execution without modifying the instance |
 | `--env strings` | Environment variables |
 | `--format string` | Output format (text\|json) (default "text") |
 | `--run-as string` | User to run script as (default "root") |
 
-**Arguments:** two or three — container name, script path, and an optional positional `user`.
+**Arguments:** two or three — instance name, script path, and an optional positional `user`.
 
-**Exit codes:** `0` success · `2` invalid `--format` · `3` config error or invalid `--env` key · `4` LXD error · `5` container not found · `6` script execution failed.
+**Exit codes:** `0` success · `2` invalid `--format` · `3` config error or invalid `--env` key · `4` LXD error · `5` instance not found · `6` script execution failed.
 
 ---
 
@@ -405,18 +550,18 @@ Usage:
 | `--older-than string` | Age threshold for snapshot GC (e.g. 7d, 24h) |
 | `--prefix string` | Snapshot prefix for GC (default "user.lxm.snap.") |
 
-**Arguments:** the operation is chosen by the first positional word, followed by the container (and snapshot) names:
+**Arguments:** the operation is chosen by the first positional word, followed by the instance (and snapshot) names:
 
 ```text
-lxm snapshot create <container> <snapshot>
-lxm snapshot delete <container> <snapshot>
-lxm snapshot list <container>
-lxm snapshot gc [container] [--older-than DURATION] [--prefix PREFIX]
+lxm snapshot create <instance> <snapshot>
+lxm snapshot delete <instance> <snapshot>
+lxm snapshot list <instance>
+lxm snapshot gc [instance] [--older-than DURATION] [--prefix PREFIX]
 ```
 
-With no subcommand word, `lxm snapshot <container>` lists that container's snapshots.
+With no subcommand word, `lxm snapshot <instance>` lists that instance's snapshots.
 
-**Exit codes:** `0` success · `2` missing required arguments or subcommand misuse · `4` LXD error · `5` container not found.
+**Exit codes:** `0` success · `2` missing required arguments or subcommand misuse · `4` LXD error · `5` instance not found.
 
 **Notes:**
 
@@ -450,26 +595,26 @@ Usage:
 | `--dry-run` | Preview rollback operation |
 | `--format string` | Output format (text\|json) (default "text") |
 
-**Arguments:** exactly two — container name and snapshot name.
+**Arguments:** exactly two — instance name and snapshot name.
 
-**Exit codes:** `0` success · `2` invalid `--format` · `4` LXD error · `5` container not found.
+**Exit codes:** `0` success · `2` invalid `--format` · `4` LXD error · `5` instance not found.
 
 !!! warning
 
-    `rollback` restores the container filesystem and state to the snapshot, discarding changes made since. It does not consult the manifest first — reconcile with `lxm apply` afterwards to bring the container back to your declared state.
+    `rollback` restores the instance filesystem and state to the snapshot, discarding changes made since. It does not consult the manifest first — reconcile with `lxm apply` afterwards to bring the container back to your declared state.
 
 ---
 
 ## `lxm ssh`
 
-Open an SSH session to a container (hardened host-key verification).
+Open an SSH session to an instance (hardened host-key verification).
 
 ```
 Usage:
   lxm ssh <name> [ssh_args...]
 ```
 
-`ssh` disables normal flag parsing and interprets its arguments itself, so the signature above is not printed by `--help`. The container name is the first non-flag argument; everything after it is passed through to the local `ssh` client.
+`ssh` disables normal flag parsing and interprets its arguments itself, so the signature above is not printed by `--help`. The instance name is the first non-flag argument; everything after it is passed through to the local `ssh` client.
 
 | Flag / option | Description |
 |---|---|
@@ -480,22 +625,22 @@ Usage:
 | `-o Option=Value` | Any other `-o` option is passed to `ssh`. |
 | `--` | Everything after is passed to `ssh` verbatim. |
 
-**Exit codes:** `0` success · `2` no arguments, or `--format json` (the interactive carve-out) · `4` LXD error · `5` container not found · `6` host-key registration failed, container has no IPv4/is not running, or the `ssh` session failed.
+**Exit codes:** `0` success · `2` no arguments, or `--format json` (the interactive carve-out) · `4` LXD error · `5` instance not found · `6` host-key registration failed, the instance has no IPv4/is not running, or the `ssh` session failed.
 
 **Notes:**
 
-* On first connect, lxm registers the container's host key into `~/.config/lxm/known_hosts` (overridable with `LXM_KNOWN_HOSTS_FILE`) under an advisory lock, then runs `ssh` with `StrictHostKeyChecking=yes`.
+* On first connect, lxm registers the instance's host key into `~/.config/lxm/known_hosts` (overridable with `LXM_KNOWN_HOSTS_FILE`) under an advisory lock, then runs `ssh` with `StrictHostKeyChecking=yes`.
 * Passing `--format json` is rejected with exit code 2 — `ssh` is interactive.
 
 !!! warning
 
-    `--insecure` and `-o StrictHostKeyChecking=no` / `-o UserKnownHostsFile=/dev/null` disable host-key verification and are printed as warnings. Never use them against containers you do not fully trust.
+    `--insecure` and `-o StrictHostKeyChecking=no` / `-o UserKnownHostsFile=/dev/null` disable host-key verification and are printed as warnings. Never use them against instances you do not fully trust.
 
 ---
 
 ## `lxm shell`
 
-Open an interactive shell in a container.
+Open an interactive shell in an instance.
 
 ```
 Usage:
@@ -506,11 +651,11 @@ Usage:
 |---|---|
 | `--run-as string` | User to run shell as |
 
-**Arguments:** exactly one — the target container name.
+**Arguments:** exactly one — the target instance name.
 
-**Exit codes:** `0` success · `2` `--format json` (the interactive carve-out) · `4` LXD error · `5` container not found · `6` user resolution or interactive exec failed.
+**Exit codes:** `0` success · `2` `--format json` (the interactive carve-out) · `4` LXD error · `5` instance not found · `6` user resolution or interactive exec failed.
 
-**Notes:** opens `/bin/bash -l` inside the container over the LXD websocket. The default user is `root` unless `--run-as` is given. Passing `--format json` is rejected with exit code 2.
+**Notes:** opens `/bin/bash -l` inside the instance over the provider websocket. The default user is `root` unless `--run-as` is given. Passing `--format json` is rejected with exit code 2.
 
 ---
 
@@ -652,6 +797,24 @@ Available Commands:
   set-project Set the default project for a remote endpoint
 ```
 
+```
+  lxm remote add <name> <address> [flags]
+  lxm remote list [flags]
+  lxm remote remove <name> [flags]
+  lxm remote set-default <name> [flags]
+  lxm remote set-project <remote> <project> [flags]
+```
+
+`remote add` flags:
+
+| Flag | Description |
+|---|---|
+| `-y, --accept-certificate` | Automatically accept the server certificate fingerprint without prompting. |
+| `--insecure` | Disable TLS certificate verification (cannot be combined with certificate or fingerprint pinning). |
+| `--project string` | Default project for this remote (default `"default"`). |
+| `--provider string` | Server provider type (`incus`, `lxd`) (default `"incus"`). |
+| `--token string` | Trust token for remote server authentication. |
+
 ---
 
 ## `lxm vswitch`
@@ -730,6 +893,7 @@ Usage:
 | Flag | Description |
 |---|---|
 | `--alias <name>` | Local alias to assign (default `<remote>/<alias>`, plus `/vm` for `--type virtual-machine` — the same canonical name a `remote:alias` fetch would use). |
+| `--format string` | Output format (text\|json) (default `"text"`). |
 | `--type container\|virtual-machine` | Image type to import (default `container`). |
 | `--remote-url <url>` | Override the simplestreams remote URL (default: the built-in remote named by `<remote>`). |
 
@@ -782,6 +946,10 @@ Unions the manifests' `ovs:` blocks, observes live OVS state over the declared t
 
 **Flags:** `--hosts NAME=TARGET` (repeatable) overrides the target of a host declared in `ovs.hosts` for this run — the same logical NAME key used by `lxm ovs status`. A bridge whose `member` is omitted targets the machine lxm runs on, so set `member` for every bridge that lives on a remote node.
 
+`ovs.hosts` is the OVS-local transport form; the general fleet transport registry is the top-level
+[`hosts:`](manifest.md#host-transports-hosts) block, which OVS falls back to for keys it does not declare locally
+(and which [host routes](#host-routes-and-member-homed-segments) resolve through).
+
 ### `lxm ovs status`
 
 ```
@@ -791,30 +959,139 @@ Usage:
 
 Probes each OVS host and reports daemon/datapath version, conntrack support and per-bridge ownership (`lxm-managed` when the lxm marker is present, `unmanaged` otherwise — OVS alone cannot tell whether Incus owns a bridge). **Flags:** `--hosts NAME=TARGET` (repeatable; `TARGET` is `local` or `ssh://[user@]host[:port]`).
 
+## Host routes and member-homed segments
+
+There is no separate `lxm route` command. Fleet host routes (`host_routes:`) and the routes derived
+from member-homed vswitch segments (`vswitches[].member`) are reconciled by `plan` and `apply` as a
+fleet-scoped plane, after the network phase and before instance steps. The task guide is
+[Managing host routes](../howto/manage-host-routes.md); the authoring fields are in the
+[Manifest Reference](manifest.md#host-transports-hosts).
+
+A minimal fleet declares a transport for each member and one route per `(member, destination)`:
+
+```yaml
+hosts:
+  lab: local
+  node2: ssh://root@10.30.1.107
+host_routes:
+  members: [lab, node2]        # optional explicit ownership scope
+  entries:
+    - member: lab
+      destination: 10.99.13.0/24
+      via: 10.30.1.107
+```
+
+`lxm plan` prints the route section and folds the steps into the headline counters; `lxm apply`
+executes create/update/delete with `ip route` over the declared transport (no sudo injection — lxm
+or the ssh user must be able to change the FIB):
+
+```text
+$ lxm plan config/route-fleet.yaml
+Plan: 1 to create, 0 to update, 0 to recreate, 0 to delete, 1 noop across 1 manifest(s)
+Host routes: 1 step(s) on members lab
+  * create_route 10.99.13.0/24 on lab via 10.30.1.107
+$ lxm apply config/route-fleet.yaml
+Applied 1 change(s) across 1 instance(s); 1 unchanged; 1 host-route step(s)
+```
+
+Re-planning converges. An attribute change plans `update_route` with a diff (delete-and-add, with
+rollback on failure); a declaration removed while `host_routes:` stays declared plans
+`delete_route`:
+
+```text
+$ lxm plan config/route-fleet.yaml
+Plan: 0 to create, 1 to update, 0 to recreate, 0 to delete, 1 noop across 1 manifest(s)
+Host routes: 1 step(s) on members lab
+  * update_route 10.99.13.0/24 on lab via 10.30.1.108 — via 10.30.1.107 -> 10.30.1.108
+      via: 10.30.1.107 -> 10.30.1.108
+```
+
+A foreign route that already satisfies the declaration is reported as an observation and never
+adopted (`- check_route … — already routed by an unmanaged route … — left alone`). A foreign or
+connected route with a *different* next hop is exit `3` ("refusing to hijack a foreign route")
+unless the entry sets `override: true`:
+
+```text
+$ lxm plan config/route-conflict.yaml
+Error: planning host routes: route 10.99.14.0/24 on member "lab" is already routed by an unmanaged route (proto boot via 10.30.1.200, dev lxmrh0); refusing to hijack a foreign route — remove it, or set override: true on the host_routes entry
+$ echo $?
+3
+```
+
+To remove the last routes for a member, keep `host_routes:` declared with an explicit
+`members:` scope and drop `entries:` — the cleanup-only form still observes those members and plans
+`delete_route` for every managed route no longer declared:
+
+```yaml
+host_routes:
+  proto: 88
+  members: [lab]
+```
+
+The observation scope also includes the home member of every declared member-homed vswitch (a home
+member carries no derived override route, but lxm must observe it to detect a re-home and to clean a
+removed segment's stale override on another segment's home). An explicit `members:` list must
+contain every route member **and** every segment home (exit `3` otherwise).
+
+The JSON envelope adds `plan.route_steps`, `plan.summary_details.routes` and `route_results`
+([Results & Exit Codes](results-and-exit-codes.md#route-plane-fields)); the `Host routes:` text
+section is described under [`lxm plan`](#lxm-plan). Verify the live result with
+`ip route show proto 88` and `ip route get <address>` on the member.
+
 ---
 
 ## Selector algebra
 
-Fleet selection combines group membership and container names when you pass `--group`, `--exclude-group`, and `--name`:
+Fleet selection combines group membership and instance names when you pass `--group`, `--exclude-group`, and `--name`:
 
-1. **Group union (OR):** multiple `--group` values — repeated flags or comma-separated lists — match a container that has **any** of the groups (`-g dev,staging` or `-g dev -g staging`).
-2. **Name intersection (AND):** combining `--group` and `--name` matches only containers that satisfy **both**.
-3. **Empty match:** if a selector matches zero containers, the command exits `5` (`TARGET_NOT_FOUND`).
-4. **Exclusion:** `--exclude-group` removes containers matching any listed group, and is applied before the other criteria.
+1. **Group union (OR):** multiple `--group` values — repeated flags or comma-separated lists — match an instance that has **any** of the groups (`-g dev,staging` or `-g dev -g staging`).
+2. **Name intersection (AND):** combining `--group` and `--name` matches only instances that satisfy **both**.
+3. **Empty match:** if a selector matches zero instances, the command exits `5` (`TARGET_NOT_FOUND`).
+4. **Exclusion:** `--exclude-group` removes instances matching any listed group, and is applied before the other criteria.
 
 `--name` is interpreted as a regular expression; a bare value like `dev-station` is anchored (`^dev-station$`).
 
+## Fleet targeting is one target per invocation
+
+`--provider`, `--remote`, `--target`, and `--project` choose the daemon connection for the whole
+invocation. They are **not** per-instance placement controls: `--target` selects one cluster member
+for the run, and per-instance placement within a single invocation is not supported.
+
+One invocation binds exactly one value per targeting plane. When the loaded manifests disagree —
+for example two manifests declaring `target: node1` and `target: node2` — the command fails before
+touching the daemon with exit `3` (`CONFIG_ERROR`):
+
+```text
+$ lxm plan config/
+Error: fleet contains conflicting cluster target nodes ("node1", "node2"); one lxm invocation resolves a single target — reconcile each target separately (one directory per target, or one manifest at a time), or pass --target to override every manifest for this run
+$ echo $?
+3
+```
+
+The same message shape covers conflicting `remote:`, `provider:`, and `project:` values. Workarounds,
+in preference order:
+
+1. **One directory per target** — split the fleet and run one invocation per directory (the intended
+   model for genuinely mixed fleets).
+2. **One manifest at a time** — target a single file for an ad-hoc operation.
+3. **A deliberate `--target` override** — place the *whole invocation* on one member. This is not a
+   fix for a mixed fleet: it overrides every manifest that declared a different member.
+
+Passing any of the four flags suppresses the manifest-conflict check: the flags win (with
+`LXM_REMOTE`, the `remotes.yaml` default, and local provider detection filling planes not passed)
+and the manifests' targeting fields are ignored.
+
 ## Prune scope rules
 
-`--prune` garbage-collects orphaned managed containers and is strictly scoped:
+`--prune` garbage-collects orphaned managed instances and is strictly scoped:
 
 * **Directory targets only.** `apply` or `plan` on a single file with `--prune` exits `2`.
 * **Orphan definition.** An instance is an orphan if it is managed (`user.lxm.managed=true`), matches the active selector set, and is not declared in any manifest under the target directory.
-* **Effective scope.** Orphans are only considered inside `Target Directory ∩ Active Selectors` — pruning never reaches outside the directory you targeted or the containers your selectors match.
+* **Effective scope.** Orphans are only considered inside `Target Directory ∩ Active Selectors` — pruning never reaches outside the directory you targeted or the instances your selectors match.
 
 !!! warning
 
-    `--prune` deletes containers permanently. It only touches containers lxm itself marked as managed and missing from the targeted directory, but any data in them is gone.
+    `--prune` deletes instances permanently. It only touches instances lxm itself marked as managed and missing from the targeted directory, but any data in them is gone.
 
 ## Related
 

@@ -6,7 +6,12 @@ Every field shown below is verified against the shipped binary. Complete, compil
 
 ## What a manifest is
 
-A manifest is a YAML file that declares the desired state of one container: *"a container named `X` should exist, be built from image `Y`, have these mounts, networks, users, and recipes."* lxm reads a manifest (or a directory of them), compares it against what is actually running in LXD, and reconciles the difference.
+A manifest is a YAML file that declares the desired state of one instance: *"an instance named `X`
+should exist, be built from image `Y`, have these mounts, networks, users, and recipes."* lxm reads a
+manifest (or a directory of them), compares it against what is actually running in LXD or Incus, and
+reconciles the difference. A manifest may also carry **fleet-scoped** state — `vswitches:`,
+`network_policy:`, `ovs:`, `hosts:`, `host_routes:`, `routing:`, `assertions:` — usually in a
+`base: true` file that instance manifests `include:`.
 
 ```yaml
 schema: lxm/config/v2
@@ -188,6 +193,36 @@ remotes:
 * `server_certificate` (string, optional): Pinned server PEM certificate string for TLS validation. Cannot be used with UNIX socket endpoints or when `insecure: true`.
 * `server_fingerprint` (string, optional): Pinned 64-character SHA-256 fingerprint hex string. When specified without `server_certificate`, lxm probes the remote HTTPS endpoint, verifies the SHA-256 fingerprint, and pins the resulting certificate into the SDK client connection. Requires an `https://` endpoint (or bare hostname without port) and cannot be used with UNIX socket endpoints or when `insecure: true`.
 
+### `provider`, `remote`, `target`, `project`
+
+Fleet-resolution fields: they select the daemon connection an invocation uses. They are **not**
+per-instance placement attributes.
+
+```yaml
+provider: incus          # incus | lxd | auto (default: auto-detect the local daemon)
+remote: lab-cluster      # a name from remotes.yaml or this manifest's remotes:
+target: node-02          # the cluster member the invocation resolves against
+project: staging         # Incus/LXD project boundary (default: "default")
+```
+
+Rules:
+
+* **All manifests in one invocation must agree.** Two manifests declaring different `target:` (or
+  `remote:`/`provider:`/`project:`) values fail with exit `3` before any daemon mutation:
+  `fleet contains conflicting cluster target nodes ("node1", "node2"); one lxm invocation resolves a
+  single target — reconcile each target separately (one directory per target, or one manifest at a
+  time), or pass --target to override every manifest for this run`. Split genuinely mixed fleets
+  into one directory per target.
+* **One value per plane per invocation.** `target:` selects one cluster member for the whole run;
+  per-instance placement is not supported.
+* **CLI flags override every manifest.** `--provider`/`--remote`/`--target`/`--project` are
+  invocation-wide: when any is passed, all four planes resolve from the flags (unset ones fall back
+  to `LXM_REMOTE`, the `remotes.yaml` default, and local auto-detection) and the manifests'
+  targeting fields are ignored.
+* `provider:` must be `incus`, `lxd`, or `auto`; `auto`/omitted means detect the local daemon.
+  Remote endpoints come from `remotes:` (above) or `~/.config/lxm/remotes.yaml`
+  ([Managing remotes](cli.md#lxm-remote)).
+
 ### `user`
 
 The primary user lxm creates in the container. When the field is omitted, lxm creates the instance with the `ubuntu` user (injected via cloud-init, added to the `sudo` group, `LXM_USER` written into `/etc/profile.d/lxm-env.sh`).
@@ -276,7 +311,7 @@ inject_ssh_keys: false
 
 ### `remove`
 
-Removes specific items from an inherited list. Matching rules: `remove.mounts` matches by normalized container path, `remove.networks` by interface name, `remove.recipes` by exact script path, `remove.disks` by disk name, `remove.ports` by port name, `remove.sockets` by socket name. A `remove` entry that matches nothing fails compilation.
+Removes specific items from an inherited list. Matching rules: `remove.mounts` matches by normalized container path, `remove.networks` by interface name, `remove.recipes` by exact declared script path (a recipe metadata `name` is not a match key), `remove.disks` by disk name, `remove.ports` by port name, `remove.sockets` by socket name. A `remove` entry that matches nothing fails compilation.
 
 ```yaml
 remove:
@@ -393,6 +428,136 @@ Duplicate interface names are rejected after merge, and `ipv4` must parse as an 
 
 ---
 
+## Host transports (`hosts`)
+
+Fleet-scoped registry that maps a logical fleet **member name** to the transport lxm uses to run
+privileged host commands on it. It is the general transport registry shared by host features; the
+raw-OVS block keeps its own [`ovs.hosts`](#raw-open-vswitch-ovs) form, which is consulted as a
+fallback so existing OVS fleets do not have to duplicate their transports. Usually declared once in
+`_base.yaml`:
+
+```yaml
+hosts:
+  lab: local                    # lxm runs on this machine/daemon
+  node2: ssh://root@10.30.1.107 # key-based ssh, BatchMode=yes, no sudo injection
+```
+
+| Field | Type | Default | Rules |
+| :-- | :-- | :-- | :-- |
+| key | string | — (required) | Logical member name: 1–64 characters from letters, digits, `.`, `_`, `-`, starting with a letter or digit (the Incus API-name rule, so a real cluster member name needs no alias). |
+| value | string | — (required) | Exactly `local` or `ssh://[user@]host[:port]`. |
+
+* **`local`** — run the command on the machine where lxm runs (no shell wrapper, no `sudo`).
+* **`ssh://[user@]host[:port]`** — run through the system `ssh` client with
+  `-o BatchMode=yes -o ConnectTimeout=10` (plus `-p <port>`), passing the command as one quoted
+  argument. There is **no password handling and no sudo injection**: key-based auth and a
+  usable `known_hosts` entry are required, and the login user must be privileged enough for the
+  feature (for example `CAP_NET_ADMIN` for host routes). A password in the URL, an empty user, a
+  path/query/fragment, or a port outside 1–65535 is rejected at compile/validation time (exit `3`).
+* **Union/merge.** `hosts:` is presence-wins inside an include tree and unioned across sibling
+  manifests: identical declarations dedupe silently; the same key with two different targets is a
+  `CONFIG_ERROR` (exit `3`) citing both files. A key that appears both in `hosts:` and `ovs.hosts:`
+  must have exactly one target.
+* **Resolution.** For OVS, `hosts:` wins over `ovs.hosts:`. For host routes, a member is resolved in
+  this order: explicit `hosts[member]` → the provider's local member name (only when the endpoint
+  is a host-local socket and no `--target` is set) → `ovs.hosts[member]` → this machine's hostname
+  (offline/standalone fallback) → implicit `ssh://<member>` for a known cluster member (the name
+  must work as an ssh alias; BatchMode fails fast) → a `CONFIG_ERROR` naming the member. Two
+  members resolving to the same transport are rejected. lxm never silently skips a member.
+
+!!! note
+
+    `hosts:` declares *how to reach* a member. It does not select which instances run where and does
+    not change `target:` semantics — see
+    [Fleet targeting](#provider-remote-target-project) and
+    [Fleet targeting is one target per invocation](cli.md#fleet-targeting-is-one-target-per-invocation).
+
+---
+
+## Host routes (`host_routes`)
+
+Fleet-scoped declaration of kernel FIB entries that lxm owns on declared members (main routing
+table; IPv4 and IPv6). Kernel routes carry no metadata, so ownership is expressed with an unassigned
+kernel route **protocol tag** (`proto`, default `88`), exactly like OVS ownership is expressed with
+a cookie: `ip route show proto 88` enumerates the routes lxm owns.
+
+```yaml
+host_routes:
+  proto: 88                    # optional; default 88; one value per fleet
+  members: [lab, node2]        # optional explicit ownership/observation scope
+  entries:
+    - member: lab              # hosts: key or cluster member name
+      destination: 10.99.13.0/24 # canonical masked CIDR, IPv4 or IPv6, never a default route
+      via: 10.30.1.107         # gateway, same address family as destination
+      metric: 100              # optional pin (see metric semantics)
+      device: eno1             # optional device pin
+      override: false          # explicit permission to replace a foreign/connected route
+```
+
+| Field | Type | Default | Rules |
+| :-- | :-- | :-- | :-- |
+| `proto` | int | `88` | 1–255. Reserved protocol values with a fixed kernel/iproute2 meaning are rejected (0–4, 8–18, 42, 84, 99, 186–189, 192); choose an unassigned value. One fleet must use one `proto` — conflicting values across loaded manifests are exit `3`. The tag is the only ownership marker: two lxm fleets (or a daemon) using the same tag on the same hosts will treat each other's routes as their own. |
+| `members` | []string | omitted | Explicit route-plane ownership scope: exactly these members (both address families) are observed and can lose orphaned routes. A nil/omitted list means "scope = members named by explicit entries ∪ derived override-route targets ∪ the home member of every declared member-homed vswitch". An explicitly empty list (`members: []`) stays distinguishable and is valid. When the list is present it must contain every declared/derived route member **and** every member-homed segment home (exit `3` otherwise). |
+| `entries` | []object | `[]` | Declared routes; an empty/omitted list with an enabled block is the **cleanup-only form** — it plans deletion of every managed route no longer declared on the observed members. |
+| `entries[].member` | string | — (required) | Logical member name (`hosts:` key or cluster member). A member outside an explicit `members:` scope is exit `3`. |
+| `entries[].destination` | string | — (required) | IPv4 or IPv6 CIDR. Canonicalised with `net/netip` (host bits masked). A default route (`/0`) is rejected; multicast, the IPv4 broadcast address and IPv4-mapped IPv6 forms are rejected. |
+| `entries[].via` | string | — (required) | Gateway IP in the same address family as `destination`. Hostnames, interface names and IPv6 zones are rejected; the unspecified address is rejected. |
+| `entries[].metric` | int | omitted = unpinned | Optional metric pin, 0–4294967295. **Omitted is not 0:** an unpinned route is compared by next hop/device only, because the kernel picks a family default (IPv4 static `0`, IPv6 static `1024`, connected `0`/`256`) that is not part of the declared intent; plan never reports metric drift for it. An explicit `metric: 0` on an **IPv6** destination is rejected because the kernel coerces it to 1024 and it could never be observed again. |
+| `entries[].device` | string | omitted | Optional device pin: 1–15 characters from letters, digits, `_`, `.`, `-`, starting alphanumerically. |
+| `entries[].override` | bool | `false` | Explicit permission to remove a foreign (unmanaged or connected) route on the destination and install the lxm route instead. Without it a conflicting foreign route is exit `3` ("refusing to hijack a foreign route"); a foreign route that already satisfies the declaration is only observed, never adopted. Where the declared route's FIB key does not collide, the override installs the managed route first (at a non-colliding metric, so a failed add leaves the working route in place) and removes the foreign routes afterwards; when the declared metric collides with a foreign route's key, the exact foreign route is deleted first with rollback commands. The plan prints a warning. |
+
+**Identity and drift.** `(member, destination)` is the route identity. Duplicate declarations in
+one file are exit `3`; identical duplicates across files dedupe; the same identity with different
+attributes across files is exit `3` citing both files. The drift table:
+
+| Live state | Plan |
+| :-- | :-- |
+| no route for the destination | `create_route` |
+| one managed route with the declared attributes | no step (converged) |
+| managed route with different `via`/`device`/pinned `metric` | `update_route` (diff; delete-and-add with rollback) |
+| extra managed routes for the same destination | `update_route`/`delete_route` for the extras (converge on one) |
+| managed route no longer declared on an observed member | `delete_route` (the protocol tag is the attribution) |
+| foreign route that already satisfies the declaration | `check_route` observation + warning (never touched) |
+| foreign route with different intent, `override: false` | exit `3` |
+| foreign route with different intent, `override: true` | `update_route` + warning; the foreign route is removed |
+| managed route with an unmodellable shape (multipath, no gateway) | `check_route` observation + warning (never deleted) |
+
+**Execution.** The route phase runs after the pre-instance network phase and before any instance
+mutation; a failure aborts the apply. Commands are exactly
+`ip [-6] route add|del|replace <dst> via <gw> [dev D] [metric M] proto P`. Apply re-observes live
+state before executing (stale plans do not fail or double-delete) and re-observes after executing
+(a surviving foreign route or missing managed route is exit `4`, never silent success). The plane is
+**not reboot-persistent**: re-run `lxm apply` after a reboot.
+
+**Cleanup scope.** Deleting the whole `host_routes:` block disables the plane — lxm keeps no hidden
+state and cannot know it once owned routes. Removing the last **explicit** entry for a member
+therefore needs a cleanup-only block that keeps that member in scope
+(`host_routes: {members: [<member>]}`). Removing a **member-homed vswitch** is cleaned up
+automatically as long as the route plane stays enabled: the vswitch's home member is part of the
+auto-computed scope whenever any member-homed segment remains declared, and its stale override
+routes on the other observed members plan as `delete_route`. A home member is observed (but carries
+no override route), which is also how re-home transitions are detected without an explicit
+`members:` list. A block that enables the plane but produces an empty scope (for example only
+`proto:` with no `members:` and no entries/segments) is valid but observes nothing; `plan` warns
+that no member is observed and no orphaned route can be cleaned up — declare `members:` to own the
+route plane.
+
+**Compile canonicalisation.** `lxm compile` emits the normalised authoring form: destinations are
+masked (`10.99.13.7/24` → `10.99.13.0/24`), `via` is the canonical IP string, duplicate/unsorted
+`members:` entries are deduplicated and sorted, and the default `proto` (88) is omitted from the
+compiled output. `hosts:` targets are preserved verbatim (they are not secrets, but they are the
+place privileged access is declared).
+
+**Known limits.** No policy-routing tables, no default routes, no dynamic protocols, and no sysctl
+management; lxm warns when a member does not forward packets (`net.ipv4.ip_forward=0`) or when a
+home member's forwarding state cannot be read. Routes in non-`main` tables and multipath routes are
+not modelled.
+
+See [Managing host routes](../howto/manage-host-routes.md) for the task guide and `ROUTES-SPEC.md`
+for the feature contract.
+
+---
+
 ## Virtual switches (`vswitches`)
 
 Fleet-scoped declaration of provider-managed virtual switches (Linux bridges or multi-node OVN overlay switches) that lxm creates, owns, and reconciles. Usually
@@ -421,6 +586,11 @@ vswitches:
     ipv4: 10.70.0.1/24
     group: lab
     host_access: true      # bridge-only: allow ingress from this bridge's gateway
+
+  - name: l3-node2
+    ipv4: 10.99.12.1/24
+    member: node2          # home this segment on one cluster member
+    via: 10.30.1.107       # underlay next hop used by the derived routes
 ```
 
 | Field | Type | Default | Rules |
@@ -437,14 +607,27 @@ vswitches:
 | `mtu` | int | — | Optional MTU override (maps to `bridge.mtu` on OVN; must be ∈ [576, 65535]). |
 | `host_access` | bool | `false` | Bridge-only opt-in: emit ingress `allow source=<gateway>/32 destination=<subnet>` (G10/R11) so the LXD host is not blocked by the ACL default-reject. Requires `group`; rejected on `type: ovn` in v1. |
 | `config` | map[string]string | — | Optional backend-specific passthrough options (managed keys take strict precedence). |
+| `member` | string | — | **Bridge-only segment home.** Declares which cluster member *homes* the segment. The Incus/LXD network object is still created cluster-wide (daemon contract — a member-local managed network is impossible), so lxm additionally derives a managed `override` route for the subnet on every **other** cluster member via the home member's underlay address, removing the connected-route black hole. Requires a clustered provider (standalone host is exit `3`); the member must be a known cluster member or declared under `hosts:`; the home member's address comes from `hosts[member]`'s ssh target or the cluster member's API URL unless `via:` overrides it. Rejected on `type: ovn` (routed by the OVN fabric, not host routes). Re-homing an existing segment is a hard error with remediation instructions because a previously destroyed connected route is not restored automatically. |
+| `via` | string | — | Underlay IPv4 next hop for the override routes derived from `member:` (for example when the member is local or its API URL is not the routing underlay). Must resolve to an IPv4 address; it becomes the route gateway. |
 
 Validation (Go-side, exit 3): `ipv4` must parse as a CIDR whose address is the first usable host
 (`10.10.50.1/16` is rejected — it is not the first host of `10.10.0.0/16`); prefix length must be
 `/8`–`/29`; `parent` is required for `type: ovn`; `driver` is bridge-only; names must be unique; subnets must not overlap; `internet: false` requires a `group`; `host_access: true` requires a `group` and is rejected on `type: ovn`.
+`member:`/`via:` are only meaningful on `type: bridge` segments and are checked again at plan time
+against the live cluster membership (see [Host routes](#host-routes-host_routes) for the derived
+route mechanics).
 
 An **ungrouped** vswitch is managed for addressing only — stock open routing, no ACLs. Removing
 a `group` later detaches the ACL and leaves it unmanaged. Removing a vswitch from the manifests
 stops managing it; lxm never deletes networks.
+
+!!! note
+
+    **Member-homed segments and workload placement.** The segment's subnet is routed to its home
+    member, but every member still holds the bridge and its address (the Incus contract). Instances
+    attached to a member-homed segment must therefore run on the home member: declare `target:` on
+    that member. `plan` warns (advisory, never an error) when a manifest `target:` or a live
+    instance's `location` disagrees with the segment's home and names the segment.
 
 ---
 
@@ -475,7 +658,7 @@ network_policy:
 * An `allow` with `from == to` is a no-op (intra-group is already allowed) and is flagged by a plan
   warning.
 * `internal_cidrs` adds operator-declared networks to the **internal set** that `internet: true`
-  groups may not reach — this is the remedy for the [non-RFC1918 host-address caveat](../howto/configure-networking.md#internal_cidrs--declaring-more-internal-space).
+  groups may not reach — this is the remedy for the [non-RFC1918 host-address caveat](../howto/configure-networking.md#internal_cidrs-declaring-more-internal-space).
 
 `ingress_allow` is an optional fleet-scoped list of **ingress-only** grants:
 
@@ -496,7 +679,7 @@ network_policy:
   * When `internet: true`, **G8** resolver `/32` carveouts allow DNS queries to internal/RFC1918 upstream resolvers derived in order (explicit `DNSResolvers` → vswitch `dns.nameservers` → parent `dns.nameservers` → parent `ipv4.address` gateway), while public resolvers (like `1.1.1.1`) pass through the internet wildcard without needing carveouts.
   * When `internet: false`, explicit port 53 (UDP & TCP) reject rules are generated targeting derived upstream resolvers, while preserving in-subnet resolvers for intra-subnet DNS. If upstream resolvers cannot be derived, a plan warning is emitted prompting for `dns.nameservers`.
 
-See [Configuring Networking → Managed virtual switches & network segmentation](../howto/configure-networking.md#managed-virtual-switches--network-segmentation) for the full model,
+See [Configuring Networking → Managed virtual switches & network segmentation](../howto/configure-networking.md#managed-virtual-switches-network-segmentation) for the full model,
 the `parent:` join pattern, and the caveats.
 
 ---
@@ -656,6 +839,13 @@ A per-instance declaration of how the instance participates in a routing fabric.
 **observation model**: lxm uses it to check topology invariants and to run live probes, but never
 generates FRR configuration and never manages the routing daemon.
 
+!!! note
+
+    `routing:` describes **dynamic** routing inside instances and is verification-only. To install
+    **static kernel routes on the fleet members** (for example a cross-host L3 segment), use
+    [`host_routes:`](#host-routes-host_routes) or a member-homed vswitch segment — lxm owns those
+    routes and reconciles them.
+
 ```yaml
 routing:
   daemon: frr
@@ -744,6 +934,10 @@ A fleet-scoped block declaring Open vSwitch state that lxm owns outright — the
 does not expose. **A bridge is Incus-managed (`vswitches:` with `driver: openvswitch`) or
 lxm-managed (`ovs.bridges[]`), never both**; declaring both is a plan error (exit 3).
 
+`ovs.hosts:` is the OVS-local transport form; top-level [`hosts:`](#host-transports-hosts) is the
+general fleet transport registry (OVS falls back to it). `l3_ports[]` creates OVS **interfaces**,
+not kernel **routes** — use [`host_routes:`](#host-routes-host_routes) for static routes.
+
 ```yaml
 ovs:
   cookie_prefix: "0x6c78"          # 16-bit tag identifying lxm-owned flows
@@ -800,22 +994,76 @@ See [`OVS-SPEC.md`](https://github.com/aiyor/lxm/blob/main/OVS-SPEC.md) for the 
 
 ## Recipes
 
-Recipes are provisioning scripts that run inside the container during `apply`. The supported v2 form is a list of groups, each with an optional `run_as` user (default `root`) and a non-empty `scripts` list:
+Recipes are provisioning scripts that run inside the instance during `apply`, after the instance
+exists and its readiness gates pass. The supported v2 form is a list of groups, each with an
+optional `run_as` user (default `root`), a non-empty `scripts` list, and an optional `rerun` policy:
 
 ```yaml
 recipes:
-  - run_as: root
-    scripts:
-      - recipes/bootstrap.sh
+  - recipes/bootstrap.sh            # bare path: run_as root, rerun on_change
+  - root: [recipes/setup.sh]        # root shorthand
   - run_as: dev
     scripts:
       - recipes/user-setup.sh
+  - run_as: root
+    rerun: always                   # opt out of digest idempotency (imperative scripts)
+    scripts:
+      - recipes/reconcile.sh
 ```
 
-* **Idempotency.** After a script runs, lxm stores a SHA-256 hash of its content in the container's config (`user.lxm.recipe.*.hash`) and skips it on later applies unless the file changed or `--force` is passed.
-* **Snapshots.** Before the first recipe runs, lxm takes a snapshot named `user.lxm.snap.<container>-<timestamp>` (unless the recipe metadata disables it). `lxm snapshot gc` cleans these up.
-* **Metadata.** A recipe can also be a YAML file (`lxm/recipe/v1`) declaring `run_as`, `env`, `sudo`, `snapshot`, `retries`, and a `scripts` list. See the `config/recipes/` examples in the repository.
-* **Shorthands.** The authoring schema also accepts a bare script-path string (`- recipes/bootstrap.sh`), a `root:` shorthand (`- root: [recipes/setup.sh]`), and legacy `scripts:`-only groups (common in v1 configs). All normalize to the object form at load time, with `run_as` defaulting to `root`; `lxm compile` emits the object form.
+* **Idempotency is per recipe.** After a recipe runs, lxm stores a digest in the instance's config
+  (`user.lxm.recipe.<id>.hash`, current value `v2:<hex>`) and skips **only that recipe** on later
+  applies unless its digest changed. `user.lxm.recipe.order` records the declared order.
+* **What the digest covers.** The script bytes (in order within a metadata recipe), the
+  **effective run-as** (metadata `run_as` → group `run_as` → `root`; the loader materialises
+  `run_as: root` for every group, so there is no fallback to the manifest `user`), plus `sudo`,
+  `snapshot`, `retries`, and `env`. Changing any of them re-runs that recipe.
+* **Upgrading does not mass re-run.** A digest written by an older lxm (bare 64-hex SHA-256) is
+  accepted when it still matches; the value is upgraded to `v2:<hex>` opportunistically without
+  executing the recipe.
+* **Reordering re-runs all; add/remove do not.** Only a change in the **relative order** of the
+  recipe hash keys common to the stored and declared lists is reorder drift: `plan` shows one
+  `reorder_recipes <recipe> on <instance> (order)` line per declared recipe, and the next apply
+  re-runs every declared recipe in the new order. Adding a recipe runs only the added recipe
+  (`reason: new`); removing one only produces `forget_recipe ... (removed)`. The order key is
+  written **only when the reorder is settled** (all selected recipes completed) — a failed,
+  interrupted, or stopped-deferred reorder keeps the old value so it is retried.
+* **Failed/incomplete recipes are retried from scratch.** A recipe selected to run but not
+  completed (failure, interrupt, deferred on a stopped/recreated guest) has its stored digest
+  **cleared**, while completed recipes keep their new digests. The next plan therefore reports
+  `run_recipe ... (new)` and retries; `reason: new` covers both a genuinely new recipe and this
+  retry, because the plan has no baseline digest to compare.
+* **Plan-visible drift.** `lxm plan`/`lxm diff` print a `Recipes:` header (`N to run, M unchanged[, K to
+  forget]`) plus one line for every recipe that runs, reorders, or is forgotten
+  (`run_recipe`/`reorder_recipes`/`forget_recipe`) with the reason (`new`, `changed
+  <old8>→<new8>`, `order`, `rerun: always`, `force`, `create`, `recreate`, `removed`). The instance's own `action` stays `noop` for recipe-only drift; gate CI on
+  `plan.summary_details.recipes_to_run`.
+* **Recreate re-runs everything.** A rebuild keeps `user.*` (including the recipe digests) but
+  replaces the root filesystem, so `recreate` re-runs every declared recipe regardless of stored
+  digests. `--force` is not needed for that re-run.
+* **`--force`** re-runs every declared recipe even when digests match (and is the separate gate for
+  destructive snapshot-purging rebuilds).
+* **Removal is cleaned up.** Removing a recipe from the manifest makes the next `plan` report
+  `forget_recipe ... (removed)`; `apply` deletes the stale `user.lxm.recipe.*.hash` key without
+  executing anything or taking a snapshot.
+* **Snapshots.** Before the first recipe that actually runs, lxm takes at most one snapshot named
+  `user.lxm.snap.<instance>-<timestamp>` (unless every running recipe disables snapshots).
+  `lxm snapshot gc` cleans these up.
+* **Stopped/deferred execution.** If recipes are selected while the guest is stopped, `apply` warns
+  `<type> "<name>" is not running; skipping N recipe(s)`. A step that itself stops the guest
+  (`stop`, `state: stopped`, `--no-start`) warns
+  `<type> "<name>" is not running after the planned stop; skipping N recipe(s)`. In both cases the
+  declared recipes are counted skipped, no digest or order key is written, and the next apply after
+  starting the instance runs them. A stopped **recreate** clears the skipped digests because the
+  rebuild already replaced the root filesystem.
+* **Metadata.** A recipe can also be a YAML file (`lxm/recipe/v1`) declaring `name`, `run_as`,
+  `env`, `sudo`, `snapshot`, `retries`, and a `scripts` list. See
+  [`docs/examples/recipes/user-setup.sh`](../examples/recipes/user-setup.sh) for working examples.
+* **Inline `run:` is not implemented yet.** The short-lived inline-body form is deliberately
+  deferred; use a committed script file.
+* **Shorthands.** A bare script path, the `root:` shorthand, and legacy `scripts:`-only groups
+  (common in v1 configs) all normalize to the object form at load time, with `run_as` defaulting to
+  `root`; `lxm compile` emits the object form.
 
 Complete example: [`recipes-demo.yaml`](../examples/recipes-demo.yaml).
 
@@ -877,22 +1125,55 @@ Complete example: [`cloud-init-demo.yaml`](../examples/cloud-init-demo.yaml) inc
 
 ## Wait & readiness
 
-Readiness gates delay recipe execution until cloud-init finishes or the container has a network address.
+Readiness gates delay recipe execution until the instance is actually bootstrapped. They run after
+a mutating step and before recipes; a converged `noop` step with no recipe work probes nothing.
 
 ```yaml
 wait:
-  agent: 2m           # default 2m for VMs (waits for guest lxd-agent handshake)
+  agent: 2m           # VMs only: guest lxd-agent boot-completion gate (default 2m)
   cloud_init: 10m     # default 10m
+  exec: 60s           # optional explicit exec-reachability gate (unset = no gate)
   network: 60s        # default 60s
   poll: 5s            # default 5s
   required: true      # default true (fail-closed)
 ```
 
-* `wait.agent`: Polling deadline for guest `lxd-agent` over virtio channel in virtual machines (default: `2m`).
-* `wait: true` / `wait: false` is accepted as a shorthand for `required: true` / `required: false` (legacy v1 style).
-* With `required: true` (the default), a readiness timeout is a hard failure: `exit 7` and recipes are skipped.
-* With `required: false`, timeouts degrade to warnings and recipes still run.
-* The `--wait` flag forces `required: true`; `LXM_WAIT_REQUIRED` can override it. See [Environment Variables](environment-variables.md).
+**Gate order:** VM agent/boot-completion → cloud-init → `wait.exec` → `wait.network`.
+
+* `wait.agent` (VMs only, default `2m`): polls `systemctl is-system-running`. Only a **boot
+  completion** state counts as ready — exit 0, or output containing `running`/`degraded`.
+  `starting` (exit 1) is not ready. `degraded` is accepted deliberately (failed units are common on
+  fresh images). If the probe is unsupported (no `systemctl` in the image), agent reachability is
+  accepted.
+* `wait.cloud_init` (default `10m`): runs `cloud-init status --wait`. A missing cloud-init (exec
+  error/exit 127/"executable file not found") does **not** fail the apply: lxm warns `cloud-init not
+  installed on <type> "<name>"; falling back to exec readiness` and continues to the remaining
+  gates. A **non-missing** exec error is a `PROVIDER_ERROR` (exit `4`, retryable) regardless of
+  `required`; a non-zero cloud-init status is a timeout (exit `7` when `required`, a soft warning
+  otherwise).
+* `wait.exec` (unset by default): polls `/bin/sh -c "exit 0"`. This is the explicit, opt-in
+  fail-closed readiness check for images without usable cloud-init (and an independent
+  reachability check when cloud-init is installed). With `required: true` a timeout exits 7
+  (`exec readiness probe timed out after ...`).
+* `wait.network` (default `60s`): polls `hostname -I` for an assigned address. A missing `hostname`
+  binary warns `hostname not installed on <type> "<name>" (skipping network wait)` and skips the
+  gate. After a **missing cloud-init** the implicit default network gate is suppressed (so an image
+  without cloud-init does not fail a create — issue #34 contract); the network gate still runs when
+  it was **explicitly declared** (`wait.network:` present) or when `wait.exec` is set. If
+  cloud-init is missing and neither fallback was declared, lxm warns `no readiness gate available
+  on <type> "<name>" (no cloud-init; declare wait.exec to fail closed)` and proceeds without a
+  readiness check. Declare `wait.exec` to fail closed on such images.
+* `wait: true` / `wait: false` is accepted as a shorthand for `required: true` / `required: false`
+  (legacy v1 style).
+* With `required: true` (the default), a timeout in an **enabled** gate is a hard failure: `exit 7`
+  and recipes are skipped. With `required: false`, timeouts degrade to warnings and recipes still
+  run.
+* **A missing cloud-init alone is never a failure** (it must not fail an otherwise successful
+  create — issue #34). Failing closed on such an image is opt-in via `wait.exec`.
+* **Precedence for the final `required` value:** `--wait` (always forces `true`) → the
+  `LXM_WAIT_REQUIRED` environment variable (`true`/`1` = required, anything else = soft) →
+  `wait.required` from the manifest (merged; default `true`). `LXM_WAIT_REQUIRED` can override the
+  manifest but **not** `--wait`. See [Environment Variables](environment-variables.md).
 
 ---
 
@@ -974,7 +1255,7 @@ ssh_keys:
 | Base manifest with `name` or `image` | `exit 3` |
 | `_`-prefixed file without `base: true` | `exit 3` |
 | `_`-prefixed base not `include:`d by any leaf | skipped: not loaded, fleet-scoped state not applied (no error) |
-| Instance manifest with only fleet-scoped state (`vswitches`/`network_policy`/`ovs`/`assertions`) and no `name`/`image` | `exit 3` with a hint to mark it `base: true` and `include:` it |
+| Instance manifest with only fleet-scoped state (`vswitches`/`network_policy`/`ovs`/`hosts`/`host_routes`/`routing`/`assertions`) and no `name`/`image` | `exit 3` with a hint to mark it `base: true` and `include:` it |
 | Mount source that is not absolute (resolved) | `exit 3` |
 | Mount destination `/`, `/proc`, `/sys`, `/dev` | `exit 3` |
 | Duplicate mount path or network name | `exit 3` |
@@ -995,6 +1276,22 @@ ssh_keys:
 | Assertion name declared twice with different specs | `exit 3` |
 | Invalid `ovs:` (bridge/flow/port names, duplicate ids, bad match/actions, unresolvable `member`) | `exit 3` |
 | Bridge declared in both `vswitches:` (`driver: openvswitch`) and `ovs.bridges[]` | `exit 3` (exactly one owner) |
+| Invalid `hosts:` key/target (bad name grammar, non-`local`/`ssh://` target, password in the URL, empty user, path/query/fragment, port outside 1–65535) | `exit 3` |
+| A transport key declared with two different targets (`hosts:` vs `hosts:`, `hosts:` vs `ovs.hosts:`, or across sibling manifests) | `exit 3` citing both files |
+| `host_routes.proto` out of 1–255, reserved protocol value, or conflicting `proto` across loaded manifests | `exit 3` |
+| `host_routes.entries` destination not a CIDR, a default route (`/0`), multicast/broadcast, or host bits set after canonicalisation | `exit 3` |
+| `host_routes.entries` `via` not an IP, unspecified/multicast/zoned, or not the same family as `destination` | `exit 3` |
+| `host_routes.entries` `metric` out of 0–4294967295, or `metric: 0` on an IPv6 destination (kernel coerces to 1024) | `exit 3` |
+| `host_routes.entries` `device` grammar invalid, duplicate `(member, destination)` in one file, or conflicting attributes across files | `exit 3` |
+| A route member outside an explicit `host_routes.members:` scope (including a derived #45 route) | `exit 3` |
+| `vswitches[].member` on a standalone (non-clustered) provider, an unknown member name, `type: ovn`, or a segment without an IPv4 subnet | `exit 3` at plan time |
+| `vswitches[].member` re-home transition (stale override on the new home) | `exit 3` at plan time with re-create instructions |
+| Foreign/connected route on a declared destination without `override: true` | `exit 3` at plan time ("refusing to hijack a foreign route") |
+| Host-route transport failure (permission/CAP_NET_ADMIN, missing `ip`, ssh BatchMode auth/known_hosts) or failed post-apply route verification | `exit 4` |
+| Recipe file missing/unreadable/malformed at plan time | `exit 3` |
+| Two recipes of one instance map to the same `user.lxm.recipe.<id>.hash` key | `exit 3` |
+| `rerun:` value other than `always`/`on_change` | `exit 3` |
+| Two loaded manifests disagree on `target:`/`remote:`/`provider:`/`project:` | `exit 3` |
 | `image: local:` with an empty or malformed provider-local reference | `exit 3` |
 | `image_remotes` declares the reserved name `local` | `exit 3` |
 | Unbound `{{ .Vars.* }}` / `{{ .Env.* }}` | `exit 3` |

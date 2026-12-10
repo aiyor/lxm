@@ -43,11 +43,17 @@ messages.
 | **#31** | Mixed-MTU paths silently drop packets | static `mtu/mixed-path`; live `path-mtu` payload probes |
 | **#32** | Seven one-off checks were proposed; the feature should be one assertion model | this uniform `assertions:` schema + `internal/assert` + `lxm verify` |
 
+> **Not this feature.** Static FIB routes declared under `host_routes:` (and the routing half of
+> member-homed vswitch segments, `vswitches[].member`) are a **separate managed-state feature**
+> owned by [`ROUTES-SPEC.md`](ROUTES-SPEC.md) (issues #45/#46). They do not extend this observation
+> model; §2 records the carve-out explicitly.
+
 ### 1.2 Locked design principles
 
 1. **Observation, never generation.** lxm does not write FRR configuration, does not start, stop or
    reload the routing daemon, and does not implement BGP. `routing:` is an assertion model
-   (§2).
+   (§2). Static kernel routes declared under `host_routes:` are **not** generated from `routing:`;
+   they are an explicitly declared, separately owned managed plane (carve-out in §2).
 2. **Declared intent is the source of truth.** A check compares the manifest to the live instance;
    if the operator configures FRR differently, lxm reports drift rather than repairing it.
 3. **A check that cannot run is a skip.** Missing `vtysh`, missing `ping`, an unreachable instance,
@@ -73,6 +79,22 @@ messages.
   manifests; off-fleet routers are not modelled.
 - **No agent on the provider host.** Probes run through the provider exec API inside the target
   instance, so local and remote providers work identically.
+
+### 2.1 Carve-out — host routes are a different plane
+
+The claim "routing is not reconciled" above is deliberately scoped to **this feature**. It does not
+contradict the `host_routes:` plane:
+
+| Declared state | Model | Reconciled? |
+| :-- | :-- | :-- |
+| `routing:` / `assertions:` | declarative **intent + assertions** about a routing fabric that an external daemon (FRR) owns | **No** — static checks are advisory, live probes are observations, `lxm` never configures FRR and never repairs its FIB |
+| `host_routes:` | explicitly declared **static kernel FIB entries** in the main table, tagged with an lxm-owned kernel protocol (`proto`) | **Yes** — create/update/delete are planned and applied (ROUTES-SPEC §4–§7); lxm owns exactly the routes carrying its tag |
+| `vswitches[].member` | routing **home** of a member-homed segment | **Yes** — lxm derives and reconciles managed override routes on the other cluster members (ROUTES-SPEC §8, NETWORK-SPEC §8.7) |
+
+The distinction is ownership, not vocabulary: lxm reconciles FIB entries it can attribute to itself
+via the RTPROT tag and never manages a routing daemon, a dynamic protocol, a policy table or a
+default route (ROUTES-SPEC §12). `routing:`/`assertions:` remain observation-only even when
+`host_routes:` is declared.
 
 ## 3. Manifest Schema
 
@@ -771,3 +793,6 @@ go run ./cmd/lxm verify --static-only docs/examples/routing/
 - **Live probes are not a readiness gate.** `apply` runs them once after convergence, but they are
   observations: a failing assertion leaves the fleet as applied and never triggers a rollback or a
   retry. `lxm verify` re-runs them on demand without touching anything.
+- **This feature does not reconcile the fabric.** Routes that lxm *does* own are the explicitly
+  declared static entries of `host_routes:` (ROUTES-SPEC); the routing daemon's RIB/FIB, BGP
+  policy, `routing:` intent and `assertions:` remain observation-only and are never repaired.

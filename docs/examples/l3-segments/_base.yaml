@@ -1,0 +1,38 @@
+schema: lxm/config/v2
+base: true
+
+# Fleet transport registry (issue #46): one entry per host lxm may run privileged
+# commands on. `local` means "this machine"; an ssh:// target must use key auth
+# (BatchMode=yes) and a user that can change kernel state. Replace the
+# placeholder address with the real underlay address of your second member.
+hosts:
+  lab: local
+  node2: ssh://root@10.30.1.107
+
+# Member-homed L3 segments (issue #45). The Incus network stays cluster-wide;
+# lxm derives an override route for each subnet on every *other* member via the
+# home member's underlay address. Instances for a segment must run on its home
+# member. A fleet spanning cluster members is applied per target (one directory
+# or one manifest per member, because one lxm invocation resolves a single
+# target), so the leaf manifests below intentionally do not set target:; see
+# docs/howto/manage-host-routes.md and README.md in this directory.
+vswitches:
+  - name: l3-lab
+    ipv4: 10.99.11.1/24
+    member: lab
+  - name: l3-node2
+    ipv4: 10.99.12.1/24
+    member: node2
+    via: 10.30.1.107
+
+# Explicit host routes (issue #46) still work alongside derived segment routes:
+# declare a route that no vswitch segment implies, or override the derivation
+# for one destination. `members:` is the explicit ownership/observation scope and
+# must list every derived-route target and every member-homed segment home.
+host_routes:
+  proto: 88
+  members: [lab, node2]
+  entries:
+    - member: lab
+      destination: 10.99.13.0/24
+      via: 10.30.1.107

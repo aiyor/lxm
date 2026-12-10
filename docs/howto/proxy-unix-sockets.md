@@ -183,7 +183,8 @@ as `ports:`.
 
 ```text
 $ lxm status --provider lxd sockets-demo
-Container:     sockets-demo
+Instance:      sockets-demo
+Type:          container
 Status:        Running (Code 103)
 Architecture:  x86_64
 IP Address:    10.171.13.109

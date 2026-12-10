@@ -1,0 +1,16 @@
+schema: lxm/config/v2
+include:
+  - _base.yaml
+name: l3-lab-01
+status: present
+image: ubuntu:24.04
+sudo: false
+inject_ssh_keys: false
+# Placement: this instance must run on member "lab" (the segment home).
+# Set target: lab only when applying this manifest from a per-target directory;
+# a directory whose manifests declare different targets cannot be planned in
+# one invocation.
+networks:
+  - name: eth0
+    ipv4: 10.99.11.10
+    parent: l3-lab

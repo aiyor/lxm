@@ -181,3 +181,41 @@ func TestFakeDriver_CreateNetwork_Types(t *testing.T) {
 		t.Errorf("expected testovn0 to be deleted")
 	}
 }
+
+func TestFakeDriver_LocalMemberName(t *testing.T) {
+	ctx := t.Context()
+
+	d := fake.New()
+	name, err := d.LocalMemberName(ctx)
+	if err != nil || name != "local" {
+		t.Fatalf("default LocalMemberName = %q, %v; want \"local\"", name, err)
+	}
+
+	d.LocalMemberNameValue = "node2"
+	name, err = d.LocalMemberName(ctx)
+	if err != nil || name != "node2" {
+		t.Fatalf("configured LocalMemberName = %q, %v; want \"node2\"", name, err)
+	}
+}
+
+// TestFakeDriver_TransportIdentity proves the fake defaults to a host-local
+// endpoint and can be pinned remote/targeted for routing tests (P1-1).
+func TestFakeDriver_TransportIdentity(t *testing.T) {
+	t.Parallel()
+	driver := fake.New()
+	if !driver.IsLocalEndpoint() {
+		t.Error("the fake must default to a host-local endpoint")
+	}
+	if driver.TargetNode() != "" {
+		t.Errorf("TargetNode = %q, want empty", driver.TargetNode())
+	}
+	remote := false
+	driver.LocalEndpointValue = &remote
+	if driver.IsLocalEndpoint() {
+		t.Error("LocalEndpointValue=false must pin a remote endpoint")
+	}
+	targeted := driver.UseTarget("node2")
+	if targeted.TargetNode() != "node2" {
+		t.Errorf("TargetNode = %q, want node2", targeted.TargetNode())
+	}
+}

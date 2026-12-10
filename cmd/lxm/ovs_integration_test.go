@@ -98,7 +98,7 @@ func TestRun_Plan_OvsSteps(t *testing.T) {
 		t.Fatalf("plan returned %d, want 0. Stderr: %s", code, stderr.String())
 	}
 	out := stdout.String()
-	for _, want := range []string{"OVS: 2 step(s)", "create_bridge ovslab0", "reconcile_flows ovslab0"} {
+	for _, want := range []string{"OVS: 2 change(s), 2 step(s)", "create_bridge ovslab0", "reconcile_flows ovslab0", "not marked lxm-managed"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("plan output missing %q:\n%s", want, out)
 		}
@@ -106,10 +106,10 @@ func TestRun_Plan_OvsSteps(t *testing.T) {
 	if fakeMgr.planned != 1 {
 		t.Errorf("expected one OVS plan call, got %d", fakeMgr.planned)
 	}
-	// Raw-OVS warnings must reach the plan warning surface, not get lost on
-	// the steps (foreign flows / ownership ambiguity).
-	if !strings.Contains(stderr.String(), "not marked lxm-managed") {
-		t.Errorf("expected the raw-OVS ownership warning on stderr, got: %s", stderr.String())
+	// Raw-OVS step warnings are rendered inline under their step (once), not
+	// repeated in the aggregate Warning: block (issue #47 nearby defect N8).
+	if strings.Contains(stderr.String(), "not marked lxm-managed") {
+		t.Errorf("raw-OVS step warning should not be repeated on stderr, got: %s", stderr.String())
 	}
 
 	stdout.Reset()

@@ -24,6 +24,9 @@ type Driver struct {
 	client  incus_client.InstanceServer
 	project string
 	target  string
+	// localEndpoint marks a host-local Unix-socket connection: only then may
+	// the daemon's local member name mean "the machine lxm runs on".
+	localEndpoint bool
 }
 
 var _ provider.Driver = (*Driver)(nil)
@@ -73,7 +76,9 @@ func NewUnixDriver(socket string) (*Driver, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NewDriver(client), nil
+	driver := NewDriver(client)
+	driver.localEndpoint = true
+	return driver, nil
 }
 
 // NewRemoteDriver connects to a remote Incus HTTPS endpoint.
@@ -94,19 +99,32 @@ func (d *Driver) UseProject(project string) provider.Driver {
 		project = "default"
 	}
 	return &Driver{
-		client:  d.client.UseProject(project),
-		project: project,
-		target:  d.target,
+		client:        d.client.UseProject(project),
+		project:       project,
+		target:        d.target,
+		localEndpoint: d.localEndpoint,
 	}
 }
 
 func (d *Driver) UseTarget(targetNode string) provider.Driver {
+	var client incus_client.InstanceServer
+	if d.client != nil {
+		client = d.client.UseTarget(targetNode)
+	}
 	return &Driver{
-		client:  d.client.UseTarget(targetNode),
-		project: d.project,
-		target:  targetNode,
+		client:        client,
+		project:       d.project,
+		target:        targetNode,
+		localEndpoint: d.localEndpoint,
 	}
 }
+
+// IsLocalEndpoint reports whether this driver speaks to the daemon over a
+// host-local Unix socket (see provider.Driver).
+func (d *Driver) IsLocalEndpoint() bool { return d.localEndpoint }
+
+// TargetNode reports the UseTarget value ("" when untargeted).
+func (d *Driver) TargetNode() string { return d.target }
 
 func (d *Driver) clusterClient() incus_client.InstanceServer {
 	if d.target != "" {
@@ -585,6 +603,21 @@ func (d *Driver) IsClustered(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	return server.Environment.ServerClustered, nil
+}
+
+// LocalMemberName reports the local cluster member name from the daemon's
+// server environment (Environment.ServerName), which is authoritative for "is
+// this member the machine lxm runs on?". It is empty when the provider is not
+// clustered.
+func (d *Driver) LocalMemberName(ctx context.Context) (string, error) {
+	server, _, err := d.client.GetServer()
+	if err != nil {
+		return "", err
+	}
+	if !server.Environment.ServerClustered {
+		return "", nil
+	}
+	return server.Environment.ServerName, nil
 }
 
 func (d *Driver) GetClusterMembers(ctx context.Context) ([]provider.ClusterMember, error) {

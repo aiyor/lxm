@@ -336,7 +336,10 @@ Then preview the reconciliation plan:
 
 ```text
 $ lxm plan docs/examples/
-Plan: 9 to create, 0 to update, 0 to recreate, 0 to delete, 1 noop across 10 manifest(s)
+Plan: 13 to create, 0 to update, 0 to recreate, 0 to delete, 1 noop across 10 manifest(s)
+Recipes: 2 to run, 0 unchanged
+  run_recipe bootstrap on recipes-demo (create)
+  run_recipe user-setup on recipes-demo (create)
 Network: 4 step(s)
   create_acl lxm-ovnbr0
   create_acl lxm-vmbr0
@@ -344,7 +347,10 @@ Network: 4 step(s)
   create_vswitch ovnbr0
 ```
 
-`plan` reads every manifest in the directory, compares it against live LXD state, and prints the summary — without changing anything.
+`plan` reads every manifest in the directory, compares it against live provider state, and prints
+the summary — without changing anything. The headline folds instance **and** network/OVS/host-route
+steps (9 instance creates + 4 network creates above), the `Recipes:` lines show provisioning work
+that will run, and `to start`/`to stop` clauses appear only when a power transition is pending.
 
 ## 10. Adopt existing containers
 

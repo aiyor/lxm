@@ -103,6 +103,17 @@ The fields that matter most:
 * **`mirrors[].output_port`** must already be attached to the bridge or be one of the declared
   `l3_ports[]` names.
 
+!!! note
+
+    `ovs.hosts:` is the OVS-local transport form. The general fleet transport registry is the
+    top-level [`hosts:`](../reference/manifest.md#host-transports-hosts); OVS resolves a missing `ovs.hosts` key
+    through it (a key must not have two conflicting targets).
+
+    `l3_ports[]` creates an OVS **interface** on the local switch; it does not create kernel
+    **routes**. If you need a route to another subnet or host, use
+    [`host_routes:`](../reference/manifest.md#host-routes-host_routes) (or a member-homed vswitch
+    segment) — see [Managing host routes](manage-host-routes.md).
+
 Then include the base from an instance manifest:
 
 ```yaml
@@ -267,7 +278,11 @@ cookie belong to someone else and lxm will never change or delete them.
 | `ovs command failed on host "lab" … ssh: … Connection refused` (`4`) | Remote transport is not reachable (or the key prompts) | Check the `ovs.hosts` target and that `ssh -o BatchMode=yes` works. |
 | Warning: `bridge "x" exists and is not marked lxm-managed; it may be owned by Incus` | You declared a bridge lxm did not create | Verify who owns it. If Incus created it, use a different name — do not dual-manage. |
 | Warning: `N foreign flow(s) … left untouched` | Another controller installed flows on the bridge | Expected and safe: lxm never touches them. Give the other controller a different cookie tag. |
-| Warning: `internal port "p" … is not declared; left in place` | An internal port exists that the manifest no longer declares | lxm never deletes it. Delete it manually or add it back to `l3_ports[]`. |
+| Warning: `internal port "p" on bridge "x" is not declared; left in place (lxm never deletes undeclared OVS ports — delete it manually or pass --quiet-warnings)` | An internal port exists that the manifest no longer declares | lxm never deletes it. Delete it manually, add it back to `l3_ports[]`, or pass `--quiet-warnings` to hide the recurring text warning (JSON keeps it). |
+
+The same never-delete warnings cover undeclared mirrors, QoS policing, NetFlow/sFlow telemetry and
+lxm-managed bridges. They recur on every plan/apply until you resolve them; `--quiet-warnings`
+suppresses the text lines only, and `lxm plan --format json` still lists them in `warnings`.
 
 Exit codes follow the standard catalogue: `2` usage, `3` config/plan error, `4` provider/transport
 error, `5` manifest target not found ([Results & Exit Codes](../reference/results-and-exit-codes.md)).

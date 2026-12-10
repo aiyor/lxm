@@ -1,6 +1,6 @@
 # Mounting Host Directories
 
-This guide shows you how to share host directories with containers using the four mount authoring styles, and what lxm validates before it lets a mount through.
+This guide shows you how to share host directories with instances using the four mount authoring styles, and what lxm validates before it lets a mount through.
 
 ## Prerequisites
 
@@ -126,7 +126,7 @@ Create the directory (or fix the path), then plan and apply:
 $ lxm plan config/dev.yaml
 Plan: 1 to create, 0 to update, 0 to recreate, 0 to delete, 0 noop across 1 manifest(s)
 $ lxm apply config/dev.yaml
-Applied 1 step(s) across 1 container(s)
+Applied 1 change(s) across 1 instance(s); 0 unchanged
 ```
 
 Confirm the device landed on the container:

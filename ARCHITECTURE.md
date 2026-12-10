@@ -16,6 +16,7 @@ The architecture is guided by nine foundational design principles:
 8. **Selectable & Bounded Parallel Fleet Operations**: Targeting uses expressive selector algebra (union across groups, intersection with names). Fleet execution is bounded and attributable per-container.
 9. **Leverage Quality Open Source**: Built using canonical Go libraries (`cobra`, `yaml.v3`, Incus Go SDK `github.com/lxc/incus/v7/client`, LXD client SDK `github.com/canonical/lxd/client`, `cuelang.org/go`, `x/term`, `errgroup`).
 10. **Tagged & Enumerable Ownership**: Every object `lxm` creates — instances, networks, ACLs, devices, storage volumes, snapshots, images — is tagged with `user.lxm.managed: "true"` (plus provenance keys where useful), and every tagged object is discoverable through a single inventory surface. Ownership is marker-based, never name-based (see §4.5). Raw-OVS state extends this with a cookie range for flows (declared `id` → cookie) and an explicit Incus-managed XOR lxm-managed invariant per bridge.
+    One resource cannot carry `user.*` at all: **kernel routes** have no user metadata, so the host-route plane uses the kernel's own RTPROT tag (`proto`, default 88) as its enumerable ownership marker — the FIB-native analogue of `user.lxm.managed` (§4.5).
 
 ---
 
@@ -32,6 +33,8 @@ graph TD
     CLI --> Remote["internal/provider/remote (mTLS, Trust & Remotes Config)"]
     CLI --> Assert["internal/assert (Static Topology & Live Data-Plane Probes)"]
     CLI --> OVS["internal/ovs (Raw Open vSwitch Reconciler & Transport)"]
+    CLI --> Hostexec["internal/hostexec (Shared Host Transport)"]
+    CLI --> Routes["internal/routes (Host FIB Reconciler)"]
 
     Config --> Recipe["internal/recipe (Recipe Metadata & Script Validation)"]
     Config --> Proxy["internal/proxydevice (Shared Proxy Ownership & Namespace)"]
@@ -47,6 +50,10 @@ graph TD
     Assert --> Config
     OVS --> Plan
     OVS --> Config
+    OVS --> Hostexec
+    Routes --> Hostexec
+    Routes --> Plan
+    Routes --> Config
     Plan --> Provider["internal/provider (Driver Interface & Models)"]
     Apply --> Provider
     Apply --> Recipe
@@ -73,12 +80,14 @@ graph TD
 * **`internal/provider/common`**: Single-sourced cross-provider mechanics shared by every driver — error/ETag classification, `boot.mode` ↔ `security.secureboot`/`security.csm` translation (VM-gated), byte-size parsing, user-env/UID resolution, IPv4 extraction, async-operation waiting, and interactive-terminal exec. Keeps the LXD and Incus drivers as thin SDK mappings.
 * **`internal/provider/fake`**: `FakeDriver`, the universal in-memory `provider.Driver` used by the entire test suite (instances, snapshots, volumes, networks, ACLs, images, cluster, projects) with thread safety and seeding helpers.
 * **`internal/provider/remote`**: Manages remote endpoints in `~/.config/lxm/remotes.yaml` with file locking (`remotes.lock`), generates client mTLS certificate pairs (`client.crt`/`client.key`), provides trust-token enrollment, and resolves target drivers dynamically.
-* **`internal/plan`**: Implements the reconciliation diff engine. Compares compiled `Manifest` objects against provider instance and network states to generate deterministic `Plan` objects comprising actionable `Step` items (`create`, `update`, `recreate`, `delete`, `start`, `stop`) plus fleet-scoped `NetworkStep`, `OVSStep` and `CheckResult` entries. Owns published-port and Unix-socket proxy device diffing/repair, unmarked-device collision errors, proxy plan warnings, and listener-handoff detection for both `ports:` and `sockets:`.
-* **`internal/apply`**: Executes computed `Plan` steps against the provider driver. Enforces Optimistic Concurrency Control (OCC) via single-step ETag discipline, manages automatic snapshots, executes recipes, handles operation cancellation (`op.Cancel()`), orchestrates network creation with member staging and polling, and purges host keys on container deletion/recreate.
+* **`internal/plan`**: Implements the reconciliation diff engine. Compares compiled `Manifest` objects against provider instance and network states to generate deterministic `Plan` objects comprising actionable `Step` items (`create`, `update`, `recreate`, `delete`, `start`, `stop`) plus fleet-scoped `NetworkStep`, `OVSStep`, `RouteStep` and `CheckResult` entries. Owns published-port and Unix-socket proxy device diffing/repair, unmarked-device collision errors, proxy plan warnings, and listener-handoff detection for both `ports:` and `sockets:`. `Summarize` folds every executable plane (instances, network, raw OVS, host routes) into the seven summary counters and returns the additive per-plane breakdown (`summary_details`); recipe work is counted separately as `recipes_to_run`.
+* **`internal/apply`**: Executes computed `Plan` steps against the provider driver. Enforces Optimistic Concurrency Control (OCC) via single-step ETag discipline, manages automatic snapshots, executes recipes, handles operation cancellation (`op.Cancel()`), orchestrates network creation with member staging and polling, runs the fleet host-route phase (after pre-instance networks, before instances) through an injected `RouteApplier`, and purges host keys on container deletion/recreate.
 * **`internal/fleet`**: Provides fleet inventory retrieval, selector evaluation (OR across repeated `-g`/`--group` flags, AND with `--name`), `KnownHostsManager` with advisory file locking (`syscall.Flock`), published-port and published-socket inventory projection, and `--prune` orphan garbage collection.
 * **`internal/recipe`**: Loads script bodies and metadata files (`lxm/recipe/v1`), validates POSIX environment variable names, executes script logic inside containers, and manages path-qualified recipe hash metadata (`user.lxm.recipe.<cleaned-relative-path>.hash`).
 * **`internal/assert`**: Implements the routing/data-plane assertion feature area (issues #27–#32). Static checks are pure manifest analysis — single-reflector SPOF, reflector-redundancy partiality, originated-prefix overlap, degenerate path-selection topologies, next-hop reachability topology, mixed-MTU paths, and assertion sanity — published as advisory `plan.CheckResult`s. Live probes execute inside declared instances through the provider exec API: ICMP/TCP reachability, DF payload probes for path MTU, and FRR `vtysh` JSON inspection (peer state/prefix counts, origination, RIB failure, path diversity). Never generates routing configuration; explicit non-goals are recorded in `ROUTING-SPEC.md`.
-* **`internal/ovs`**: Implements the raw Open vSwitch provider (issue #26): a pluggable command transport (`local` or `ssh://` per `ovs.hosts`, CLI — not OVSDB), a live-state reader (`ovs-vsctl --format=json`, `ovs-ofctl dump-flows`, `ip`), and a reconciler/executor for lxm-owned bridges, OpenFlow flows, L3 internal ports, SPAN mirrors, per-port QoS and NetFlow/sFlow. Flow identity is the declared `id` hashed into a reserved cookie tag; only lxm-cookie flows are ever deleted, foreign flows are reported and left untouched. Enforces the ownership invariant (a bridge is Incus-managed XOR lxm-managed) and classifies bridge ownership for `lxm doctor`/`lxm ovs status`.
+* **`internal/ovs`**: Implements the raw Open vSwitch provider (issue #26): a live-state reader (`ovs-vsctl --format=json`, `ovs-ofctl dump-flows`, `ip`), and a reconciler/executor for lxm-owned bridges, OpenFlow flows, L3 internal ports, SPAN mirrors, per-port QoS and NetFlow/sFlow. Flow identity is the declared `id` hashed into a reserved cookie tag; only lxm-cookie flows are ever deleted, foreign flows are reported and left untouched. Enforces the ownership invariant (a bridge is Incus-managed XOR lxm-managed) and classifies bridge ownership for `lxm doctor`/`lxm ovs status`. Command execution goes through `internal/hostexec` (`local`/`ssh://`, CLI — not OVSDB).
+* **`internal/hostexec`**: Owns the one host-command transport shared by every feature that mutates host state (raw OVS, fleet host routes): an injectable `Runner`, local argv execution, and an `ssh -o BatchMode=yes -o ConnectTimeout=10 [-p PORT] [USER@]HOST -- '<POSIX-quoted command>'` contract with no sudo injection and no interactive prompts. `internal/ovs` keeps thin aliases over it. The execution contract is specified in `OVS-SPEC.md` §8.1.
+* **`internal/routes`**: Implements the fleet host-route plane (issue #46) and the routing half of member-homed segments (issue #45): bounded live-FIB observation through `hostexec` (`ip -j route show proto <p>` plus exact-destination probes), a pure reconciler implementing the ROUTES-SPEC drift table (create/update/delete/observation, foreign-route safety, override add-before-delete, exact deletion), an executor with re-observation, post-apply verification and rollback, and a manager façade that also emits advisory forwarding-precondition warnings. Ownership is the kernel RTPROT tag (`proto`, default 88); lxm never touches routes it cannot attribute.
 * **`internal/output`**: Standardizes stdout/stderr emission using the `lxm/result/v1` JSON envelope format (`schema`, `command`, `ok`, `target`, `plan`, `results`, `warnings`, `errors`, `exit_code`) and enforces the 1-to-1 exit code to error code mapping catalog (`ExitCodeToErrorCode`).
 
 ---
@@ -116,6 +125,27 @@ sequenceDiagram
     Apply-->>CLI: ApplyReport
     CLI->>User: lxm/result/v1 JSON Envelope or Text Output
 ```
+
+**Apply phase order (single source of truth: `internal/apply/apply.go`).** Fleet-scoped work runs in
+a fixed order so that every dependency exists before a consumer starts, and every phase aborts the
+apply before any later mutation when it fails:
+
+```
+command layer   raw-OVS steps                      (bridge/link prerequisites; before the executor)
+Phase -1        remote-image fetch ops
+Phase 0         storage volume create/grow
+Phase 1         pre-instance network steps         (ACLs, then vswitches; member staging + commit)
+Phase 1.5       fleet host routes                  (ROUTES-SPEC §7; needs Phase-1 addresses)
+Phase 2         instance steps                     (create/update/recreate/start/stop, wait, recipes)
+Phase 3         post-instance volume deletions
+Phase 4         post-instance network deletions    (delete_vswitch)
+```
+
+Network steps come first because vswitch ACL references and subnet gateways must exist before
+routes and instances; host routes come next because a route's next hop may be a Phase-1 address and
+instances must not start before their routes exist; instance steps are the only concurrent phase.
+The route phase is skipped entirely on `--dry-run`, and a plan containing route steps that reaches
+an executor with no route applier wired is an internal error rather than a silent skip.
 
 ---
 
@@ -159,6 +189,23 @@ Current tagging status across every resource class:
 | Storage volumes (disks) | **no marker** (`config: {size}` only) | — |
 | Snapshots | name-prefix only (`user.lxm.snap.<inst>-<ts>`) | `lxm snapshot gc --prefix` |
 | Images | canonical alias only (`ubuntu/22.04`, `ubuntu/22.04/vm`) | — |
+| Host routes (kernel FIB) | **no `user.*`** — kernel RTPROT tag `proto` (default `88`, configurable) | route plane (`ip [-6] -j route show proto <p>`, main table only) |
+| Recipe state (`recipes:`) | `user.lxm.recipe.<id>.hash` (`v2:` digest) + `user.lxm.recipe.order` (ordered key list) — instance config keys, not object markers | plan/apply digest comparison; `lxm status` `Recipe Hash Trail:` |
+
+**Kernel-FIB exception (`host_routes:`).** Routes are the only resource class whose marker is a
+kernel attribute rather than a config key. The configured RTPROT tag is the entire ownership
+predicate: `ip route show proto <p>` enumerates lxm's routes, and lxm never touches a route it
+cannot attribute. The tag carries **no per-fleet identity**, which produces the documented
+single-fleet-per-proto-per-host invariant (two lxm fleets sharing a tag on one member delete each
+other's routes; use a distinct `proto:` per fleet, ROUTES-SPEC §4.4). Deleting the whole
+`host_routes:` block *unmanages* the plane (routes are left in place) — the same unmanage-by-omission
+rule as networks/OVS bridges.
+
+**Recipe state keys** are not an ownership marker for an object: they record *what ran* so a later
+apply can be idempotent. The v2 digest covers the resolved execution inputs (scripts, effective
+run-as, sudo/snapshot/retries/env); the order key records the declared sequence and is written only
+when a reorder is settled. Planning compares the desired digests with the live keys and never
+mutates an instance for recipe-only drift (SPEC_MANIFEST §3.16).
 
 The principle decomposes into two requirements, both tracked as gaps until closed:
 
@@ -220,4 +267,3 @@ graph TD
 5. **Provider Capability Gating & Doctor Probing**:
    * Basic OVN capability is checked via `hasOVNSupport` (accepting `network_ovn`, `network_ovn_nat`, or `network_ovn_acl`). Policy-managed OVN virtual switches (`group:`) configure `security.acls`, which relies on `network_ovn_acl` and `network_acl` support in the provider daemon.
    * `lxm doctor` executes a unique, leak-free throwaway OVN network probe when an active IPv4 uplink bridge is present on the host to verify end-to-end OVS/OVN database connectivity.
-

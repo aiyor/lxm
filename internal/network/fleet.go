@@ -123,6 +123,8 @@ func vswitchEqual(a, b config.VSwitchConfig) bool {
 		a.Group == b.Group &&
 		boolVal(a.Internet) == boolVal(b.Internet) &&
 		a.HostAccess == b.HostAccess &&
+		a.Member == b.Member &&
+		a.Via == b.Via &&
 		a.MTU == b.MTU &&
 		configMapsEqual(a.Config, b.Config)
 }

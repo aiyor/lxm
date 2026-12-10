@@ -56,7 +56,7 @@ func registerCommands(rootCmd *cobra.Command, opts *cmdOptions, ctx context.Cont
 func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, getSvc serviceGetter, logger *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "apply <file|dir>",
-		Short: "Reconcile desired state (manifests) against live LXD containers",
+		Short: "Reconcile desired state (manifests) against live instances",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			target := args[0]
@@ -126,6 +126,9 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 
 			svc, err := resolveFleetService(getSvc, selectedConfigs, opts, remote.ResolveDriver)
 			if err != nil {
+				if isFleetConflict(err) {
+					return &exitError{code: 3, err: err}
+				}
 				return &exitError{code: 4, err: err}
 			}
 
@@ -194,6 +197,17 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 			combinedPlan.OVSSteps = append(combinedPlan.OVSSteps, ovsSteps...)
 			combinedPlan.Warnings = append(combinedPlan.Warnings, ovs.CollectWarnings(ovsSteps)...)
 
+			// Fleet-scoped host routes (ROUTES-SPEC §5, issue #46). They are
+			// executed by the apply executor after the network phase and
+			// before instance steps; a failure aborts before instance
+			// mutation.
+			_, routeSteps, routeWarnings, routeMgr, _, routeErr := planHostRoutes(ctx, svc, loaded)
+			if routeErr != nil {
+				return routeErr
+			}
+			combinedPlan.RouteSteps = append(combinedPlan.RouteSteps, routeSteps...)
+			combinedPlan.Warnings = append(combinedPlan.Warnings, routeWarnings...)
+
 			if opts.prune && info.IsDir() && svc != nil {
 				inv, err := fleet.GetInventory(ctx, svc)
 				if err == nil && inv != nil {
@@ -226,8 +240,11 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 			// Static routing/topology checks from the declared intent
 			// (ROUTING-SPEC §5.1). Advisory only: they never change the plan.
 			appendStaticChecks(combinedPlan, loaded)
+			// Member-homed segments (issue #45): warn when a live instance sits
+			// on a different cluster member than the segment's home.
+			combinedPlan.Warnings = append(combinedPlan.Warnings, memberSegmentPlacementWarnings(loaded, liveSnapshots)...)
 
-			combinedPlan.Summary = computePlanSummary(combinedPlan.Steps)
+			lastPlanDetails = finalizePlanSummary(combinedPlan)
 			lastComputedPlan = combinedPlan
 
 			// Interactive safety gate for destructive plans (issue #25). It
@@ -247,7 +264,11 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 				}
 			}
 
-			executor := apply.NewExecutor(svc)
+			executorOpts := make([]apply.ExecutorOption, 0, 1)
+			if routeMgr != nil {
+				executorOpts = append(executorOpts, apply.WithRouteApplier(hostRoutesApplier{mgr: routeMgr}))
+			}
+			executor := apply.NewExecutor(svc, executorOpts...)
 			concurrency := opts.jobs
 			if concurrency <= 0 {
 				concurrency = 5
@@ -276,17 +297,9 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 
 			if opts.format == "text" && report != nil {
 				netCount := len(report.NetworkResults)
-				msg := fmt.Sprintf("Applied %d step(s) across %d container(s)", len(report.Results), len(selectedConfigs))
-				if netCount > 0 {
-					msg += fmt.Sprintf(" and %d network step(s)", netCount)
-				}
-				fmt.Fprintln(stdout, msg)
-				for _, w := range combinedPlan.Warnings {
-					fmt.Fprintf(stderr, "Warning: %s\n", w)
-				}
-				for _, w := range report.Warnings {
-					fmt.Fprintf(stderr, "Warning: %s\n", w)
-				}
+				fmt.Fprintln(stdout, formatApplySummaryLine(report, netCount, opts.dryRun, len(combinedPlan.RouteSteps), countChangedRouteSteps(combinedPlan.RouteSteps)))
+				printWarnings(stderr, combinedPlan.Warnings, opts.quietWarnings)
+				printWarnings(stderr, report.Warnings, opts.quietWarnings)
 				if len(combinedPlan.Checks) > 0 {
 					fmt.Fprintln(stdout, "Checks:")
 					printChecks(stdout, combinedPlan.Checks)
@@ -308,11 +321,11 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 		},
 	}
 
-	cmd.Flags().StringVar(&opts.nameFilter, "name", "", "Filter container name by pattern")
-	cmd.Flags().StringVar(&opts.renameTo, "rename-to", "", "Rename container (single-file target only)")
-	cmd.Flags().BoolVar(&opts.prune, "prune", false, "Garbage-collect orphaned managed containers (deletes containers with user.lxm.managed=true missing from target dir)")
-	cmd.Flags().BoolVar(&opts.noStart, "no-start", false, "Do not start stopped containers after apply")
-	cmd.Flags().IntVarP(&opts.jobs, "jobs", "j", 5, "Number of concurrent container operations")
+	cmd.Flags().StringVar(&opts.nameFilter, "name", "", "Filter instance name by pattern")
+	cmd.Flags().StringVar(&opts.renameTo, "rename-to", "", "Rename instance (single-file target only)")
+	cmd.Flags().BoolVar(&opts.prune, "prune", false, "Garbage-collect orphaned managed instances (deletes instances with user.lxm.managed=true missing from target dir)")
+	cmd.Flags().BoolVar(&opts.noStart, "no-start", false, "Do not start stopped instances after apply")
+	cmd.Flags().IntVarP(&opts.jobs, "jobs", "j", 5, "Number of concurrent instance operations")
 	cmd.Flags().BoolVarP(&opts.autoApprove, "yes", "y", false, "Approve the plan without the interactive confirmation gate (destructive plans only); equivalent to --auto-approve")
 	cmd.Flags().BoolVar(&opts.autoApprove, "auto-approve", false, "Approve the plan without the interactive confirmation gate (alias of --yes)")
 	return cmd
@@ -385,6 +398,9 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 
 			svc, err := resolveFleetService(getSvc, selectedConfigs, opts, remote.ResolveDriver)
 			if err != nil {
+				if isFleetConflict(err) {
+					return &exitError{code: 3, err: err}
+				}
 				hasTargeting := (opts != nil && (opts.provider != "" || opts.remote != "" || opts.target != "" || opts.project != ""))
 				if !hasTargeting {
 					for _, c := range selectedConfigs {
@@ -394,7 +410,7 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 						}
 					}
 				}
-				if hasTargeting || strings.Contains(err.Error(), "fleet contains conflicting") {
+				if hasTargeting {
 					return &exitError{code: 2, err: err}
 				}
 			} else if svc != nil {
@@ -453,6 +469,15 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 			combinedPlan.OVSSteps = append(combinedPlan.OVSSteps, ovsSteps...)
 			combinedPlan.Warnings = append(combinedPlan.Warnings, ovs.CollectWarnings(ovsSteps)...)
 
+			// Fleet-scoped host routes (ROUTES-SPEC §5, issue #46). Routes are
+			// fleet-scoped state: a --target apply still plans every member.
+			_, routeSteps, routeWarnings, _, routeScope, routeErr := planHostRoutes(ctx, svc, loaded)
+			if routeErr != nil {
+				return routeErr
+			}
+			combinedPlan.RouteSteps = append(combinedPlan.RouteSteps, routeSteps...)
+			combinedPlan.Warnings = append(combinedPlan.Warnings, routeWarnings...)
+
 			if opts.prune && info.IsDir() && svc != nil {
 				inv, err := fleet.GetInventory(ctx, svc)
 				if err == nil && inv != nil {
@@ -487,17 +512,31 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 			// exit code; they exist to surface topology-shaped failures before
 			// apply.
 			appendStaticChecks(combinedPlan, loaded)
+			// Member-homed segments (issue #45): warn when a live instance sits
+			// on a different cluster member than the segment's home.
+			combinedPlan.Warnings = append(combinedPlan.Warnings, memberSegmentPlacementWarnings(loaded, liveSnapshots)...)
 
-			combinedPlan.Summary = computePlanSummary(combinedPlan.Steps)
+			// `lxm plan --force` previews the forced re-run apply would do
+			// (issue #48 R2). It must run before the summary is finalised so
+			// summary_details.recipes_to_run counts the previewed runs.
+			if opts.force {
+				previewForceOnRecipes(combinedPlan)
+			}
+
+			lastPlanDetails = finalizePlanSummary(combinedPlan)
 			lastComputedPlan = combinedPlan
 
 			if opts.format == "text" {
-				fmt.Fprintf(stdout, "Plan: %d to create, %d to update, %d to recreate, %d to delete, %d noop across %d manifest(s)\n",
-					combinedPlan.Summary.Create, combinedPlan.Summary.Update, combinedPlan.Summary.Recreate, combinedPlan.Summary.Delete, combinedPlan.Summary.Noop, len(selectedConfigs))
+				fmt.Fprintln(stdout, formatPlanSummaryLine(combinedPlan.Summary, len(selectedConfigs)))
+				printRecipeSection(stdout, combinedPlan.Steps)
 				if len(combinedPlan.NetworkSteps) > 0 {
 					fmt.Fprintf(stdout, "Network: %d step(s)\n", len(combinedPlan.NetworkSteps))
 					for _, step := range combinedPlan.NetworkSteps {
-						fmt.Fprintf(stdout, "  %s %s\n", step.Kind, step.Name)
+						memberNote := ""
+						if step.Member != "" {
+							memberNote = fmt.Sprintf(" (segment homed on %s; network object stays cluster-wide)", step.Member)
+						}
+						fmt.Fprintf(stdout, "  %s %s%s\n", step.Kind, step.Name, memberNote)
 						if len(step.StageMembers) > 0 {
 							fmt.Fprintf(stdout, "      stage on %s (pending, member-specific config)\n", strings.Join(step.StageMembers, ", "))
 						}
@@ -506,10 +545,9 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 						}
 					}
 				}
-				printOvsSteps(stdout, combinedPlan.OVSSteps)
-				for _, w := range combinedPlan.Warnings {
-					fmt.Fprintf(stderr, "Warning: %s\n", w)
-				}
+				inlineWarnings := printOvsSteps(stdout, combinedPlan.OVSSteps, opts.quietWarnings)
+				inlineWarnings = append(inlineWarnings, printHostRouteSteps(stdout, combinedPlan.RouteSteps, routeScope, opts.quietWarnings)...)
+				printWarnings(stderr, filterWarnings(combinedPlan.Warnings, inlineWarnings), opts.quietWarnings)
 				if len(combinedPlan.Checks) > 0 {
 					fmt.Fprintf(stdout, "Checks: %d static\n", len(combinedPlan.Checks))
 					printChecks(stdout, combinedPlan.Checks)
@@ -520,20 +558,20 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 		},
 	}
 
-	cmd.Flags().StringVar(&opts.nameFilter, "name", "", "Filter container name")
-	cmd.Flags().BoolVar(&opts.prune, "prune", false, "Garbage-collect orphaned managed containers (deletes containers with user.lxm.managed=true missing from target dir)")
+	cmd.Flags().StringVar(&opts.nameFilter, "name", "", "Filter instance name")
+	cmd.Flags().BoolVar(&opts.prune, "prune", false, "Garbage-collect orphaned managed instances (deletes instances with user.lxm.managed=true missing from target dir)")
 	cmd.Flags().StringVar(&opts.format, "format", "text", "Output format (text|json)")
 	return cmd
 }
 
 func newDiffCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, getSvc serviceGetter, logger *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "diff <config-file> <container>",
-		Short: "Show Plan scoped to a single container",
+		Use:   "diff <config-file> <instance>",
+		Short: "Show Plan scoped to a single instance",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			configFile := args[0]
-			containerName := args[1]
+			instanceName := args[1]
 
 			conf, err := config.LoadConfig(configFile)
 			if err != nil {
@@ -542,7 +580,7 @@ func newDiffCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 			if err := conf.Validate(filepath.Dir(configFile)); err != nil {
 				return &exitError{code: 3, err: fmt.Errorf("config validation %q: %w", configFile, err)}
 			}
-			conf.Name = containerName
+			conf.Name = instanceName
 
 			liveSnapshots := make(map[string]*plan.InstanceSnapshot)
 			liveVolumes := make(map[string]map[string]*provider.StorageVolume)
@@ -550,6 +588,9 @@ func newDiffCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 
 			svc, err := resolveFleetService(getSvc, []*config.Config{conf}, opts, remote.ResolveDriver)
 			if err != nil {
+				if isFleetConflict(err) {
+					return &exitError{code: 3, err: err}
+				}
 				hasTargeting := conf.Remote != "" || conf.Provider != "" || conf.Target != "" || conf.Project != "" || (opts != nil && (opts.provider != "" || opts.remote != "" || opts.target != "" || opts.project != ""))
 				if hasTargeting {
 					return &exitError{code: 4, err: err}
@@ -581,10 +622,14 @@ func newDiffCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 			if opts.format == "text" {
 				if len(p.Steps) > 0 {
 					step := p.Steps[0]
-					fmt.Fprintf(stdout, "Diff for container %s (action: %s, changed: %v):\n", containerName, step.Action, step.Changed)
+					fmt.Fprintf(stdout, "Diff for instance %s (action: %s, changed: %v):\n", instanceName, step.Action, step.Changed)
 					for _, d := range step.Diff {
 						fmt.Fprintf(stdout, "  - %s: old=%v -> new=%v\n", d.Field, d.Old, d.New)
 					}
+					// Recipe drift is invisible in Step.Action by design, so
+					// `diff` prints the same recipe section as `plan` even when
+					// the instance action is noop (issue #48 R1).
+					printRecipeSection(stdout, p.Steps)
 				}
 			}
 
@@ -599,7 +644,7 @@ func newDiffCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 func newListCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, getSvc serviceGetter, logger *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "list",
-		Short: "List fleet inventory (managed containers and live state)",
+		Short: "List fleet inventory (managed instances and live state)",
 		Args:  cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if opts.format != "text" && opts.format != "json" {
@@ -631,13 +676,14 @@ func newListCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 			}
 
 			if len(inv.Instances) > 0 && len(filtered) == 0 {
-				return &exitError{code: 5, err: fmt.Errorf("no containers found matching filter criteria")}
+				return &exitError{code: 5, err: fmt.Errorf("no instances found matching filter criteria")}
 			}
 
 			lastCommandResults = nil
 			for _, inst := range filtered {
 				lastCommandResults = append(lastCommandResults, output.ResultItem{
 					Container:        inst.Name,
+					Type:             inst.Type,
 					Action:           inst.Status,
 					OK:               true,
 					PublishedPorts:   inst.PublishedPorts,
@@ -669,7 +715,7 @@ func newListCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 		},
 	}
 
-	cmd.Flags().StringVar(&opts.nameFilter, "name", "", "Filter container name by pattern")
+	cmd.Flags().StringVar(&opts.nameFilter, "name", "", "Filter instance name by pattern")
 	cmd.Flags().StringVar(&opts.format, "format", "text", "Output format (text|json)")
 	return cmd
 }
@@ -677,7 +723,7 @@ func newListCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 func newStatusCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, getSvc serviceGetter, logger *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "status <name>",
-		Short: "Show cloud-init, network, recipe, and snapshot status for a container",
+		Short: "Show cloud-init, network, recipe, and snapshot status for an instance",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			svc, err := getSvc()
@@ -687,7 +733,7 @@ func newStatusCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 			name := args[0]
 			inst, _, err := svc.GetInstance(ctx, name)
 			if err != nil || inst == nil {
-				return &exitError{code: 5, err: fmt.Errorf("container %q not found: %w", name, err)}
+				return &exitError{code: 5, err: fmt.Errorf("instance %q not found: %w", name, err)}
 			}
 
 			devices := inst.ExpandedDevices
@@ -700,6 +746,7 @@ func newStatusCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 			lastCommandResults = []output.ResultItem{
 				{
 					Container:        inst.Name,
+					Type:             string(inst.Type),
 					Action:           inst.Status,
 					OK:               true,
 					PublishedPorts:   publishedPorts,
@@ -719,7 +766,8 @@ func newStatusCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 
 			if opts.format == "text" {
 				w := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-				fmt.Fprintf(w, "Container:\t%s\n", inst.Name)
+				fmt.Fprintf(w, "Instance:\t%s\n", inst.Name)
+				fmt.Fprintf(w, "Type:\t%s\n", inst.Type)
 				fmt.Fprintf(w, "Status:\t%s (Code %d)\n", inst.Status, inst.StatusCode)
 				fmt.Fprintf(w, "Architecture:\t%s\n", inst.Architecture)
 				fmt.Fprintf(w, "IP Address:\t%s\n", ip)
@@ -812,7 +860,7 @@ func parseEnvVars(envSlice []string) (map[string]string, error) {
 func newRunCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, getSvc serviceGetter, logger *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "run <target> <script>",
-		Short: "Run a script across targeted fleet containers",
+		Short: "Run a script across targeted fleet instances",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			svc, err := getSvc()
@@ -859,7 +907,7 @@ func newRunCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, 
 			// Target is a directory or fleet target
 			configFiles, err := discoverYAMLFiles(target, opts.includeHidden, logger)
 			if err != nil || len(configFiles) == 0 {
-				return &exitError{code: 5, err: fmt.Errorf("target container or directory %q not found", target)}
+				return &exitError{code: 5, err: fmt.Errorf("target instance or directory %q not found", target)}
 			}
 
 			var loaded []*config.Config
@@ -898,7 +946,7 @@ func newRunCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, 
 			}
 
 			if len(errs) > 0 {
-				return &exitError{code: 6, err: fmt.Errorf("run failed on containers: %s", strings.Join(errs, ", "))}
+				return &exitError{code: 6, err: fmt.Errorf("run failed on instances: %s", strings.Join(errs, ", "))}
 			}
 
 			return nil
@@ -907,14 +955,14 @@ func newRunCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, 
 	cmd.Flags().StringVar(&opts.runAs, "run-as", "root", "User to run script as")
 	cmd.Flags().StringSliceVar(&opts.envVars, "env", nil, "Environment variables")
 	cmd.Flags().StringVar(&opts.format, "format", "text", "Output format (text|json)")
-	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Preview execution without modifying containers")
+	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Preview execution without modifying instances")
 	return cmd
 }
 
 func newScriptCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, getSvc serviceGetter, logger *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "script <name> <path> [user]",
-		Short: "Run a single script on a container",
+		Short: "Run a single script on an instance",
 		Args:  cobra.RangeArgs(2, 3),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			svc, err := getSvc()
@@ -939,12 +987,12 @@ func newScriptCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 
 			_, _, err = svc.GetInstance(cmd.Context(), name)
 			if err != nil {
-				return &exitError{code: 5, err: fmt.Errorf("container %q not found: %w", name, err)}
+				return &exitError{code: 5, err: fmt.Errorf("instance %q not found: %w", name, err)}
 			}
 
 			if opts.dryRun {
 				if opts.format == "text" {
-					fmt.Fprintf(stdout, "[DRY-RUN] Would run script %q on container %q\n", scriptPath, name)
+					fmt.Fprintf(stdout, "[DRY-RUN] Would run script %q on instance %q\n", scriptPath, name)
 				}
 				return nil
 			}
@@ -967,7 +1015,7 @@ func newScriptCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 	cmd.Flags().StringVar(&opts.runAs, "run-as", "root", "User to run script as")
 	cmd.Flags().StringSliceVar(&opts.envVars, "env", nil, "Environment variables")
 	cmd.Flags().StringVar(&opts.format, "format", "text", "Output format (text|json)")
-	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Preview execution without modifying container")
+	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Preview execution without modifying the instance")
 	return cmd
 }
 
@@ -995,12 +1043,12 @@ func newSnapshotCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Wri
 					args = args[1:]
 				case "create":
 					if len(args) < 3 {
-						return &exitError{code: 2, err: fmt.Errorf("snapshot create requires container name and snapshot name")}
+						return &exitError{code: 2, err: fmt.Errorf("snapshot create requires instance name and snapshot name")}
 					}
 					args = args[1:]
 				case "delete":
 					if len(args) < 3 {
-						return &exitError{code: 2, err: fmt.Errorf("snapshot delete requires container name and snapshot name")}
+						return &exitError{code: 2, err: fmt.Errorf("snapshot delete requires instance name and snapshot name")}
 					}
 					deleteSnapName = args[2]
 					args = []string{args[1]}
@@ -1080,7 +1128,7 @@ func newSnapshotCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Wri
 			name := args[0]
 			_, _, err = svc.GetInstance(cmd.Context(), name)
 			if err != nil {
-				return &exitError{code: 5, err: fmt.Errorf("container %q not found: %w", name, err)}
+				return &exitError{code: 5, err: fmt.Errorf("instance %q not found: %w", name, err)}
 			}
 
 			if deleteSnapName != "" {
@@ -1156,22 +1204,22 @@ func newRollbackCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Wri
 
 			_, _, err = svc.GetInstance(cmd.Context(), name)
 			if err != nil {
-				return &exitError{code: 5, err: fmt.Errorf("container %q not found: %w", name, err)}
+				return &exitError{code: 5, err: fmt.Errorf("instance %q not found: %w", name, err)}
 			}
 
 			if opts.dryRun {
 				if opts.format == "text" {
-					fmt.Fprintf(stdout, "[DRY-RUN] Would restore container %q to snapshot %q\n", name, snapName)
+					fmt.Fprintf(stdout, "[DRY-RUN] Would restore instance %q to snapshot %q\n", name, snapName)
 				}
 				return nil
 			}
 
 			if err := svc.RestoreInstanceSnapshot(cmd.Context(), name, snapName); err != nil {
-				return &exitError{code: 4, err: fmt.Errorf("restoring container %q to snapshot %q: %w", name, snapName, err)}
+				return &exitError{code: 4, err: fmt.Errorf("restoring instance %q to snapshot %q: %w", name, snapName, err)}
 			}
 
 			if opts.format == "text" {
-				fmt.Fprintf(stdout, "Successfully restored container %q to snapshot %q\n", name, snapName)
+				fmt.Fprintf(stdout, "Successfully restored instance %q to snapshot %q\n", name, snapName)
 			}
 			return nil
 		},
@@ -1254,7 +1302,7 @@ func sshUserOptions(args []string) map[string]bool {
 func newSSHCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, getSvc serviceGetter, logger *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:                "ssh <name> [ssh_args...]",
-		Short:              "Open an SSH session to a container (hardened host-key verification)",
+		Short:              "Open an SSH session to an instance (hardened host-key verification)",
 		DisableFlagParsing: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 {
@@ -1402,7 +1450,7 @@ func newSSHCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, 
 
 			inst, _, err := svc.GetInstance(cmd.Context(), name)
 			if err != nil {
-				return &exitError{code: 5, err: fmt.Errorf("container %q not found: %w", name, err)}
+				return &exitError{code: 5, err: fmt.Errorf("instance %q not found: %w", name, err)}
 			}
 
 			var ip string
@@ -1437,7 +1485,7 @@ func newSSHCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, 
 				if isDryRun {
 					ip = "<no-ipv4>"
 				} else {
-					return &exitError{code: 6, err: fmt.Errorf("container %q has no IPv4 address / is not running", name)}
+					return &exitError{code: 6, err: fmt.Errorf("instance %q has no IPv4 address / is not running", name)}
 				}
 			}
 
@@ -1561,7 +1609,7 @@ func newSSHCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, 
 func newShellCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, getSvc serviceGetter, logger *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "shell <name>",
-		Short: "Open an interactive shell in a container",
+		Short: "Open an interactive shell in an instance",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if opts.format == "json" {
@@ -1574,7 +1622,7 @@ func newShellCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 			name := args[0]
 			_, _, err = svc.GetInstance(cmd.Context(), name)
 			if err != nil {
-				return &exitError{code: 5, err: fmt.Errorf("container %q not found: %w", name, err)}
+				return &exitError{code: 5, err: fmt.Errorf("instance %q not found: %w", name, err)}
 			}
 
 			runAs := opts.runAs
@@ -1846,9 +1894,7 @@ func newCompileCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writ
 			}
 
 			if opts.format == "text" {
-				for _, w := range totalWarnings {
-					fmt.Fprintf(stderr, "Warning: %s\n", w)
-				}
+				printWarnings(stderr, totalWarnings, opts.quietWarnings)
 				fmt.Fprintf(stdout, "Successfully compiled %d manifest(s):\n", len(compiled))
 				for _, p := range compiled {
 					fmt.Fprintf(stdout, "  - %s\n", p)
@@ -2081,9 +2127,7 @@ func newDoctorCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 				for _, c := range checks {
 					fmt.Fprintln(stdout, c)
 				}
-				for _, w := range warnings {
-					fmt.Fprintf(stderr, "Warning: %s\n", w)
-				}
+				printWarnings(stderr, warnings, opts.quietWarnings)
 			}
 			return nil
 		},
@@ -2259,6 +2303,7 @@ func fetchLiveSnapshots(ctx context.Context, svc provider.Driver, configs []*con
 			Status:          full.Status,
 			StatusCode:      full.StatusCode,
 			Architecture:    full.Architecture,
+			Location:        full.Location,
 			Config:          full.Config,
 			ExpandedConfig:  full.ExpandedConfig,
 			Devices:         full.Devices,
@@ -2292,29 +2337,6 @@ func fetchImageAliases(ctx context.Context, svc provider.Driver) (map[string]boo
 		out[a.Name] = true
 	}
 	return out, nil
-}
-
-func computePlanSummary(steps []plan.Step) plan.PlanSummary {
-	var s plan.PlanSummary
-	for _, step := range steps {
-		switch step.Action {
-		case "create":
-			s.Create++
-		case "update":
-			s.Update++
-		case "recreate":
-			s.Recreate++
-		case "delete":
-			s.Delete++
-		case "start":
-			s.Start++
-		case "stop":
-			s.Stop++
-		case "noop":
-			s.Noop++
-		}
-	}
-	return s
 }
 
 // resolveDriverFunc connects to a provider driver from resolved targeting options.
@@ -2368,25 +2390,37 @@ func resolveFleetService(baseGetter serviceGetter, configs []*config.Config, opt
 	for _, c := range configs {
 		if c.Remote != "" {
 			if manifestRemote != "" && manifestRemote != c.Remote {
-				return nil, fmt.Errorf("fleet contains conflicting remote targets (%q, %q); specify --remote or target individually", manifestRemote, c.Remote)
+				return nil, &fleetConflictError{
+					What: "remote targets", Noun: "remote", Flag: "--remote",
+					First: manifestRemote, Second: c.Remote,
+				}
 			}
 			manifestRemote = c.Remote
 		}
 		if c.Provider != "" {
 			if manifestProvider != "" && manifestProvider != c.Provider {
-				return nil, fmt.Errorf("fleet contains conflicting provider targets (%q, %q); specify --provider or target individually", manifestProvider, c.Provider)
+				return nil, &fleetConflictError{
+					What: "provider targets", Noun: "provider", Flag: "--provider",
+					First: manifestProvider, Second: c.Provider,
+				}
 			}
 			manifestProvider = c.Provider
 		}
 		if c.Project != "" {
 			if manifestProject != "" && manifestProject != c.Project {
-				return nil, fmt.Errorf("fleet contains conflicting project targets (%q, %q); specify --project or target individually", manifestProject, c.Project)
+				return nil, &fleetConflictError{
+					What: "project targets", Noun: "project", Flag: "--project",
+					First: manifestProject, Second: c.Project,
+				}
 			}
 			manifestProject = c.Project
 		}
 		if c.Target != "" {
 			if manifestTarget != "" && manifestTarget != c.Target {
-				return nil, fmt.Errorf("fleet contains conflicting cluster target nodes (%q, %q); specify --target or target individually", manifestTarget, c.Target)
+				return nil, &fleetConflictError{
+					What: "cluster target nodes", Noun: "target", Flag: "--target",
+					First: manifestTarget, Second: c.Target,
+				}
 			}
 			manifestTarget = c.Target
 		}
