@@ -20,6 +20,11 @@ type ResolveOptions struct {
 	// LocalMember is the provider's LocalMemberName ("" when unknown or when
 	// the provider is not clustered).
 	LocalMember string
+	// LocalMemberKnown reports whether LocalMemberName succeeded. A freshly
+	// bootstrapped standalone daemon may legitimately report an empty
+	// ServerName, so a successful-but-empty result stays distinguishable from a
+	// failed probe.
+	LocalMemberKnown bool
 	// Clustered/ClusteredKnown describe a successful IsClustered probe.
 	Clustered      bool
 	ClusteredKnown bool
@@ -56,7 +61,8 @@ type ResolveOptions struct {
 // hosts:, or run against the right cluster).
 //
 // Resolution order (ROUTES-SPEC §3):
-//  1. explicit hosts[member];
+//  1. explicit hosts[member] — a `local` target is identity-checked against the
+//     provider's local member (issue #51), see validateLocalDeclaration;
 //  2. the provider's local member name — only when the provider endpoint is a
 //     local Unix socket and no --target is set, because otherwise the daemon's
 //     ServerName is not "the machine lxm runs on";
@@ -104,6 +110,9 @@ func resolveMember(member string, opts ResolveOptions) (string, error) {
 			member, explicit, ovsTarget)}
 	}
 	if inHosts {
+		if err := validateLocalDeclaration(member, explicit, "hosts", opts); err != nil {
+			return "", err
+		}
 		return explicit, nil
 	}
 	if opts.LocalMember != "" && member == opts.LocalMember {
@@ -111,6 +120,9 @@ func resolveMember(member string, opts ResolveOptions) (string, error) {
 			if inOvs {
 				// A declared transport is authoritative even when the daemon's
 				// local member name cannot be trusted for "this machine".
+				if err := validateLocalDeclaration(member, ovsTarget, "ovs.hosts", opts); err != nil {
+					return "", err
+				}
 				return ovsTarget, nil
 			}
 			return "", &ConfigError{Err: fmt.Errorf(
@@ -119,6 +131,9 @@ func resolveMember(member string, opts ResolveOptions) (string, error) {
 		}
 		if opts.HasProvider && !opts.ProviderIsLocal {
 			if inOvs {
+				if err := validateLocalDeclaration(member, ovsTarget, "ovs.hosts", opts); err != nil {
+					return "", err
+				}
 				return ovsTarget, nil
 			}
 			return "", &ConfigError{Err: fmt.Errorf(
@@ -128,6 +143,9 @@ func resolveMember(member string, opts ResolveOptions) (string, error) {
 		return hostexec.LocalHost, nil
 	}
 	if inOvs {
+		if err := validateLocalDeclaration(member, ovsTarget, "ovs.hosts", opts); err != nil {
+			return "", err
+		}
 		return ovsTarget, nil
 	}
 	if !opts.HasProvider && opts.Hostname != "" && member == opts.Hostname {
@@ -167,4 +185,55 @@ func resolveMember(member string, opts ResolveOptions) (string, error) {
 	// name with key auth. BatchMode fails fast otherwise, and a failure is exit
 	// 4 — never a silent skip.
 	return "ssh://" + member, nil
+}
+
+// validateLocalDeclaration verifies that an explicit `local` transport really
+// names the machine lxm runs on (issue #51). `local` is a transport primitive,
+// not a cluster identity: `hosts: {lab: local}` is only correct when lxm runs on
+// member "lab". Without this check the route plane silently observes and mutates
+// the operator's workstation FIB while reporting member "lab" — `apply` exits 0
+// and the real member is untouched.
+//
+// An offline plan (no provider) cannot verify identity and is allowed; the CLI
+// emits a warning for it because it cannot mutate anything, and apply always has
+// a provider.
+func validateLocalDeclaration(member, target, source string, opts ResolveOptions) error {
+	if target != hostexec.LocalHost {
+		return nil
+	}
+	if !opts.HasProvider {
+		return nil
+	}
+	if !opts.ProviderIsLocal {
+		return &ConfigError{Err: fmt.Errorf(
+			"%s: %q is declared local, but lxm is connected to a remote provider endpoint: the local machine is not verified to be cluster member %q; declare %s: ssh://<address> to run host commands remotely (or run lxm on the member)",
+			source, member, member, member)}
+	}
+	if opts.ProviderTarget != "" {
+		return &ConfigError{Err: fmt.Errorf(
+			"%s: %q is declared local, but this invocation is targeted at cluster member %q (--target), so the provider cannot identify the machine lxm runs on; declare %s: ssh://<address>, or run lxm on the member without --target",
+			source, member, opts.ProviderTarget, member)}
+	}
+	if !opts.ClusteredKnown {
+		return &ConfigError{Err: fmt.Errorf(
+			"%s: %q is declared local, but the provider cluster state could not be read, so this machine's cluster identity cannot be verified; declare %s: ssh://<address> (or retry against the cluster)",
+			source, member, member)}
+	}
+	if !opts.Clustered {
+		// A standalone daemon reached over its host-local Unix socket is by
+		// definition this machine; there is no cluster identity to verify
+		// against (and the remote-endpoint case already failed above).
+		return nil
+	}
+	if !opts.LocalMemberKnown || opts.LocalMember == "" {
+		return &ConfigError{Err: fmt.Errorf(
+			"%s: %q is declared local, but the provider did not report this machine's cluster member name, so the declaration cannot be verified; declare %s: ssh://<address>",
+			source, member, member)}
+	}
+	if opts.LocalMember != member {
+		return &ConfigError{Err: fmt.Errorf(
+			"%s: %q is declared local, but this machine is cluster member %q; declare %s: ssh://<address> to run host commands remotely (or fix the host key to name this machine)",
+			source, member, opts.LocalMember, member)}
+	}
+	return nil
 }

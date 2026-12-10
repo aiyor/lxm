@@ -45,6 +45,12 @@ host_routes:
 * **`hosts:`** is a fleet-scoped transport registry — the same one raw OVS uses (with
   `ovs.hosts:` kept as a legacy fallback). `local` runs on the lxm host; `ssh://[user@]host[:port]`
   runs through the system `ssh` client with `BatchMode=yes`.
+* **`local` is verified.** `hosts: {lab: local}` means "run host commands on this machine", so lxm
+  checks that this machine really is cluster member `lab` (host-local Unix socket, untargeted
+  provider, `LocalMemberName() == lab`). Running lxm from another machine — including a
+  non-member workstation connected to the cluster remotely — fails with exit `3` instead of
+  silently writing routes to the wrong FIB. Declare `lab: ssh://root@<lab-address>` when lxm does
+  not run on `lab`. A provider-less offline plan warns that the identity is unverified.
 * **`members:`** bounds what lxm observes and can clean up. When you omit it, the scope is
   computed from what you declare (explicit entries, derived segment routes, and the home member of
   each member-homed vswitch). When you set it, every route member **and** every segment home must
@@ -270,7 +276,8 @@ Semantics and caveats:
 | `ssh could not authenticate non-interactively`, exit `4` | `BatchMode=yes` cannot prompt; no key or `known_hosts` entry | Set up key auth and a `known_hosts` entry for `<user>@<host>`; test `ssh -o BatchMode=yes <target> true`. |
 | `ssh could not reach the member`, exit `4` | sshd down / wrong address or port | Fix the transport under `hosts:`. |
 | `refusing to hijack a foreign route`, exit `3` | A foreign/connected route exists on a declared destination | Remove it, or set `override: true` on the entry. |
-| `cannot decide whether host-route member "<m>" is this host`, exit `3` | The provider endpoint is remote/`--target` is set, so the daemon's member name is not this machine | Declare the member explicitly under `hosts:` (`local` or `ssh://…`). |
+| `cannot decide whether host-route member "<m>" is this host`, exit `3` | The provider endpoint is remote/`--target` is set, so the daemon's member name is not this machine | Declare the member explicitly under `hosts:` (`ssh://…`, or `local` when lxm really runs there). |
+| `hosts: "<m>" is declared local, but this machine is cluster member "<n>"`, exit `3` | A `local` transport was declared for a member but lxm runs on a different member (or a non-member host) | Either run lxm on the member named in `hosts:` with a local, untargeted daemon, or declare `hosts[<m>]: ssh://root@<address>` (issue #51). |
 | `member "<m>" is not a member of the cluster`, exit `3` | Typo or a provider that is not clustered | Fix the member name, or drop `member:`. |
 | `requires a clustered provider`, exit `3` | `vswitches[].member` on a standalone host | Remove `member:` or connect to the cluster. |
 | Routed segment unreachable though the route exists | IPv4/IPv6 forwarding disabled or an instance is on the wrong member | Enable forwarding (`net.ipv4.ip_forward=1`), and place the instance on the segment's home member. |

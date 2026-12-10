@@ -155,6 +155,24 @@ func planHostRoutes(ctx context.Context, svc provider.Driver, loaded []*config.C
 	if err != nil {
 		return nil, nil, nil, nil, nil, hostRoutesError("resolving host-route members", err)
 	}
+	// An offline plan cannot verify that a `local` transport really is the
+	// declared cluster member (issue #51). It cannot mutate anything, so keep
+	// planning, but say that the identity is unverified; apply always has a
+	// provider and rejects a mismatch.
+	if svc == nil {
+		localMembers := make([]string, 0, len(transports))
+		for member, target := range transports {
+			if target == hostexec.LocalHost {
+				localMembers = append(localMembers, member)
+			}
+		}
+		slices.Sort(localMembers)
+		for _, member := range localMembers {
+			allWarnings = append(allWarnings, fmt.Sprintf(
+				"transport for host-route member %q is \"local\", but the local machine's cluster identity cannot be verified without a provider; apply will verify it against the cluster (declare hosts[%q]: ssh://<address> to target a remote member)",
+				member, member))
+		}
+	}
 	mgr := newHostRoutesManager(cfg, transports)
 	steps, warnings, err := mgr.Plan(ctx)
 	if err != nil {
@@ -561,6 +579,7 @@ func routeResolveOptions(ctx context.Context, svc provider.Driver, loaded []*con
 	opts.ProviderTarget = svc.TargetNode()
 	if local, err := svc.LocalMemberName(ctx); err == nil {
 		opts.LocalMember = local
+		opts.LocalMemberKnown = true
 	}
 	if clustered, err := svc.IsClustered(ctx); err == nil {
 		opts.Clustered = clustered

@@ -161,7 +161,7 @@ member either resolves or the command fails.
 
 | Step | Rule | Result |
 | :--: | :-- | :-- |
-| 1 | **Explicit** `hosts[member]` | that transport (highest priority; no provider questions asked) |
+| 1 | **Explicit** `hosts[member]` | that transport (highest priority; a `local` target is identity-checked — see below) |
 | 2 | Member equals the provider's **local member identity**, when the endpoint is a **local Unix socket** and **no `--target`** is set | `local` |
 | 3 | `ovs.hosts[member]` (legacy fallback) | that transport |
 | 4 | No provider at all (offline plan), or a standalone local Unix-socket daemon (untargeted, not clustered, empty `ServerName`) and `member == os.Hostname()` | `local` |
@@ -170,6 +170,17 @@ member either resolves or the command fails.
 
 Resolution guards and errors (exact shapes):
 
+* **`local` is verified, not assumed (issue #51).** A declared `local` transport means "the machine
+  lxm runs on", not "the cluster member with this name". Before using it, the resolver checks the
+  provider identity: the endpoint must be a host-local Unix socket, no `--target` may be set, and —
+  when the provider is clustered — `LocalMemberName()` must equal the declared member. A mismatch is
+  a `CONFIG_ERROR` naming both identities (`hosts: "lab" is declared local, but this machine is
+  cluster member "node2"; declare lab: ssh://<address> to run host commands remotely`); a remote
+  endpoint reports that the local machine cannot be the member, and a targeted driver reports that
+  `--target` hides the local identity. The same validation applies to a `local` target coming from
+  `ovs.hosts:`. A provider-less **offline plan** cannot verify identity: it is allowed (it cannot
+  mutate anything) and emits a warning that `apply` will verify the declaration. Apply always has a
+  provider and therefore always verifies.
 * **Local-identity provenance.** Step 2 is refused when it would be ambiguous: a provider reached
   over a remote HTTPS endpoint means the daemon's `ServerName` is a *remote* member, and a
   `--target` driver speaks to a specific member, neither of which is "the machine lxm runs on". The

@@ -361,3 +361,146 @@ func TestRunnerErrorHints_ConnectionVersusAuth(t *testing.T) {
 		})
 	}
 }
+
+// TestResolveTransports_ExplicitLocalIdentity covers issue #51: a `local`
+// transport is a machine, not a cluster identity. Declaring `hosts: {lab:
+// local}` is only valid when lxm really runs on member "lab"; otherwise it
+// silently observes/mutates the wrong FIB while reporting member "lab".
+func TestResolveTransports_ExplicitLocalIdentity(t *testing.T) {
+	t.Parallel()
+	cluster := func() ResolveOptions {
+		return ResolveOptions{
+			Hosts:               map[string]string{"lab": "local"},
+			LocalMember:         "lab",
+			LocalMemberKnown:    true,
+			Clustered:           true,
+			ClusteredKnown:      true,
+			ClusterMembers:      []string{"lab", "node2"},
+			ClusterMembersKnown: true,
+			HasProvider:         true,
+			ProviderIsLocal:     true,
+			Hostname:            "m710q",
+		}
+	}
+	cases := []struct {
+		name    string
+		members []string
+		opts    ResolveOptions
+		want    map[string]string
+		wantErr []string
+	}{
+		{
+			name:    "matching local member resolves local",
+			members: []string{"lab"},
+			opts:    cluster(),
+			want:    map[string]string{"lab": "local"},
+		},
+		{
+			name:    "remote endpoint cannot claim a local member",
+			members: []string{"lab"},
+			opts: func() ResolveOptions {
+				o := cluster()
+				o.ProviderIsLocal = false
+				return o
+			}(),
+			wantErr: []string{`hosts: "lab" is declared local`, "remote provider endpoint", "declare lab: ssh://<address>"},
+		},
+		{
+			name:    "targeted provider cannot claim a local member",
+			members: []string{"lab"},
+			opts: func() ResolveOptions {
+				o := cluster()
+				o.ProviderTarget = "node2"
+				return o
+			}(),
+			wantErr: []string{`hosts: "lab" is declared local`, "targeted at cluster member \"node2\"", "--target"},
+		},
+		{
+			name:    "wrong machine is rejected with both identities",
+			members: []string{"lab"},
+			opts: func() ResolveOptions {
+				o := cluster()
+				o.LocalMember = "node2"
+				return o
+			}(),
+			wantErr: []string{`hosts: "lab" is declared local`, `this machine is cluster member "node2"`, "ssh://<address>"},
+		},
+		{
+			name:    "unreadable cluster state cannot verify local",
+			members: []string{"lab"},
+			opts: func() ResolveOptions {
+				o := cluster()
+				o.ClusteredKnown = false
+				return o
+			}(),
+			wantErr: []string{`hosts: "lab" is declared local`, "cluster state could not be read"},
+		},
+		{
+			name:    "unknown local member name cannot verify local",
+			members: []string{"lab"},
+			opts: func() ResolveOptions {
+				o := cluster()
+				o.LocalMemberKnown = false
+				o.LocalMember = ""
+				return o
+			}(),
+			wantErr: []string{`hosts: "lab" is declared local`, "did not report this machine's cluster member name"},
+		},
+		{
+			name:    "standalone local daemon is this machine",
+			members: []string{"lab"},
+			opts: func() ResolveOptions {
+				o := cluster()
+				o.Clustered = false
+				o.LocalMember = ""
+				o.LocalMemberKnown = false
+				return o
+			}(),
+			want: map[string]string{"lab": "local"},
+		},
+		{
+			name:    "offline plan allows local (verification is deferred)",
+			members: []string{"lab"},
+			opts: ResolveOptions{
+				Hosts: map[string]string{"lab": "local"},
+			},
+			want: map[string]string{"lab": "local"},
+		},
+		{
+			name:    "ovs.hosts local is verified too",
+			members: []string{"lab"},
+			opts: func() ResolveOptions {
+				o := cluster()
+				o.Hosts = nil
+				o.OvsHosts = map[string]string{"lab": "local"}
+				o.ProviderIsLocal = false
+				return o
+			}(),
+			wantErr: []string{`ovs.hosts: "lab" is declared local`, "remote provider endpoint"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ResolveTransports(tc.members, tc.opts)
+			if len(tc.wantErr) > 0 {
+				if err == nil {
+					t.Fatalf("expected error containing %v, got transports %v", tc.wantErr, got)
+				}
+				for _, want := range tc.wantErr {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error %q does not contain %q", err.Error(), want)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			for member, want := range tc.want {
+				if got[member] != want {
+					t.Errorf("transport[%q] = %q, want %q (all: %v)", member, got[member], want, got)
+				}
+			}
+		})
+	}
+}

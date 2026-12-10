@@ -458,6 +458,11 @@ hosts:
   manifests: identical declarations dedupe silently; the same key with two different targets is a
   `CONFIG_ERROR` (exit `3`) citing both files. A key that appears both in `hosts:` and `ovs.hosts:`
   must have exactly one target.
+* **`local` is identity-checked.** A `local` transport means "the machine lxm runs on", not "the
+  cluster member named by the key". lxm verifies the declaration against the provider (host-local
+  Unix socket, no `--target`, `LocalMemberName() == <key>`); a mismatch fails with exit `3` naming
+  both identities (issue #51). Declare `ssh://<address>` when lxm runs elsewhere. A provider-less
+  offline plan warns that the identity cannot be verified.
 * **Resolution.** For OVS, `hosts:` wins over `ovs.hosts:`. For host routes, a member is resolved in
   this order: explicit `hosts[member]` → the provider's local member name (only when the endpoint
   is a host-local socket and no `--target` is set) → `ovs.hosts[member]` → this machine's hostname

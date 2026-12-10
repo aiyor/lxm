@@ -829,6 +829,13 @@ hosts:
 * **Merge.** Whole-object presence-wins inside an include tree; the fleet union dedupes identical
   declarations and fails (exit 3, citing both files) when one key names two different targets. A
   key declared in both `hosts:` and `ovs.hosts` must carry the same target.
+
+* **`local` is identity-checked.** `local` names the machine lxm runs on, so declaring
+  `hosts: {lab: local}` is only accepted when the provider confirms this machine is cluster member
+  `lab` (local Unix socket, untargeted, `LocalMemberName() == lab`). A remote provider endpoint, a
+  `--target` invocation, an unreadable cluster identity, or a different local member is exit `3`
+  with both identities in the message (issue #51). Offline plans warn that the identity is
+  unverified; apply always verifies. Use `ssh://<address>` when lxm does not run on the member.
 * **Resolution.** `hosts[member]` is the highest-priority transport; then the provider's local
   member identity (local Unix socket and no `--target` only), then `ovs.hosts`, then the
   hostname/cluster rules. A member that cannot be resolved fails (exit 3) — it is never skipped

@@ -626,6 +626,22 @@ the transport manually with `ssh -o BatchMode=yes <target> true`, then run
 failed and lxm rolled the changes back best-effort; the step's `error` (and
 `route_results[].error` in JSON) names the surviving conflict and any rollback failure.
 
+### `hosts: "<member>" is declared local`, but lxm runs elsewhere (issue #51)
+
+**Symptoms.** `plan`/`apply` exits `3` with `hosts: "lab" is declared local, but this machine is
+cluster member "node2"` (or `... connected to a remote provider endpoint ...`, or `... this
+invocation is targeted at cluster member ...`).
+
+**Cause.** `local` is a *transport*, not a cluster identity: it means "run commands on this
+machine". The declaration is only valid when lxm runs on the named member with an untargeted
+host-local daemon. Reusing an example that ships `lab: local` on a workstation (or with
+`--target`) used to write routes to the wrong kernel FIB while reporting success.
+
+**Fix.** Run lxm on that member, or declare the transport as
+`hosts[lab]: ssh://root@<lab-underlay-address>` (key auth, `BatchMode=yes`, user able to run
+`ip route`). A provider-less offline plan cannot verify the identity and warns instead of failing;
+`apply` always verifies.
+
 ### Managed host routes survive cleanup, or a re-home plan fails
 
 **Symptoms.** Removing a `host_routes` entry (or a member-homed vswitch) leaves `proto 88` routes in

@@ -767,3 +767,29 @@ order/add/remove/retry/order-settled/dry-run recipe semantics (`internal/apply/r
    covered by tests, the route plane by a real-kernel single-host gate, but crossing real members is
    a manual pre-release gate (TESTING.md §2.1). This record does **not** claim live cluster
    verification of that path.
+
+
+---
+
+## O. Post-PR verification follow-up
+
+### #51 — `hosts: {member: local}` silently targeted the wrong host
+
+Found by the reporter while exercising PR #49 on a live two-member cluster from a non-member host.
+`local` is a *transport primitive* ("run on the machine lxm is running on"), not a cluster
+identity, so declaring `hosts: {lab: local}` on a workstation silently observed and would have
+mutated the workstation FIB while reporting member `lab`. The feature permits running lxm from any
+machine (all transports `ssh://`), so this was easy to hit with the shipped examples.
+
+**Fix.** Explicitly declared `local` transports are now identity-checked before observation:
+the provider endpoint must be a host-local Unix socket, no `--target` may be set, and (when
+clustered) `LocalMemberName()` must equal the declared member. Failures are `CONFIG_ERROR` (exit 3)
+naming both identities and the `ssh://` remedy; the same check covers a `local` target coming from
+`ovs.hosts:`. A provider-less offline plan cannot verify identity, so it warns that `apply` will
+verify (it cannot mutate anything); apply always has a provider. Regression tests cover remote
+endpoints, `--target`, wrong-member, unknown local identity, standalone local daemons, offline
+plans, and the exact issue-#51 CLI scenario (`cmd/lxm/hosts_local_identity_test.go`,
+`internal/routes/resolve_test.go`). ROUTES-SPEC §3.4, SPEC_MANIFEST §3.17.1,
+`docs/reference/manifest.md`, the host-routes how-to/troubleshooting and the l3-segments example
+were updated. Verified with `go test ./...`, `go test -race ./...` and the full lint/vet/docs gates;
+live-cluster verification remains the reporter's manual gate.

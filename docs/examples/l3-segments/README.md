@@ -44,4 +44,7 @@ single compilable unit.
   `members: [lab, node2]` is also the cleanup scope: removing the route from the
   manifest still plans its deletion on those members.
 * `hosts:` supplies the privileged transport lxm uses for `ip route` (local or
-  key-based ssh; no sudo injection). See `docs/howto/manage-host-routes.md`.
+  key-based ssh; no sudo injection). `lab: local` is identity-checked (issue
+  #51): it only works when lxm runs on member `lab`; substitute
+  `lab: ssh://root@<lab-address>` when running from another machine. See
+  `docs/howto/manage-host-routes.md`.

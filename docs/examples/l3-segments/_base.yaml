@@ -2,9 +2,11 @@ schema: lxm/config/v2
 base: true
 
 # Fleet transport registry (issue #46): one entry per host lxm may run privileged
-# commands on. `local` means "this machine"; an ssh:// target must use key auth
-# (BatchMode=yes) and a user that can change kernel state. Replace the
-# placeholder address with the real underlay address of your second member.
+# commands on. `local` means "this machine" and is verified against the cluster
+# member identity (issue #51): it is only valid when lxm runs on "lab" with an
+# untargeted host-local daemon, otherwise the command fails with exit 3. Replace
+# the placeholder address with the real underlay address of your second member,
+# and use `lab: ssh://root@<lab-address>` when running lxm from elsewhere.
 hosts:
   lab: local
   node2: ssh://root@10.30.1.107
