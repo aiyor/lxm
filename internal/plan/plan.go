@@ -33,6 +33,10 @@ type InstanceSnapshot struct {
 	Ephemeral       bool                         `json:"ephemeral"`
 	ETag            string                       `json:"etag"`
 	HasSnapshots    bool                         `json:"has_snapshots"`
+	// Location is the cluster member hosting the instance ("" on a
+	// standalone provider). Used by the member-homed segment placement check
+	// (issue #45).
+	Location string `json:"location,omitempty"`
 }
 
 // VolumeOp is a storage-volume mutation that must complete before the owning
@@ -63,6 +67,7 @@ type Plan struct {
 	Manifest     string        `json:"manifest,omitempty"`
 	NetworkSteps []NetworkStep `json:"network_steps,omitempty"`
 	OVSSteps     []OVSStep     `json:"ovs_steps,omitempty"`
+	RouteSteps   []RouteStep   `json:"route_steps,omitempty"`
 	Checks       []CheckResult `json:"checks,omitempty"`
 	Steps        []Step        `json:"steps"`
 	Warnings     []string      `json:"warnings,omitempty"`
@@ -124,12 +129,139 @@ type PlanSummary struct {
 	Noop     int `json:"noop"`
 }
 
-// RecipeStep describes a recipe script execution gate attached to a Step.
+// Recipe step actions (issue #48, R1). A recipe's execution is part of the
+// declarative plan even though it is not an instance-config mutation: it is
+// attached to the owning instance Step and never changes Step.Action.
+const (
+	RecipeActionRun     = "run_recipe"
+	RecipeActionNoop    = "noop_recipe"
+	RecipeActionReorder = "reorder_recipes"
+	RecipeActionForget  = "forget_recipe"
+)
+
+// Recipe step reasons. RecipeReasonNew means "no stored digest": the recipe is
+// either genuinely new or its stored digest was cleared because a previous
+// selected run did not complete (failed/interrupted/deferred recreate or run).
+// Both cases intentionally retry with the same reason; the plan cannot tell
+// them apart and must not claim "changed" without a baseline digest.
+const (
+	RecipeReasonNew         = "new"
+	RecipeReasonChanged     = "changed"
+	RecipeReasonOrder       = "order"
+	RecipeReasonRunAs       = "run_as"
+	RecipeReasonRerunAlways = "rerun_always"
+	RecipeReasonForce       = "force"
+	RecipeReasonCreate      = "create"
+	RecipeReasonRecreate    = "recreate"
+	RecipeReasonRemoved     = "removed"
+)
+
+// RecipeStep describes one recipe declared for an instance (or one stale hash
+// key to forget). It is both the plan's prediction and the state needed by
+// apply to execute the recipe; apply remains hash-authoritative and recomputes
+// the digest before running anything.
 type RecipeStep struct {
-	Name  string `json:"name,omitempty"`
-	Path  string `json:"path"`
-	RunAs string `json:"run_as"`
-	Key   string `json:"key"`
+	Name       string `json:"name,omitempty"`
+	Path       string `json:"path"`
+	RunAs      string `json:"run_as"`
+	Key        string `json:"key"`
+	Action     string `json:"action,omitempty"`      // run_recipe | noop_recipe | reorder_recipes | forget_recipe
+	Reason     string `json:"reason,omitempty"`      // new | changed | order | run_as | rerun_always | force | create | recreate | removed
+	Hash       string `json:"hash,omitempty"`        // desired resolved digest (v2:<hex>)
+	StoredHash string `json:"stored_hash,omitempty"` // live digest ("" = absent)
+	Changed    bool   `json:"changed,omitempty"`
+	// RerunAlways mirrors the group's `rerun: always` policy so apply can run
+	// the recipe even when the plan action is not consulted.
+	RerunAlways bool `json:"rerun_always,omitempty"`
+}
+
+// DisplayName returns the human-facing recipe identity: metadata name, then
+// script base name, then the stored hash-key identity for stale entries.
+func (r RecipeStep) DisplayName() string {
+	if r.Name != "" {
+		return r.Name
+	}
+	if r.Path != "" {
+		base := filepath.Base(r.Path)
+		return strings.TrimSuffix(base, filepath.Ext(base))
+	}
+	if id, ok := recipe.HashKeyID(r.Key); ok {
+		return id
+	}
+	return r.Key
+}
+
+// Runs reports whether the plan predicts that this recipe executes (a reorder
+// re-runs every declared recipe in the new order).
+func (r RecipeStep) Runs() bool {
+	return r.Action == RecipeActionRun || r.Action == RecipeActionReorder
+}
+
+// RecipeOrderKeys splits the persisted `user.lxm.recipe.order` value into its
+// recipe hash-key sequence. The empty value yields nil: a missing order key
+// means "unknown baseline" for instances provisioned before order tracking.
+func RecipeOrderKeys(order string) []string {
+	if order == "" {
+		return nil
+	}
+	parts := strings.Split(order, ",")
+	keys := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p != "" {
+			keys = append(keys, p)
+		}
+	}
+	return keys
+}
+
+// RecipeOrderValue joins declared recipe hash keys into the persisted order
+// value. The order key always holds the full declared key list (even when only
+// a relative reorder is being reconciled).
+func RecipeOrderValue(keys []string) string {
+	return strings.Join(keys, ",")
+}
+
+// RecipeOrderChanged reports whether the relative order of the recipe hash keys
+// present in both the stored and the declared order differs. It is the single
+// source of truth for the plan and apply reorder decision (issue #48 review
+// P1-1), so the two can never drift.
+//
+// Membership changes alone are not reorder drift: adding a recipe must only run
+// the new recipe (reason new) and removing one must only produce forget_recipe;
+// survivors stay noop unless their own digest changed. Only a relative-order
+// change of the common keys re-runs every declared recipe in the new order.
+// An empty storedOrder is the legacy "unknown baseline" and never reports
+// drift, so upgrading does not mass re-run recipes.
+func RecipeOrderChanged(storedOrder, declaredOrder string) bool {
+	if storedOrder == "" {
+		return false
+	}
+	stored := RecipeOrderKeys(storedOrder)
+	declared := RecipeOrderKeys(declaredOrder)
+	if len(stored) == 0 || len(declared) == 0 {
+		return false
+	}
+	declaredSet := make(map[string]bool, len(declared))
+	for _, k := range declared {
+		declaredSet[k] = true
+	}
+	storedSet := make(map[string]bool, len(stored))
+	for _, k := range stored {
+		storedSet[k] = true
+	}
+	commonStored := make([]string, 0, len(stored))
+	for _, k := range stored {
+		if declaredSet[k] {
+			commonStored = append(commonStored, k)
+		}
+	}
+	commonDeclared := make([]string, 0, len(declared))
+	for _, k := range declared {
+		if storedSet[k] {
+			commonDeclared = append(commonDeclared, k)
+		}
+	}
+	return !slices.Equal(commonStored, commonDeclared)
 }
 
 // Reconciler computes an immutable reconciliation Plan from desired manifest and live state.
@@ -247,8 +379,12 @@ func (r *defaultReconciler) Compute(manifest *config.Config, live map[string]*In
 			return nil, err
 		}
 
-		// Attach recipe steps for new container
-		step.Recipes = buildRecipeSteps(manifest)
+		// Attach recipe steps for the new instance
+		recipes, err := buildRecipeSteps(manifest, nil, recipeModeCreate)
+		if err != nil {
+			return nil, err
+		}
+		step.Recipes = recipes
 
 		appendManifestWarnings(plan, manifest, nil)
 
@@ -313,7 +449,11 @@ func (r *defaultReconciler) Compute(manifest *config.Config, live map[string]*In
 		}
 
 		// Recipes must be re-run on recreate
-		step.Recipes = buildRecipeSteps(manifest)
+		recipes, err := buildRecipeSteps(manifest, liveInst, recipeModeRecreate)
+		if err != nil {
+			return nil, err
+		}
+		step.Recipes = recipes
 
 		appendManifestWarnings(plan, manifest, liveInst)
 
@@ -375,8 +515,12 @@ func (r *defaultReconciler) Compute(manifest *config.Config, live map[string]*In
 		step.Changed = false
 	}
 
-	// Recipe updates for existing container
-	step.Recipes = buildRecipeSteps(manifest)
+	// Recipe updates for an existing instance
+	recipes, err := buildRecipeSteps(manifest, liveInst, recipeModeExisting)
+	if err != nil {
+		return nil, err
+	}
+	step.Recipes = recipes
 
 	appendManifestWarnings(plan, manifest, liveInst)
 
@@ -1513,26 +1657,7 @@ func getLiveNetworks(live *InstanceSnapshot) []config.NetworkConfig {
 }
 
 func computeSummary(steps []Step) PlanSummary {
-	var s PlanSummary
-	for _, step := range steps {
-		switch step.Action {
-		case "create":
-			s.Create++
-		case "update":
-			s.Update++
-		case "recreate":
-			s.Recreate++
-		case "delete":
-			s.Delete++
-		case "start":
-			s.Start++
-		case "stop":
-			s.Stop++
-		case "noop":
-			s.Noop++
-		}
-	}
-	return s
+	return countsFromSteps(steps).PlanSummary()
 }
 
 // ToJSON serializes the Plan to JSON format.
@@ -1543,43 +1668,183 @@ func (p *Plan) ToJSON() (string, error) {
 	}
 	return string(data), nil
 }
-func buildRecipeSteps(manifest *config.Config) []RecipeStep {
-	var steps []RecipeStep
+
+// Recipe reconciliation modes. They decide the predicted action of every
+// declared recipe and are the only reason buildRecipeSteps needs a mode: an
+// existing step compares digests, a create runs everything, and a recreate
+// must run everything even when the stored digests still match (the rebuild
+// preserves user.* config but replaces the root filesystem — issue #48 B2).
+const (
+	recipeModeExisting = ""
+	recipeModeCreate   = "create"
+	recipeModeRecreate = "recreate"
+)
+
+// recipeDeclaration is one declared recipe plus the metadata needed for the
+// legacy-digest migration check.
+type recipeDeclaration struct {
+	step RecipeStep
+	meta *recipe.RecipeMetadata
+}
+
+// buildRecipeSteps materialises the recipe plan for one instance and compares
+// the desired digests with the stored ones in liveInst (nil for a create).
+//
+// It reads every declared recipe file: plan and apply must agree, so a
+// missing/unreadable recipe file is a plan error (exit 3 via planComputeError)
+// rather than an apply-time surprise (issue #48 B13). All recipe state keys are
+// in the lxm-owned `user.lxm.recipe.` namespace.
+func buildRecipeSteps(manifest *config.Config, liveInst *InstanceSnapshot, mode string) ([]RecipeStep, error) {
+	var declared []recipeDeclaration
+	seenKeys := make(map[string]string, len(manifest.Recipes))
+
 	for _, rg := range manifest.Recipes {
-		defaultRunAs := rg.RunAs
-		if defaultRunAs == "" {
-			defaultRunAs = manifest.User
+		fallback := rg.RunAs
+		if fallback == "" {
+			fallback = manifest.User
 		}
 		for _, scriptPath := range rg.Scripts {
-			ext := strings.ToLower(filepath.Ext(scriptPath))
-			if ext == ".yaml" || ext == ".yml" {
-				rMeta, err := recipe.LoadRecipe(scriptPath, manifest.ConfigBaseDir)
-				if err == nil && rMeta != nil {
-					effectiveRunAs := rMeta.GetRunAs()
-					if (effectiveRunAs == "root" || effectiveRunAs == "") && rg.RunAs != "" {
-						effectiveRunAs = rg.RunAs
-					}
-					if (effectiveRunAs == "root" || effectiveRunAs == "") && manifest.User != "" {
-						effectiveRunAs = manifest.User
-					}
-					key := recipe.PathQualifiedHashKey(scriptPath, rMeta.Name)
-					steps = append(steps, RecipeStep{
-						Name:  rMeta.Name,
-						Path:  scriptPath,
-						RunAs: effectiveRunAs,
-						Key:   key,
-					})
-					continue
-				}
+			rMeta, err := recipe.LoadRecipe(scriptPath, manifest.ConfigBaseDir)
+			if err != nil {
+				return nil, fmt.Errorf("recipe %q of instance %q: %w", scriptPath, manifest.Name, err)
 			}
+			if rMeta == nil {
+				return nil, fmt.Errorf("recipe %q of instance %q: no recipe metadata", scriptPath, manifest.Name)
+			}
+			runAs := recipe.EffectiveRunAs(rMeta, fallback)
+			key := recipe.PathQualifiedHashKey(scriptPath, rMeta.Name)
+			identity := scriptPath
+			if rMeta.Name != "" {
+				identity = rMeta.Name
+			}
+			if prev, ok := seenKeys[key]; ok {
+				return nil, fmt.Errorf("recipe hash key collision on instance %q: recipes %q and %q both map to %q", manifest.Name, prev, identity, key)
+			}
+			seenKeys[key] = identity
 
-			key := recipe.PathQualifiedHashKey(scriptPath, "")
-			steps = append(steps, RecipeStep{
-				Path:  scriptPath,
-				RunAs: defaultRunAs,
-				Key:   key,
+			hash, err := recipe.ComputeRecipeHashV2(rMeta, manifest.ConfigBaseDir, runAs)
+			if err != nil {
+				return nil, fmt.Errorf("recipe %q of instance %q: %w", scriptPath, manifest.Name, err)
+			}
+			declared = append(declared, recipeDeclaration{
+				step: RecipeStep{
+					Name:        rMeta.Name,
+					Path:        scriptPath,
+					RunAs:       runAs,
+					Key:         key,
+					Hash:        hash,
+					RerunAlways: rg.RerunAlways(),
+				},
+				meta: rMeta,
 			})
 		}
 	}
-	return steps
+
+	declaredKeys := make(map[string]bool, len(declared))
+	orderParts := make([]string, 0, len(declared))
+	for _, d := range declared {
+		declaredKeys[d.step.Key] = true
+		orderParts = append(orderParts, d.step.Key)
+	}
+	desiredOrder := RecipeOrderValue(orderParts)
+
+	var storedOrder string
+	if liveInst != nil {
+		storedOrder = liveInst.Config[recipe.OrderStateKey]
+	}
+	// A membership change (one recipe added or removed) is not reorder drift:
+	// only a change in the relative order of the keys present in both lists
+	// re-runs every declared recipe (review P1-1). Applying the same helper in
+	// apply keeps plan preview and execution in agreement.
+	orderChanged := len(declared) > 0 && RecipeOrderChanged(storedOrder, desiredOrder)
+
+	for i := range declared {
+		d := &declared[i]
+		stored := ""
+		if liveInst != nil {
+			stored = liveInst.Config[d.step.Key]
+		}
+		d.step.StoredHash = stored
+
+		switch {
+		case mode == recipeModeCreate:
+			d.step.Action, d.step.Reason, d.step.Changed = RecipeActionRun, RecipeReasonCreate, true
+		case mode == recipeModeRecreate:
+			d.step.Action, d.step.Reason, d.step.Changed = RecipeActionRun, RecipeReasonRecreate, true
+		case orderChanged:
+			// Reordering cannot be expressed by per-recipe content digests, so
+			// the documented policy is to re-run every declared recipe in the
+			// new declared order.
+			d.step.Action, d.step.Reason, d.step.Changed = RecipeActionReorder, RecipeReasonOrder, true
+		case stored == "":
+			d.step.Action, d.step.Reason, d.step.Changed = RecipeActionRun, RecipeReasonNew, true
+		case stored == d.step.Hash:
+			if d.step.RerunAlways {
+				d.step.Action, d.step.Reason, d.step.Changed = RecipeActionRun, RecipeReasonRerunAlways, true
+			} else {
+				d.step.Action = RecipeActionNoop
+			}
+		default:
+			changed := true
+			if recipe.IsLegacyDigest(stored) {
+				// Migration tolerance: a stored pre-v2 digest that still
+				// matches its own computation means the recipe is unchanged;
+				// apply upgrades the digest opportunistically without running
+				// it. Never mass re-run recipes just because the schema moved.
+				legacy, legacyErr := recipe.ComputeRecipeHash(d.meta, manifest.ConfigBaseDir)
+				if legacyErr != nil {
+					return nil, fmt.Errorf("recipe %q of instance %q: %w", d.step.Path, manifest.Name, legacyErr)
+				}
+				if legacy == stored {
+					changed = false
+				}
+			}
+			if !changed {
+				if d.step.RerunAlways {
+					d.step.Action, d.step.Reason, d.step.Changed = RecipeActionRun, RecipeReasonRerunAlways, true
+				} else {
+					d.step.Action = RecipeActionNoop
+				}
+			} else {
+				d.step.Action, d.step.Reason, d.step.Changed = RecipeActionRun, RecipeReasonChanged, true
+			}
+		}
+	}
+
+	steps := make([]RecipeStep, 0, len(declared))
+	for i := range declared {
+		steps = append(steps, declared[i].step)
+	}
+
+	// Stale hash keys: anything in the lxm-owned recipe namespace that is no
+	// longer declared. apply deletes these keys (no exec, no snapshot) so
+	// `lxm status` and the docs' "pruned on the next reconcile" claim are true.
+	if liveInst != nil {
+		var stale []RecipeStep
+		for key := range liveInst.Config {
+			if declaredKeys[key] {
+				continue
+			}
+			id, ok := recipe.HashKeyID(key)
+			if !ok {
+				continue
+			}
+			stale = append(stale, RecipeStep{
+				Name:    id,
+				Key:     key,
+				Action:  RecipeActionForget,
+				Reason:  RecipeReasonRemoved,
+				Changed: true,
+			})
+		}
+		slices.SortFunc(stale, func(a, b RecipeStep) int {
+			return cmp.Compare(a.Key, b.Key)
+		})
+		steps = append(steps, stale...)
+	}
+
+	if len(steps) == 0 {
+		return nil, nil
+	}
+	return steps, nil
 }

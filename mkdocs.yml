@@ -50,6 +50,7 @@ exclude_docs: |
   STYLE.md
   requirements.txt
   examples/.lxm/
+  examples/l3-segments/README.md
 
 markdown_extensions:
   - admonition
@@ -88,6 +89,7 @@ nav:
       - Authoring Manifests: howto/author-manifests.md
       - Mounting Host Directories: howto/mount-host-dirs.md
       - Configuring Networking: howto/configure-networking.md
+      - Managing Host Routes: howto/manage-host-routes.md
       - Publishing Ports: howto/publish-ports.md
       - Proxying Unix Sockets: howto/proxy-unix-sockets.md
       - Provisioning with Recipes: howto/provision-with-recipes.md

@@ -8,8 +8,9 @@ document is the authoritative specification of the feature as shipped; the behav
 is pinned to LXD 6.9 at implementation time.
 
 **Schema**: `lxm/config/v2`. Companion user documentation: `docs/howto/configure-networking.md`,
-`docs/reference/manifest.md`, `docs/reference/results-and-exit-codes.md`,
-`docs/reference/conntrack-lifecycle.md`.
+`docs/howto/manage-host-routes.md` (host routes and member-homed segments), `docs/reference/manifest.md`,
+`docs/reference/results-and-exit-codes.md`, `docs/reference/conntrack-lifecycle.md`.
+Host-route mechanics are specified in [`ROUTES-SPEC.md`](ROUTES-SPEC.md).
 
 ---
 
@@ -69,12 +70,14 @@ Constraints were verified against the LXD 6.x reference documentation:
 | C7 | ACLs are available for bridge and OVN networks (`network_acl` API extension, LXD ≥ 4.10). | Prerequisite gate + `lxm doctor` bridge-ACL probe (§8.4). |
 | C8 | LXD validates `security.acls` references at network create/update time — referencing a missing ACL is an API error. | Execution ordering: ACLs must exist before the vswitches that reference them (§8.3). |
 | C9 | The ACL default ingress `reject` also applies to **host→instance** traffic on a bridge; the host is not implicitly exempt. Verified by the issue-#14 reporter on LXD 5.21.9 (default reject blocks host SSH; gateway-`/32` ingress allow restores it) and consistent with bridge ACL enforcement being host-boundary traffic. | Host access needs an explicit ingress allow from the gateway ⇒ `vswitches[].host_access` (R11/G10), default off. |
+| C10 | **A member-local Incus/LXD managed network is impossible.** `incus network create <name> --target <member>` creates only a **pending definition** with member-specific keys (`parent`, `bridge.external_interfaces`, `bgp.*.nexthop`, `tunnel.*`); `ipv4.address` and every other cluster-wide key are rejected there. The network only becomes usable after a **targetless** create that instantiates it on **every** cluster member; a member that was not staged makes the commit fail (`Network not defined on nodes: <member>`). A pending network has no usable bridge and cannot carry instance NICs. Incus documents that all cluster members must define identical networks (Incus docs, *cluster configuration — networks*: <https://linuxcontainers.org/incus/docs/main/howto/cluster_config_networks>); verified against the Incus v7.3.0 daemon source (`cmd/incusd/networks.go`: member-targeted POST → `CreatePendingNetwork`; targetless POST → notify every node) and the repo's mock daemon tests. | A vswitch is always **cluster-wide**. Issue #45's "create on the named member only" mechanism is not implementable; `vswitches[].member` declares only the segment's **routing home** and lxm derives managed override routes on the other members (§8.7, [`ROUTES-SPEC.md`](ROUTES-SPEC.md) §8). |
 
 > **Version pinning.** C1–C8 were verified against LXD 6.9; C9 was verified on LXD 5.21.9 as part
-> of the issue-#14 evidence and is exercised by the host_access feature. The `network_acl` extension's 4.10
-> floor reflects its **OVN** origin; **bridge** ACL support arrived in a later LXD release. The
-> authoritative capability check is the `lxm doctor` probe, which creates and deletes a throwaway
-> bridge ACL for real (§8.4).
+> of the issue-#14 evidence and is exercised by the host_access feature; C10 was verified against
+> the Incus v7.3.0 daemon source and upstream cluster docs, and is encoded by the repo's cluster
+> mock. The `network_acl` extension's 4.10 floor reflects its **OVN** origin; **bridge** ACL support
+> arrived in a later LXD release. The authoritative capability check is the `lxm doctor` probe,
+> which creates and deletes a throwaway bridge ACL for real (§8.4).
 
 ## 3. Manifest Schema
 
@@ -142,9 +145,13 @@ network_policy:
 | `mtu` | int | — | Optional MTU override (maps to `bridge.mtu` on OVN; must be ∈ [576, 65535]). |
 | `host_access` | bool | `false` | Bridge-only opt-in: emit ingress `allow source=<gateway>/32 destination=<subnet>` so the LXD host is not blocked by the ACL default-reject (R11/G10). Requires `group`; rejected on `type: ovn` (host traffic traverses the OVN logical router; use a bridge, or leave the OVN vswitch ungrouped and manage its ACL manually in v1). |
 | `config` | map[string]string | — | Optional backend-specific passthrough options (managed keys take strict precedence). Passthrough keys are reconciled additively on create and update: keys declared in `config` set or update live provider network options, while omitted keys are preserved (to delete an unmanaged passthrough key, use `lxc/incus network unset`). On adopted networks, manifest passthrough keys overwrite existing live values. |
+| `member` | string | — | **Routing home** of a member-homed segment (issue #45): the cluster member the segment's subnet is routed to (a cluster member name, or a `hosts:`/fleet transport key). It does **not** change the network object — Incus/LXD cannot create a member-local managed network (C10) — it derives managed override routes for this subnet on every other member (§8.7, [`ROUTES-SPEC.md`](ROUTES-SPEC.md) §8). Requires a clustered provider; rejected on `type: ovn` (an OVN segment is routed by the OVN fabric). |
+| `via` | string | — | Optional pinned IPv4 underlay address of the home member, used as the next hop of the derived routes (overrides the address derived from `hosts[<home>]` / the cluster member URL). Requires `member:`; must be a usable unicast IPv4 literal (unspecified, multicast and loopback rejected). It is a routing-only field: never sent to the provider network config. |
 
 Fixed, non-configurable (locked for determinism): `ipv4.dhcp: true`, `dns.domain: lxd`, no
-`ipv4.routes`.
+`ipv4.routes`. **The manifest has no per-vswitch routes surface by design**: routes are either
+device-scoped (`ovs.bridges[].l3_ports[].routes[]`, OVS-SPEC §3.4) or host-scoped
+(`host_routes:`, [`ROUTES-SPEC.md`](ROUTES-SPEC.md)) — never implied by a vswitch.
 
 `nat` and `internet` are independent but coupled: `nat: false` + `internet: true` emits a wildcard
 egress with no source NAT (RFC1918 sources dropped upstream) — `lxm plan` warns on this
@@ -411,6 +418,8 @@ type NetworkStep struct {
     ACLPut    *api.NetworkACLPut
     NetPost   *api.NetworksPost
     NetPut    *api.NetworkPut
+    Member    string               // segment routing home when vswitches[].member is set (issue #45);
+                                   // informational only — the provider call stays cluster-wide (§8.7)
     StageMembers []string          // create_vswitch, clustered bridge: members staged pending (§8.6)
     ClusterWide  map[string]string // create_vswitch, clustered bridge: config committed targetless (§8.6)
     MemberConfig map[string]string // member-specific staging subset (empty for today's fields, §8.6)
@@ -597,11 +606,97 @@ a single node. Cluster discovery is advisory and lazy: `plan` probes `IsClustere
 as a single-node plan (no staging lines) rather than failing — a cluster-discovery hiccup must never
 block a plan.
 
-Per-member overrides are **not expressible** in the manifest today. If they are added, their keys
-will classify as member-specific and appear in `member_config` without changing the two-phase
-protocol. The issue #20 Incus sequence is verified by the reporter; lxm's implementation is covered
-by unit tests against an in-memory daemon that reproduces the member-specific rejection (no live
-cluster is available in CI).
+Per-member **network configuration** is not expressible in the manifest today, and C10 explains why
+a member-local managed network cannot exist: every vswitch field maps to a cluster-wide key and the
+provider instantiates the object on every member. `vswitches[].member` / `vswitches[].via` do not
+change that: they are **not** sent to the provider network config (`stage_members`,
+`commit_config`, `member_config` are unaffected by them); they declare only the segment's routing
+home, which is materialised as derived host routes on the other members (§8.7). If genuine
+per-member config keys are ever added, they will classify as member-specific and appear in
+`member_config` without changing the two-phase protocol. The issue #20 Incus sequence is verified by
+the reporter; lxm's implementation is covered by unit tests against an in-memory daemon that
+reproduces the member-specific rejection (no live cluster is available in CI).
+
+### 8.7 Member-homed segments (issue #45)
+
+> C10 explains why a managed network cannot be member-local. This subsection specifies what
+> `vswitches[].member` / `.via` actually do. The **routing** half — derivation, ownership, the
+> drift table, execution, removal/re-home and limitations — is owned by
+> [`ROUTES-SPEC.md`](ROUTES-SPEC.md) §8; keep the two sections in sync.
+
+**The network object stays cluster-wide; only the routing home is declared.** `member:` names a
+cluster member; `via:` optionally pins that member's IPv4 underlay address. Neither field is sent to
+the provider: `NetPost`/`NetPut`, `stage_members`, `commit_config` and `member_config` are
+unchanged, and the ordinary two-phase staging/commit sequence (§8.6) applies. What changes is the
+**routing outcome**: the home member keeps its connected route for the segment subnet, while every
+**other** cluster member receives a derived managed override route `<subnet> via <home-underlay>`
+(installed by the route phase, ROUTES-SPEC §7). This removes the black hole where every member
+claimed a remote segment locally.
+
+```yaml
+vswitches:
+  - name: l3-a
+    ipv4: 10.99.11.1/24
+    member: lab              # routing home (network stays cluster-wide)
+  - name: l3-c
+    ipv4: 10.99.13.1/24
+    member: node2
+    via: 10.30.1.149         # optional: pin the home underlay address
+hosts:
+  lab: local
+  node2: ssh://root@10.30.1.149
+```
+
+**Semantics.**
+
+1. **Derived routes.** One managed override route per *other* cluster member, derived from the
+   vswitch declaration and visible in the plan as `create_route`/`update_route`/`delete_route`
+   steps with `derived: "vswitch:<name>"`. The derived plane is enabled by the vswitch declaration
+   itself; an explicit `host_routes:` block is not required.
+2. **Explicit precedence.** An explicit `host_routes` entry for the same `(member, destination)`
+   wins over the derived route, with a plan warning naming the shadowed vswitch. This is the escape
+   hatch for non-standard next hops.
+3. **Home underlay resolution.** `via:` (validated unicast IPv4) → host of an explicit
+   `hosts[<home>]` ssh target → host of the cluster member URL. If none is an IPv4 literal, plan
+   exits 3 with the remediation; `via:` is the recommended form when the home member is local or its
+   API URL is not the routing underlay.
+4. **Single-member cluster.** No derived route is needed (the sole member holds the connected
+   route) and no underlay address resolves; the plan contains only the network step.
+5. **Provider requirement.** `member:` requires a clustered provider; a standalone provider is exit
+   3, `type: ovn` is rejected (an OVN segment is routed by the OVN fabric), an unknown member is
+   exit 3, and a provider whose cluster state cannot be read during an online plan/apply is exit 4
+   (never a silent skip of the derived routes). An offline plan (no provider) degrades to a warning.
+6. **Duplicate-gateway caveat.** Incus still configures the segment's gateway address on every
+   member. On non-home members that address is backed by the — now overridden — connected route; the
+   derived route is what makes them forward. Until the route phase runs (first apply, or after a
+   reboot before the next apply) a non-home member can claim and black-hole the subnet locally, and
+   because routes are runtime FIB state the topology needs the next `apply` to be restored.
+7. **Placement.** Instances attaching to a member-homed segment must be placed on its home member:
+   only that member serves the gateway locally. Plan warns when a live instance's NIC (`network:` or
+   `parent:` key, profile-expanded devices included) attaches on another member, and when a leaf
+   manifest declares `target:` on a non-home member before the instance exists. Placement is a
+   provider scheduling property — lxm warns, it never moves instances.
+8. **Removal / re-home.** Removing the vswitch declaration leaves the Incus network unmanaged
+   (never deleted, §8.2) and retires its derived routes via the route plane on every member that
+   remains in the route-plane observation scope (ROUTES-SPEC §4.5/§8.3). Every declared
+   member-homed **home member is always part of that scope** — an explicit `host_routes.members:`
+   list that omits one is exit 3 — so a stale override left on a home (the re-home case) is
+   observable even without a `members:` list; a former non-home member with no other route-plane
+   role is no longer observed once the declaration is gone, so cleanup of a removed **explicit**
+   entry still requires an explicit `host_routes.members:` scope. Changing `member:` on an existing
+   vswitch (re-home) cannot be applied safely — the destroyed connected route is not restored
+   automatically — and plan detects the stale override and fails with remediation instructions; it
+   does not auto-repair. Re-creating the Incus network on the new home is the supported path.
+9. **Plan surface.** The network step carries the home member informationally (`member` in the JSON
+   `NetworkStep`); text output renders `create_vswitch <name> (segment homed on <member>; network
+   object stays cluster-wide)`. The route steps are a separate `Host routes:` section.
+
+**Verification.** Unit coverage: config/CUE/union of `member`/`via`, derivation math (URL vs
+explicit ssh vs `via`), explicit precedence, single-member skip, offline/unknown-member/standalone
+errors, placement warnings over `Devices`/`ExpandedDevices`/manifest `target:`, and command-level
+plan/apply surfaces. Live multi-host cluster verification of the derived routing is a manual
+pre-release gate (TESTING.md §2.1); the local-transport route plane is exercised on a real kernel by
+`make -C simulation test-host-routes`.
 
 ## 9. Conntrack lifecycle after policy tightening
 
@@ -708,8 +803,14 @@ executor ordering/phase-abort/`network_results`; host-access/ingress-grant compi
 `ingress_allow` canonicalization/validation matrix; ACL rule-level plan diffs and
 create/update/remove idempotency; CLI end-to-end envelope `network_steps`/`network_results`
 (including `ingress.added`/`ingress.removed` diffs), extension gate, NIC-subnet exit 3,
-live-state listing error exit 4, vswitch-less no-false-warning. `task lint` clean; full suite
-race-clean.
+live-state listing error exit 4, vswitch-less no-false-warning. **Member-homed segments
+(issue #45):** `member`/`via` config/CUE/union validation (including conflicts and `via` without
+`member`), derivation math (cluster URL vs explicit ssh target vs `via`), explicit-entry precedence
+with warning, single-member-cluster skip, offline-plan warning, standalone/OVN/unknown-member exit
+3, cluster-state-read failure exit 4, re-home detection (exit 3 with remediation), placement
+warnings over live `Devices`/`ExpandedDevices` and manifest `target:`, plan surface for
+`NetworkStep.member`, and the shared route-plane tests owned by ROUTES-SPEC §13. `task lint` clean;
+full suite race-clean.
 
 Integration gates on a real LXD 6.9 daemon, run in a disposable nested-LXD harness (the
 `simulation/` tree in the working checkout — a per-host development artifact that is not shipped
@@ -731,6 +832,7 @@ with the repository):
 | **T7-OVN** host gateway port protection | **PASS** — host gateway SSH access rejected by G9 non-DNS port guards |
 | **WAN egress** | **PASS** — 0% packet loss on 1.1.1.1 egress ping |
 | **T10 host_access / T11 ingress_allow** | **PASS on LXD 6.10.1 (bridge)** — baseline grouped bridge: host ping 100% loss and SSH `Connection refused`; after `host_access: true`, host SSH banner + ping 0% loss; after `ingress_allow` `100.99.45.41/32 tcp/22`, the same tailnet-source client received the SSH banner while the gateway path remained allowed; removal produced `update_acl` with `tightened: true` and revoked both (SSH refused, ping 100% loss); re-plan was a no-op. Incus and OVN host access were not live-tested (OVN host access is rejected by design). |
+| **Member-homed segment routing (#45)** | **Unit + command-level verified; live multi-host cluster gate pending.** Derivation, precedence, single-member, placement and re-home rejection are covered by tests; the route half is exercised on a real kernel by `make -C simulation test-host-routes` (TESTING.md §2.1). No live two-member cluster was available in CI, so derived routes across real members remain a manual pre-release gate. |
 
 ## 14. Locked Decisions & Open Questions
 

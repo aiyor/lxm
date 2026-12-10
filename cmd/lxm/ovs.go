@@ -73,9 +73,7 @@ func newOvsStatusCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Wr
 				}
 			} else {
 				printOvsStatus(stdout, status)
-				for _, warning := range warnings {
-					fmt.Fprintf(stderr, "Warning: %s\n", warning)
-				}
+				printWarnings(stderr, warnings, opts.quietWarnings)
 			}
 			if !ovsAnyHostAvailable(status) {
 				return &exitError{code: 4, err: errors.New("no OVS host available (install openvswitch-switch or fix the ssh transport)")}

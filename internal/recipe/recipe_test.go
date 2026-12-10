@@ -3,6 +3,7 @@ package recipe
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/aiyor/lxm/internal/provider"
@@ -283,5 +284,220 @@ func TestComputeRecipeHash_MetadataChanges(t *testing.T) {
 	hEnv2, _ := ComputeRecipeHash(&envOrder2, tmpDir)
 	if hEnv1 != hEnv2 {
 		t.Errorf("expected identical hash regardless of env map iteration order, got %q != %q", hEnv1, hEnv2)
+	}
+}
+
+// writeDigestFixture writes files into a fresh temp dir and returns it.
+func writeDigestFixture(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o755); err != nil {
+			t.Fatalf("writing %s: %v", name, err)
+		}
+	}
+	return dir
+}
+
+// TestComputeRecipeHashV2_Sensitivity is the digest contract matrix: every
+// input that changes what actually executes must change the digest, and the
+// identity-only metadata name must not.
+func TestComputeRecipeHashV2_Sensitivity(t *testing.T) {
+	type scenario struct {
+		name  string
+		files map[string]string
+		meta  *RecipeMetadata
+		runAs string
+	}
+	base := func() *RecipeMetadata { return &RecipeMetadata{Name: "recipe", Scripts: []string{"a.sh"}} }
+	sudo := base()
+	sudo.Sudo = true
+	noSnapshot := base()
+	noSnapshot.Snapshot = boolPtr(false)
+	retries := base()
+	retries.Retries = 2
+	env := base()
+	env.Env = map[string]string{"K": "V"}
+	envChanged := base()
+	envChanged.Env = map[string]string{"K": "V2"}
+	envOrderA := base()
+	envOrderA.Env = map[string]string{"A": "1", "B": "2"}
+	envOrderB := base()
+	envOrderB.Env = map[string]string{"B": "2", "A": "1"}
+	renamed := base()
+	renamed.Name = "other-name"
+	multi := &RecipeMetadata{Scripts: []string{"a.sh", "b.sh"}}
+	multiSwapped := &RecipeMetadata{Scripts: []string{"b.sh", "a.sh"}}
+
+	scenarios := []scenario{
+		{"baseline", map[string]string{"a.sh": "echo a", "b.sh": "echo b"}, base(), "root"},
+		{"content changed", map[string]string{"a.sh": "echo changed", "b.sh": "echo b"}, base(), "root"},
+		{"effective run-as", map[string]string{"a.sh": "echo a", "b.sh": "echo b"}, base(), "ubuntu"},
+		{"sudo", map[string]string{"a.sh": "echo a", "b.sh": "echo b"}, sudo, "root"},
+		{"snapshot disabled", map[string]string{"a.sh": "echo a", "b.sh": "echo b"}, noSnapshot, "root"},
+		{"retries", map[string]string{"a.sh": "echo a", "b.sh": "echo b"}, retries, "root"},
+		{"env value", map[string]string{"a.sh": "echo a", "b.sh": "echo b"}, env, "root"},
+		{"env value changed", map[string]string{"a.sh": "echo a", "b.sh": "echo b"}, envChanged, "root"},
+		{"script order", map[string]string{"a.sh": "echo a", "b.sh": "echo b"}, multi, "root"},
+		{"script order swapped", map[string]string{"a.sh": "echo a", "b.sh": "echo b"}, multiSwapped, "root"},
+	}
+	hashes := make(map[string]string, len(scenarios))
+	for _, sc := range scenarios {
+		sc := sc
+		t.Run(sc.name, func(t *testing.T) {
+			dir := writeDigestFixture(t, sc.files)
+			h, err := ComputeRecipeHashV2(sc.meta, dir, sc.runAs)
+			if err != nil {
+				t.Fatalf("ComputeRecipeHashV2: %v", err)
+			}
+			if !strings.HasPrefix(h, DigestV2Prefix) {
+				t.Errorf("digest %q is missing the %q version prefix", h, DigestV2Prefix)
+			}
+			hashes[sc.name] = h
+		})
+	}
+
+	baseline := hashes["baseline"]
+	for _, name := range []string{"content changed", "effective run-as", "sudo", "snapshot disabled", "retries", "env value", "script order", "script order swapped"} {
+		if hashes[name] == baseline {
+			t.Errorf("%s: digest did not change (%q)", name, baseline)
+		}
+	}
+
+	// Env is sorted, so map iteration order cannot change the digest.
+	t.Run("env key order is stable", func(t *testing.T) {
+		dir := writeDigestFixture(t, map[string]string{"a.sh": "echo a", "b.sh": "echo b"})
+		a, err := ComputeRecipeHashV2(envOrderA, dir, "root")
+		if err != nil {
+			t.Fatalf("hash A: %v", err)
+		}
+		b, err := ComputeRecipeHashV2(envOrderB, dir, "root")
+		if err != nil {
+			t.Fatalf("hash B: %v", err)
+		}
+		if a != b {
+			t.Errorf("env key insertion order changed the digest: %q vs %q", a, b)
+		}
+	})
+
+	// The metadata name is identity (hash key), not content: renaming must not
+	// re-run an otherwise unchanged recipe.
+	t.Run("metadata name is not part of the digest", func(t *testing.T) {
+		dir := writeDigestFixture(t, map[string]string{"a.sh": "echo a", "b.sh": "echo b"})
+		baseHash, err := ComputeRecipeHashV2(base(), dir, "root")
+		if err != nil {
+			t.Fatalf("base hash: %v", err)
+		}
+		renamedHash, err := ComputeRecipeHashV2(renamed, dir, "root")
+		if err != nil {
+			t.Fatalf("renamed hash: %v", err)
+		}
+		if baseHash != renamedHash {
+			t.Errorf("metadata name changed the digest: %q vs %q", baseHash, renamedHash)
+		}
+	})
+
+	t.Run("missing script is an error", func(t *testing.T) {
+		dir := t.TempDir()
+		if _, err := ComputeRecipeHashV2(&RecipeMetadata{Scripts: []string{"absent.sh"}}, dir, "root"); err == nil {
+			t.Errorf("expected an error for a missing script file")
+		}
+	})
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+// TestDigestV2_LegacyCompatibility covers the migration contract: the legacy
+// digest stays computable and distinguishable, and a stored legacy digest that
+// matches is treated as unchanged by callers.
+func TestDigestV2_LegacyCompatibility(t *testing.T) {
+	dir := writeDigestFixture(t, map[string]string{"a.sh": "echo a"})
+	meta := &RecipeMetadata{Scripts: []string{"a.sh"}}
+
+	legacy, err := ComputeRecipeHash(meta, dir)
+	if err != nil {
+		t.Fatalf("ComputeRecipeHash: %v", err)
+	}
+	if len(legacy) != 64 {
+		t.Errorf("legacy digest length = %d, want 64", len(legacy))
+	}
+	if !IsLegacyDigest(legacy) {
+		t.Errorf("IsLegacyDigest(%q) = false, want true", legacy)
+	}
+
+	v2, err := ComputeRecipeHashV2(meta, dir, "root")
+	if err != nil {
+		t.Fatalf("ComputeRecipeHashV2: %v", err)
+	}
+	if IsLegacyDigest(v2) {
+		t.Errorf("v2 digest %q must not be classified as legacy", v2)
+	}
+	if v2 == legacy {
+		t.Errorf("v2 and legacy digests must differ")
+	}
+
+	for _, notLegacy := range []string{"", "v2:" + legacy, legacy + "x", strings.ToUpper(legacy), strings.Repeat("g", 64)} {
+		if IsLegacyDigest(notLegacy) {
+			t.Errorf("IsLegacyDigest(%q) = true, want false", notLegacy)
+		}
+	}
+}
+
+// TestEffectiveRunAs covers the effective run-as resolution shared by plan and
+// apply (metadata run_as -> group run_as -> manifest user fallback).
+func TestEffectiveRunAs(t *testing.T) {
+	cases := []struct {
+		name     string
+		meta     *RecipeMetadata
+		fallback string
+		want     string
+	}{
+		{"metadata run_as wins", &RecipeMetadata{RunAs: "app"}, "dev", "app"},
+		{"metadata run_as alt wins", &RecipeMetadata{RunAsAlt: "app"}, "dev", "app"},
+		{"fallback for root metadata", &RecipeMetadata{RunAs: "root"}, "dev", "dev"},
+		{"fallback for empty metadata", &RecipeMetadata{}, "dev", "dev"},
+		{"no fallback means root", &RecipeMetadata{}, "", "root"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := EffectiveRunAs(tc.meta, tc.fallback); got != tc.want {
+				t.Errorf("EffectiveRunAs() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestHashKeyID round-trips the lxm-owned recipe hash-key namespace.
+func TestHashKeyID(t *testing.T) {
+	cases := []struct {
+		key    string
+		wantID string
+		wantOK bool
+	}{
+		{"user.lxm.recipe.setup.hash", "setup", true},
+		{"user.lxm.recipe.recipes_install_mk8s_sh.hash", "recipes_install_mk8s_sh", true},
+		{"user.lxm.recipe.order", "", false},
+		{"user.lxm.managed", "", false},
+		{"user.lxm.recipe..hash", "", false},
+		{"", "", false},
+	}
+	for _, tc := range cases {
+		id, ok := HashKeyID(tc.key)
+		if id != tc.wantID || ok != tc.wantOK {
+			t.Errorf("HashKeyID(%q) = (%q, %v), want (%q, %v)", tc.key, id, ok, tc.wantID, tc.wantOK)
+		}
+	}
+}
+
+// TestPathQualifiedHashKey_Collision documents why the plan must detect key
+// collisions: the legacy lossy sanitisation maps distinct paths to one key.
+func TestPathQualifiedHashKey_Collision(t *testing.T) {
+	a := PathQualifiedHashKey("recipes/a-b.sh", "")
+	b := PathQualifiedHashKey("recipes/a_b.sh", "")
+	if a != b {
+		t.Fatalf("expected the lossy legacy key scheme to collide, got %q vs %q", a, b)
+	}
+	if named := PathQualifiedHashKey("recipes/a-b.sh", "a-b"); named == b {
+		t.Errorf("metadata-name key must differ from the path key: %q", named)
 	}
 }

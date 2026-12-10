@@ -89,12 +89,12 @@ Two containers to create, across two manifests. (`_base.yaml` is a base file, so
 
 ```text
 $ lxm apply .
-Applied 2 step(s) across 2 container(s)
+Applied 2 change(s) across 2 instance(s); 0 unchanged
 $ echo $?
 0
 ```
 
-Both agents were created in parallel — `2 step(s) across 2 container(s)`. A fleet of dozens applies just as fast.
+Both agents were created in parallel — `2 change(s) across 2 instance(s)`. A fleet of dozens applies just as fast. A fleet of dozens applies just as fast.
 
 ## 4. See them as a group
 
@@ -103,9 +103,9 @@ The `ci` group selects both at once:
 ```text
 $ lxm list -g ci
 time=2026-08-09T12:14:15.312+10:00 level=INFO msg="Group filter enabled" groups=[ci]
-NAME         STATUS   MANAGED  GROUPS  IMAGE   IP
-ci-agent-01  Running  true     ci      ubuntu  10.171.13.131
-ci-agent-02  Running  true     ci      ubuntu  10.171.13.242
+NAME         TYPE       STATUS   MANAGED  GROUPS  IMAGE   IP             PORTS  SOCKETS
+ci-agent-01  container  Running  true     ci      ubuntu  10.171.13.131  -      -
+ci-agent-02  container  Running  true     ci      ubuntu  10.171.13.242  -      -
 $ echo $?
 0
 ```
@@ -165,7 +165,7 @@ $ echo $?
 ```text
 $ lxm apply . --prune -g ci
 time=2026-08-09T12:14:34.891+10:00 level=INFO msg="Group filter enabled" groups=[ci]
-Applied 2 step(s) across 1 container(s)
+Applied 1 change(s) across 2 instance(s); 1 unchanged
 $ echo $?
 0
 ```
@@ -174,8 +174,8 @@ $ echo $?
 
 ```text
 $ lxm list -g ci
-NAME         STATUS   MANAGED  GROUPS  IMAGE   IP
-ci-agent-01  Running  true     ci      ubuntu  10.171.13.131
+NAME         TYPE       STATUS   MANAGED  GROUPS  IMAGE   IP             PORTS  SOCKETS
+ci-agent-01  container  Running  true     ci      ubuntu  10.171.13.131  -      -
 ```
 
 !!! warning
@@ -203,7 +203,7 @@ inject_ssh_keys: false
 $ lxm plan agent01.yaml
 Plan: 0 to create, 0 to update, 0 to recreate, 1 to delete, 0 noop across 1 manifest(s)
 $ lxm apply agent01.yaml
-Applied 1 step(s) across 1 container(s)
+Applied 1 change(s) across 1 instance(s); 0 unchanged
 ```
 
 Both agents are now gone:
@@ -211,7 +211,7 @@ Both agents are now gone:
 ```text
 $ lxm list -g ci
 time=2026-08-09T12:23:48.480+10:00 level=INFO msg="Group filter enabled" groups=[ci]
-Error: no containers found matching filter criteria
+Error: no instances found matching filter criteria
 $ echo $?
 5
 ```

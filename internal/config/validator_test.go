@@ -418,3 +418,67 @@ remotes:
 		}
 	})
 }
+
+// TestCUEValidator_RerunAndWaitExec covers the issue-#48 schema additions:
+// recipes[].rerun and wait.exec.
+func TestCUEValidator_RerunAndWaitExec(t *testing.T) {
+	v, err := NewValidator()
+	if err != nil {
+		t.Fatalf("failed to create validator: %v", err)
+	}
+
+	validAuthoring := []byte(`
+schema: lxm/config/v2
+name: rerun-authoring
+image: ubuntu-24.04
+status: present
+wait:
+  exec: 2m
+recipes:
+  - scripts: [recipes/onchange.sh]
+  - run_as: root
+    rerun: always
+    scripts: [recipes/always.sh]
+  - root:
+      - recipes/root-always.sh
+    rerun: always
+`)
+	if err := v.ValidateAuthoring(validAuthoring); err != nil {
+		t.Errorf("expected rerun + wait.exec authoring to pass #LXM_AUTHORING, got: %v", err)
+	}
+
+	resolved := []byte(`
+schema: lxm/config/v2
+name: rerun-resolved
+image: ubuntu-24.04
+user: ubuntu
+status: present
+wait:
+  cloud_init: 10m
+  network: 60s
+  exec: 2m
+  poll: 5s
+  required: true
+recipes:
+  - run_as: root
+    scripts: [recipes/a.sh]
+    rerun: always
+`)
+	if err := v.ValidateResolved(resolved); err != nil {
+		t.Errorf("expected resolved rerun + wait.exec to pass #LXM_RESOLVED, got: %v", err)
+	}
+
+	for _, bad := range []string{"sometimes", "ALWAYS"} {
+		badYAML := []byte(`
+schema: lxm/config/v2
+name: rerun-invalid
+image: ubuntu-24.04
+recipes:
+  - scripts: [recipes/a.sh]
+    rerun: ` + bad + `
+`)
+		if err := v.ValidateAuthoring(badYAML); err == nil {
+			t.Errorf("expected rerun %q to be rejected by #LXM_AUTHORING", bad)
+		}
+	}
+}

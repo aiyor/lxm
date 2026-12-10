@@ -289,6 +289,16 @@ The recorded value is not diffed (`computeDiffs` never diffs `user.lxm.*` keys),
 * **Update** (`buildInstancePut`) re-records `manifest.Image`, which also backfills legacy instances
   created before the key existed.
 
+**Rebuild preserves `user.*` — recipes must be re-run explicitly.** Because LXD's rebuild keeps the
+instance's `user.*` config keys, the record is not the only state that survives: the recipe
+idempotency digests (`user.lxm.recipe.<id>.hash`) and order key survive too, while the root
+filesystem does not. A rebuild therefore **must** re-run every declared recipe regardless of the
+preserved digests; the planner marks every recipe `run_recipe`/`recreate` and apply executes them
+(`SPEC_MANIFEST.md` §3.16, `internal/plan` `recipeModeRecreate`). `--force` is not needed for this
+re-run — it is only the gate for destructive snapshot purging when snapshots exist
+(`rebuild requires --force gate when instance snapshots exist`). Relying on the stored digests after
+a rebuild would silently leave the new root filesystem un-provisioned.
+
 ---
 
 ### 4.6 Adoption and derived image identity (issue #33 finding 3)

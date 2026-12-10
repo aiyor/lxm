@@ -8,12 +8,13 @@ Every mutation is **previewed first** as a pure, deterministic diff (`lxm plan`)
 
 * **Plan-first, never blind.** Every change — create, update, rebuild, delete, start, stop — is a previewable, machine-readable diff before it touches LXD or Incus.
 * **Dual-provider, one interface.** Drive Canonical LXD and Incus through a unified, provider-agnostic abstraction — the same manifests work against either backend.
-* **Remote, cluster & project ready.** mTLS-authenticated HTTPS endpoints, trust-token enrollment, cluster member targeting, and multi-tenant projects via `lxm remote` and `--remote/--target/--project`.
+* **Remote, cluster & project ready.** mTLS-authenticated HTTPS endpoints, trust-token enrollment, cluster member targeting, and multi-tenant projects via `lxm remote` and `--remote/--target/--project`. Targeting is invocation-wide: all manifests in one run must agree on their targeting hints, and CLI flags override every manifest.
 * **Idempotent by design.** Reconcile as often as you like; `apply` only changes what drifted.
 * **A whole fleet from one directory.** One base manifest + one small manifest per container. Teams share and version them like code.
-* **Provisioning built in.** Recipes (shell scripts) run after the container boots, guarded by wait-for-cloud-init, snapshotted before they run, and safe to roll back.
+* **Provisioning built in.** Recipes (shell scripts) run after the instance boots, guarded by configurable readiness gates, snapshotted before they run, and safe to roll back. Recipe drift is plan-visible (`Recipes:` section, `summary_details.recipes_to_run`) and idempotency is per recipe — only scripts whose resolved inputs changed re-run, and `rerun: always`/`--force` are the explicit opt-outs.
 * **Safe by default.** Snapshot-before-mutation, host-key-verified SSH, opt-in sudo and key injection, and scoped orphan pruning.
 * **Default-deny networks you can still reach.** Group ACLs reject by default; `host_access` keeps the host connected and `ingress_allow` grants specific external clients the exact ports they need.
+* **Cross-host L3 segments under version control.** Declare `host_routes:` (or a member-homed `vswitches[].member` segment) and lxm installs the kernel routes it owns — tagged with a reserved route protocol — on the members you name, idempotently and with foreign-route protection. Route drift is plan-visible (`Host routes:` section, `plan.route_steps`).
 * **Port publishing under control.** Declare `ports:` host → instance mappings; lxm manages the native `proxy` devices idempotently, validates listeners fleet-wide, and supports VM DNAT.
 * **Host IPC under control.** Declare `sockets:` Unix-domain socket bridges between the host and containers — including the reverse direction (`bind: instance`) with socket `uid`/`gid`/`mode` ownership — reconciled as native `proxy` devices instead of hand-added drift.
 * **Automation-ready.** Every command emits structured JSON and categorized exit codes, and honors `LXM_*` environment variables.

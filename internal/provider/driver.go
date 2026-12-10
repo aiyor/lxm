@@ -72,6 +72,12 @@ type ClusterService interface {
 	IsClustered(ctx context.Context) (bool, error)
 	GetClusterMembers(ctx context.Context) ([]ClusterMember, error)
 	GetClusterMember(ctx context.Context, name string) (*ClusterMember, error)
+	// LocalMemberName reports the name of the cluster member this lxm process
+	// is talking to (the daemon's Environment.ServerName), so host-scoped
+	// features can decide "is this member the machine I am on?" without
+	// guessing from os.Hostname(). It is empty when the provider is not
+	// clustered.
+	LocalMemberName(ctx context.Context) (string, error)
 }
 
 // ProjectService defines operations for multi-tenant project management.
@@ -93,4 +99,13 @@ type Driver interface {
 	// Scope and Targeting
 	UseProject(project string) Driver
 	UseTarget(targetNode string) Driver
+
+	// Transport identity. IsLocalEndpoint reports whether the driver speaks to
+	// the daemon over a host-local Unix socket (as opposed to a remote HTTPS
+	// URL); TargetNode reports the UseTarget value ("" when untargeted). Host
+	// execution features use both to decide whether a cluster member name
+	// really is "the machine lxm runs on": on a remote or targeted endpoint it
+	// is not.
+	IsLocalEndpoint() bool
+	TargetNode() string
 }

@@ -20,6 +20,7 @@ type Envelope struct {
 	NetworkResults []NetworkResult `json:"network_results,omitempty"`
 	Images         []ImageInfo     `json:"images,omitempty"`
 	OVSResults     []OVSResult     `json:"ovs_results,omitempty"`
+	RouteResults   []RouteResult   `json:"route_results,omitempty"`
 	Warnings       []string        `json:"warnings"`
 	Errors         []ErrorInfo     `json:"errors"`
 	ExitCode       int             `json:"exit_code"`
@@ -27,22 +28,35 @@ type Envelope struct {
 
 // PlanSummary represents the plan summary structure within the envelope.
 type PlanSummary struct {
-	Summary      map[string]int `json:"summary"`
-	Steps        any            `json:"steps,omitempty"`
-	NetworkSteps any            `json:"network_steps,omitempty"`
-	OVSSteps     any            `json:"ovs_steps,omitempty"`
-	Checks       any            `json:"checks,omitempty"`
+	Summary map[string]int `json:"summary"`
+	// SummaryDetails is the additive per-plane breakdown of Summary
+	// (instance/network/raw-OVS counters, issue #47 D2). Omitted for fleets
+	// with no network or raw-OVS steps so their envelopes stay byte-identical.
+	SummaryDetails any `json:"summary_details,omitempty"`
+	Steps          any `json:"steps,omitempty"`
+	NetworkSteps   any `json:"network_steps,omitempty"`
+	OVSSteps       any `json:"ovs_steps,omitempty"`
+	RouteSteps     any `json:"route_steps,omitempty"`
+	Checks         any `json:"checks,omitempty"`
 }
 
 // ResultItem represents an individual container operation result.
 type ResultItem struct {
-	Container        string                    `json:"container,omitempty"`
+	Container string `json:"container,omitempty"`
+	// Type is the instance type ("container" | "virtual-machine"), additive
+	// for list/status results (issue #47 D1). The container key above stays
+	// stable for machine compatibility.
+	Type             string                    `json:"type,omitempty"`
 	Action           string                    `json:"action,omitempty"`
 	Changed          bool                      `json:"changed"`
 	OK               bool                      `json:"ok"`
 	DurationMS       int64                     `json:"duration_ms,omitzero"`
 	PublishedPorts   []ports.PublishedPort     `json:"published_ports,omitempty"`
 	PublishedSockets []sockets.PublishedSocket `json:"published_sockets,omitempty"`
+	// RecipesRun / RecipesSkipped expose recipe execution counts for apply
+	// results (issue #48 R2). Additive: omitted when no recipe work happened.
+	RecipesRun     []string `json:"recipes_run,omitempty"`
+	RecipesSkipped int      `json:"recipes_skipped,omitempty"`
 }
 
 // OVSResult is one executed raw-Open vSwitch reconciliation step (OVS-SPEC §9).
@@ -53,6 +67,18 @@ type OVSResult struct {
 	Changed bool   `json:"changed"`
 	OK      bool   `json:"ok"`
 	Error   string `json:"error,omitempty"`
+}
+
+// RouteResult is one executed host-route reconciliation step (ROUTES-SPEC §5).
+// Additive to lxm/result/v1: omitted when the plan has no host routes.
+type RouteResult struct {
+	Kind        string `json:"kind"`
+	Member      string `json:"member"`
+	Destination string `json:"destination"`
+	Changed     bool   `json:"changed"`
+	OK          bool   `json:"ok"`
+	DurationMS  int64  `json:"duration_ms,omitzero"`
+	Error       string `json:"error,omitempty"`
 }
 
 // ImageInfo describes one image present in the provider's local store

@@ -78,6 +78,28 @@ func DetectLocalProvider() provider.ProviderType {
 	return provider.ProviderTypeIncus // Default modern preference
 }
 
+// unixSocketPath extracts the filesystem socket path from a UNIX-socket remote
+// address. remotes.yaml authors it as "unix:///path", as a bare "/path", or as
+// a bare path with `protocol: unix`.
+func unixSocketPath(address string) string {
+	if address == "" {
+		return ""
+	}
+	if strings.HasPrefix(address, "/") {
+		return address
+	}
+	if u, err := url.Parse(address); err == nil && u.Scheme == "unix" {
+		if u.Path != "" {
+			return u.Path
+		}
+		return u.Opaque
+	}
+	if !strings.Contains(address, "://") {
+		return address
+	}
+	return ""
+}
+
 // ResolveDriver resolves and connects to the appropriate provider Driver based on options and config.
 func ResolveDriver(opts ResolveOptions) (provider.Driver, error) {
 	remoteName := opts.RemoteName
@@ -148,104 +170,135 @@ func ResolveDriver(opts ResolveOptions) (provider.Driver, error) {
 			return nil, fmt.Errorf("remote %q: contradictory configuration: insecure: true cannot be combined with certificate or fingerprint pinning (re-add without pinning or remove server_certificate/server_fingerprint from remotes configuration)", remoteName)
 		}
 
-		// Certificate and fingerprint validation (N7, R2)
-		if entry.ServerCertificate != "" {
-			fp, err := FingerprintPEM([]byte(entry.ServerCertificate))
-			if err != nil {
-				return nil, fmt.Errorf("remote %q: parsing server_certificate: %w", remoteName, err)
+		if isUnix {
+			// A named remote with a UNIX-socket address is still a *host-local*
+			// endpoint: it speaks to the daemon on this machine. Constructing it
+			// as a remote HTTPS driver would both fail and mis-classify
+			// IsLocalEndpoint (host-executing features would refuse to resolve
+			// the local cluster member, and could run commands on the wrong
+			// host). Build the unix driver instead so IsLocalEndpoint is true
+			// (R2-P2-2).
+			socketPath := unixSocketPath(entry.Address)
+			if socketPath == "" {
+				return nil, fmt.Errorf("remote %q: unix address %q does not name a socket path", remoteName, entry.Address)
 			}
-			if entry.ServerFingerprint != "" {
-				expFP := strings.ToLower(strings.ReplaceAll(entry.ServerFingerprint, ":", ""))
-				if strings.ToLower(fp) != expFP {
-					return nil, fmt.Errorf("remote %q: server_fingerprint mismatch: declared %s, certificate has %s", remoteName, entry.ServerFingerprint, fp)
+			switch prov {
+			case provider.ProviderTypeIncus:
+				d, err = incus.NewUnixDriver(socketPath)
+				if err != nil {
+					return nil, fmt.Errorf("connecting to Incus daemon on UNIX socket %s: %w", socketPath, err)
 				}
+			case provider.ProviderTypeLXD:
+				d, err = lxd.NewUnixDriver(socketPath)
+				if err != nil {
+					return nil, fmt.Errorf("connecting to LXD daemon on UNIX socket %s: %w", socketPath, err)
+				}
+			default:
+				return nil, fmt.Errorf("unsupported provider type %q for remote %q", prov, remoteName)
 			}
-		} else if entry.ServerFingerprint != "" {
-			// Probe the remote TLS server to verify the presented peer certificate fingerprint
-			if parseErr != nil || (u.Scheme != "https" && u.Scheme != "") {
-				return nil, fmt.Errorf("remote %q: server_fingerprint requires an HTTPS endpoint, got %q", remoteName, entry.Address)
+			if opts.Project == "" && entry.Project != "" {
+				opts.Project = entry.Project
 			}
-			host := u.Host
-			if host == "" {
-				host = entry.Address
+		} else {
+			// Certificate and fingerprint validation (N7, R2)
+			if entry.ServerCertificate != "" {
+				fp, err := FingerprintPEM([]byte(entry.ServerCertificate))
+				if err != nil {
+					return nil, fmt.Errorf("remote %q: parsing server_certificate: %w", remoteName, err)
+				}
+				if entry.ServerFingerprint != "" {
+					expFP := strings.ToLower(strings.ReplaceAll(entry.ServerFingerprint, ":", ""))
+					if strings.ToLower(fp) != expFP {
+						return nil, fmt.Errorf("remote %q: server_fingerprint mismatch: declared %s, certificate has %s", remoteName, entry.ServerFingerprint, fp)
+					}
+				}
+			} else if entry.ServerFingerprint != "" {
+				// Probe the remote TLS server to verify the presented peer certificate fingerprint
+				if parseErr != nil || (u.Scheme != "https" && u.Scheme != "") {
+					return nil, fmt.Errorf("remote %q: server_fingerprint requires an HTTPS endpoint, got %q", remoteName, entry.Address)
+				}
+				host := u.Host
+				if host == "" {
+					host = entry.Address
+				}
+				if !strings.Contains(host, ":") {
+					host += ":8443"
+				}
+				tlsDialer := &tls.Dialer{
+					NetDialer: &net.Dialer{Timeout: 5 * time.Second},
+					Config:    &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // G402: fingerprint probe pins peer cert manually below, matching trust.go TOFU pattern
+				}
+				conn, err := tlsDialer.DialContext(context.Background(), "tcp", host)
+				if err != nil {
+					return nil, fmt.Errorf("remote %q: verifying server fingerprint at %s: %w", remoteName, host, err)
+				}
+				tlsConn, ok := conn.(*tls.Conn)
+				if !ok {
+					_ = conn.Close()
+					return nil, fmt.Errorf("remote %q: unexpected connection type for %s", remoteName, host)
+				}
+				peerCerts := tlsConn.ConnectionState().PeerCertificates
+				_ = tlsConn.Close()
+				if len(peerCerts) == 0 {
+					return nil, fmt.Errorf("remote %q: no TLS certificates presented by %s", remoteName, host)
+				}
+				gotFP := FingerprintSHA256(peerCerts[0].Raw)
+				expFP := strings.ToLower(strings.ReplaceAll(entry.ServerFingerprint, ":", ""))
+				if strings.ToLower(gotFP) != expFP {
+					return nil, fmt.Errorf("remote %q: server certificate fingerprint mismatch: expected %s, got %s", remoteName, entry.ServerFingerprint, gotFP)
+				}
+				// Pin the verified peer certificate into serverCertPEM for the SDK connection (R2)
+				var pemBuf bytes.Buffer
+				if err := pem.Encode(&pemBuf, &pem.Block{Type: "CERTIFICATE", Bytes: peerCerts[0].Raw}); err != nil {
+					return nil, fmt.Errorf("remote %q: encoding pinned server certificate: %w", remoteName, err)
+				}
+				serverCertPEM = pemBuf.String()
 			}
-			if !strings.Contains(host, ":") {
-				host += ":8443"
-			}
-			tlsDialer := &tls.Dialer{
-				NetDialer: &net.Dialer{Timeout: 5 * time.Second},
-				Config:    &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // G402: fingerprint probe pins peer cert manually below, matching trust.go TOFU pattern
-			}
-			conn, err := tlsDialer.DialContext(context.Background(), "tcp", host)
+
+			certPath, keyPath, err := EnsureClientCertificate()
 			if err != nil {
-				return nil, fmt.Errorf("remote %q: verifying server fingerprint at %s: %w", remoteName, host, err)
+				return nil, fmt.Errorf("ensuring client certificates: %w", err)
 			}
-			tlsConn, ok := conn.(*tls.Conn)
-			if !ok {
-				_ = conn.Close()
-				return nil, fmt.Errorf("remote %q: unexpected connection type for %s", remoteName, host)
-			}
-			peerCerts := tlsConn.ConnectionState().PeerCertificates
-			_ = tlsConn.Close()
-			if len(peerCerts) == 0 {
-				return nil, fmt.Errorf("remote %q: no TLS certificates presented by %s", remoteName, host)
-			}
-			gotFP := FingerprintSHA256(peerCerts[0].Raw)
-			expFP := strings.ToLower(strings.ReplaceAll(entry.ServerFingerprint, ":", ""))
-			if strings.ToLower(gotFP) != expFP {
-				return nil, fmt.Errorf("remote %q: server certificate fingerprint mismatch: expected %s, got %s", remoteName, entry.ServerFingerprint, gotFP)
-			}
-			// Pin the verified peer certificate into serverCertPEM for the SDK connection (R2)
-			var pemBuf bytes.Buffer
-			if err := pem.Encode(&pemBuf, &pem.Block{Type: "CERTIFICATE", Bytes: peerCerts[0].Raw}); err != nil {
-				return nil, fmt.Errorf("remote %q: encoding pinned server certificate: %w", remoteName, err)
-			}
-			serverCertPEM = pemBuf.String()
-		}
 
-		certPath, keyPath, err := EnsureClientCertificate()
-		if err != nil {
-			return nil, fmt.Errorf("ensuring client certificates: %w", err)
-		}
-
-		clientCertPEM, err := os.ReadFile(certPath)
-		if err != nil {
-			return nil, fmt.Errorf("reading client certificate: %w", err)
-		}
-		clientKeyPEM, err := os.ReadFile(keyPath)
-		if err != nil {
-			return nil, fmt.Errorf("reading client key: %w", err)
-		}
-
-		switch prov {
-		case provider.ProviderTypeIncus:
-			args := &incus_client.ConnectionArgs{
-				TLSClientCert:      string(clientCertPEM),
-				TLSClientKey:       string(clientKeyPEM),
-				TLSServerCert:      serverCertPEM,
-				InsecureSkipVerify: entry.Insecure,
-			}
-			d, err = incus.NewRemoteDriver(entry.Address, args)
+			clientCertPEM, err := os.ReadFile(certPath)
 			if err != nil {
-				return nil, fmt.Errorf("connecting to remote Incus at %s: %w", entry.Address, err)
+				return nil, fmt.Errorf("reading client certificate: %w", err)
 			}
-		case provider.ProviderTypeLXD:
-			args := &lxd_client.ConnectionArgs{
-				TLSClientCert:      string(clientCertPEM),
-				TLSClientKey:       string(clientKeyPEM),
-				TLSServerCert:      serverCertPEM,
-				InsecureSkipVerify: entry.Insecure,
-			}
-			d, err = lxd.NewRemoteDriver(entry.Address, args)
+			clientKeyPEM, err := os.ReadFile(keyPath)
 			if err != nil {
-				return nil, fmt.Errorf("connecting to remote LXD at %s: %w", entry.Address, err)
+				return nil, fmt.Errorf("reading client key: %w", err)
 			}
-		default:
-			return nil, fmt.Errorf("unsupported provider type %q for remote %q", prov, remoteName)
-		}
 
-		if opts.Project == "" && entry.Project != "" {
-			opts.Project = entry.Project
+			switch prov {
+			case provider.ProviderTypeIncus:
+				args := &incus_client.ConnectionArgs{
+					TLSClientCert:      string(clientCertPEM),
+					TLSClientKey:       string(clientKeyPEM),
+					TLSServerCert:      serverCertPEM,
+					InsecureSkipVerify: entry.Insecure,
+				}
+				d, err = incus.NewRemoteDriver(entry.Address, args)
+				if err != nil {
+					return nil, fmt.Errorf("connecting to remote Incus at %s: %w", entry.Address, err)
+				}
+			case provider.ProviderTypeLXD:
+				args := &lxd_client.ConnectionArgs{
+					TLSClientCert:      string(clientCertPEM),
+					TLSClientKey:       string(clientKeyPEM),
+					TLSServerCert:      serverCertPEM,
+					InsecureSkipVerify: entry.Insecure,
+				}
+				d, err = lxd.NewRemoteDriver(entry.Address, args)
+				if err != nil {
+					return nil, fmt.Errorf("connecting to remote LXD at %s: %w", entry.Address, err)
+				}
+			default:
+				return nil, fmt.Errorf("unsupported provider type %q for remote %q", prov, remoteName)
+			}
+
+			if opts.Project == "" && entry.Project != "" {
+				opts.Project = entry.Project
+			}
 		}
 	}
 

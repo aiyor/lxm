@@ -33,6 +33,11 @@ test-sockets-incus:
 test-ports:
 	$(SRC)/simulation/scripts/test-ports-e2e.sh
 
+# Fleet host routes (issue #46): root + network namespace + a LXD/Incus daemon.
+# Manual pre-release gate; the ssh stage is skipped without a usable sshd.
+test-host-routes:
+	sudo $(SRC)/simulation/scripts/test-host-routes-e2e.sh
+
 test-all: test-lxd test-incus test-ovn test-ports test-sockets
 
 # --- Legacy LXD Lab Simulation Targets ---

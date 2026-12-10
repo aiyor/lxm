@@ -82,7 +82,7 @@ One container needs to be created, nothing else. `plan` is your safety net: you 
 
 ```bash
 $ lxm apply config/dev.yaml
-Applied 1 step(s) across 1 container(s)
+Applied 1 change(s) across 1 instance(s); 0 unchanged
 $ echo $?
 0
 ```
@@ -95,8 +95,8 @@ Your container now exists. The exit code `0` means the apply succeeded.
 
 ```bash
 $ lxm list --name dev-station
-NAME         STATUS   MANAGED  GROUPS  IMAGE   IP
-dev-station  Running  true     dev     ubuntu  10.171.13.47
+NAME         TYPE       STATUS   MANAGED  GROUPS  IMAGE   IP            PORTS  SOCKETS
+dev-station  container  Running  true     dev     ubuntu  10.171.13.47  -      -
 $ echo $?
 0
 ```
@@ -107,7 +107,8 @@ For the details lxm tracks, use `lxm status`:
 
 ```bash
 $ lxm status dev-station
-Container:     dev-station
+Instance:      dev-station
+Type:          container
 Status:        Running (Code 103)
 Architecture:  x86_64
 IP Address:    10.171.13.47

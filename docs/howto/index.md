@@ -7,6 +7,7 @@ Task-oriented guides for getting a specific job done. Each guide is modular and 
 | Write and structure your manifests | [Authoring Manifests](author-manifests.md) |
 | Share host directories with containers | [Mounting Host Directories](mount-host-dirs.md) |
 | Give containers static networking | [Configuring Networking](configure-networking.md) |
+| Manage host routes and member-homed L3 segments | [Managing Host Routes](manage-host-routes.md) |
 | Publish host ports to containers and VMs | [Publishing Ports](publish-ports.md) |
 | Proxy Unix-domain sockets between the host and containers | [Proxying Unix Sockets](proxy-unix-sockets.md) |
 | Provision containers after boot | [Provisioning with Recipes](provision-with-recipes.md) |

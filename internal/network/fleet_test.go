@@ -398,3 +398,36 @@ func TestCheckInstancesWithProvider_SkipsBaseConfigs(t *testing.T) {
 		t.Fatalf("base fragments must not be validated as instances: %v", err)
 	}
 }
+
+// TestUnion_MemberHomedVSwitchIdentity covers issue #45: the home member is
+// part of a vswitch's identity, so two declarations that differ only in
+// `member:` conflict (and identical declarations dedup).
+func TestUnion_MemberHomedVSwitchIdentity(t *testing.T) {
+	base := &config.Config{
+		Schema:     "lxm/config/v2",
+		ConfigFile: "/tmp/fleet/_base.yaml",
+		VSwitches: []config.VSwitchConfig{{
+			Name: "l3-a", Status: "present", IPv4: "10.99.11.1/24", Member: "node3",
+		}},
+	}
+	leaf := &config.Config{
+		Schema:     "lxm/config/v2",
+		ConfigFile: "/tmp/fleet/a.yaml",
+		VSwitches: []config.VSwitchConfig{{
+			Name: "l3-a", Status: "present", IPv4: "10.99.11.1/24", Member: "node2",
+		}},
+	}
+	_, err := Union([]*config.Config{base, leaf})
+	if err == nil || !strings.Contains(err.Error(), "conflicting specs") {
+		t.Fatalf("expected a conflict when only the home member differs, got: %v", err)
+	}
+
+	leaf.VSwitches[0].Member = "node3"
+	f, err := Union([]*config.Config{base, leaf})
+	if err != nil {
+		t.Fatalf("identical member-homed declarations must dedup: %v", err)
+	}
+	if len(f.VSwitches) != 1 || f.VSwitches[0].Member != "node3" {
+		t.Fatalf("union = %+v", f.VSwitches)
+	}
+}

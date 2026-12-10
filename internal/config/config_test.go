@@ -74,8 +74,14 @@ func TestValidateConfig_MountRequiresAbsolutePaths(t *testing.T) {
 		Status: "absent",
 		Mounts: []Mount{{Source: dir, Path: "relative/path"}},
 	}
-	if err := conf.Validate(""); err == nil {
-		t.Fatal("expected error for relative container path")
+	err := conf.Validate("")
+	if err == nil {
+		t.Fatal("expected error for relative instance path")
+	}
+	// Mounts apply to VMs too: user-facing wording must stay instance-neutral
+	// (issue #47 D1 / review P2-10).
+	if strings.Contains(err.Error(), "container") || !strings.Contains(err.Error(), "instance destination path") {
+		t.Errorf("relative mount path error is not instance-neutral: %v", err)
 	}
 
 	conf = &Config{
@@ -85,6 +91,27 @@ func TestValidateConfig_MountRequiresAbsolutePaths(t *testing.T) {
 	}
 	if err := conf.Validate(""); err == nil {
 		t.Fatal("expected error for relative source path")
+	}
+}
+
+// TestValidateConfig_MountDestinationErrorIsInstanceNeutral covers review P2-10:
+// mount validation is shared by VM-capable manifests, so its messages must not
+// say "container".
+func TestValidateConfig_MountDestinationErrorIsInstanceNeutral(t *testing.T) {
+	conf := &Config{
+		Name:   "test",
+		Status: "absent",
+		Mounts: []Mount{{Source: t.TempDir(), Path: "/proc"}},
+	}
+	err := conf.Validate("")
+	if err == nil {
+		t.Fatal("expected error for /proc destination")
+	}
+	if strings.Contains(err.Error(), "container") {
+		t.Errorf("mount destination error still says container: %v", err)
+	}
+	if !strings.Contains(err.Error(), "instance destination path") {
+		t.Errorf("mount destination error does not use instance-neutral wording: %v", err)
 	}
 }
 
@@ -2851,4 +2878,130 @@ func TestValidateRouting_Address(t *testing.T) {
 			t.Fatal("expected an error for a non-IP routing.address")
 		}
 	})
+}
+
+// TestConfig_RecipesUnmarshal_Rerun covers the `rerun: always|on_change`
+// group-level policy added for issue #48 R2.
+func TestConfig_RecipesUnmarshal_Rerun(t *testing.T) {
+	yamlStr := `
+recipes:
+  - recipes/onchange.sh
+  - run_as: root
+    rerun: always
+    scripts:
+      - recipes/always.sh
+  - root:
+      - recipes/root-always.sh
+    rerun: always
+  - rerun: on_change
+    scripts:
+      - recipes/explicit-onchange.sh
+`
+	var c Config
+	if err := yaml.Unmarshal([]byte(yamlStr), &c); err != nil {
+		t.Fatalf("yaml.Unmarshal failed: %v", err)
+	}
+	want := []struct {
+		rerun    string
+		always   bool
+		script   string
+		expected string
+	}{
+		{"", false, "recipes/onchange.sh", "default on_change"},
+		{"always", true, "recipes/always.sh", "always"},
+		{"always", true, "recipes/root-always.sh", "root shorthand with always"},
+		{"on_change", false, "recipes/explicit-onchange.sh", "explicit on_change"},
+	}
+	if len(c.Recipes) != len(want) {
+		t.Fatalf("expected %d groups, got %d: %+v", len(want), len(c.Recipes), c.Recipes)
+	}
+	for i, w := range want {
+		got := c.Recipes[i]
+		if got.Rerun != w.rerun || got.RerunAlways() != w.always {
+			t.Errorf("group %d (%s): rerun = %q (always=%v), want %q (always=%v)", i, w.expected, got.Rerun, got.RerunAlways(), w.rerun, w.always)
+		}
+		if len(got.Scripts) != 1 || got.Scripts[0] != w.script {
+			t.Errorf("group %d: scripts = %v, want [%s]", i, got.Scripts, w.script)
+		}
+	}
+}
+
+func TestConfig_RecipesUnmarshal_RerunInvalid(t *testing.T) {
+	for _, bad := range []string{"sometimes", "ALWAYS", "true"} {
+		var c Config
+		yamlStr := "recipes:\n  - scripts: [recipes/x.sh]\n    rerun: " + bad + "\n"
+		if err := yaml.Unmarshal([]byte(yamlStr), &c); err == nil {
+			t.Errorf("expected rerun %q to be rejected", bad)
+		}
+	}
+}
+
+// TestValidatePostMerge_RecipeRerunInvalid covers programmatically constructed
+// configs (not going through the YAML loader).
+func TestValidatePostMerge_RecipeRerunInvalid(t *testing.T) {
+	conf := &Config{
+		Name:    "box",
+		Image:   "ubuntu:24.04",
+		Recipes: []RecipeGroup{{Scripts: []string{"x.sh"}, Rerun: "sometimes"}},
+	}
+	if err := ValidatePostMerge(conf); err == nil {
+		t.Errorf("expected ValidatePostMerge to reject an invalid rerun policy")
+	}
+}
+
+// TestMergeConfigs_RecipesRerunPreserved verifies the include-chain merge keeps
+// each group's rerun policy (recipes are concatenated as whole groups).
+func TestMergeConfigs_RecipesRerunPreserved(t *testing.T) {
+	base := &Config{Recipes: []RecipeGroup{{RunAs: "root", Scripts: []string{"base.sh"}, Rerun: "always"}}}
+	overlay := &Config{Recipes: []RecipeGroup{{RunAs: "dev", Scripts: []string{"overlay.sh"}, Rerun: "on_change"}}}
+	merged, err := MergeConfigs(base, overlay)
+	if err != nil {
+		t.Fatalf("MergeConfigs: %v", err)
+	}
+	if len(merged.Recipes) != 2 {
+		t.Fatalf("expected 2 merged groups, got %d", len(merged.Recipes))
+	}
+	if !merged.Recipes[0].RerunAlways() || merged.Recipes[1].Rerun != RecipeRerunOnChange {
+		t.Errorf("rerun policies were not preserved through merge: %+v", merged.Recipes)
+	}
+}
+
+// TestWaitConfig_ExecLoadedAndMerged covers the wait.exec readiness gate field.
+func TestWaitConfig_ExecLoadedAndMerged(t *testing.T) {
+	dir := t.TempDir()
+	basePath := filepath.Join(dir, "_base.yaml")
+	baseYAML := `schema: lxm/config/v2
+base: true
+wait:
+  exec: 90s
+  cloud_init: 5m
+`
+	if err := os.WriteFile(basePath, []byte(baseYAML), 0644); err != nil {
+		t.Fatal(err)
+	}
+	childPath := filepath.Join(dir, "child.yaml")
+	childYAML := `schema: lxm/config/v2
+name: child
+image: ubuntu:24.04
+include:
+  - _base.yaml
+wait:
+  exec: 2m
+`
+	if err := os.WriteFile(childPath, []byte(childYAML), 0644); err != nil {
+		t.Fatal(err)
+	}
+	conf, err := LoadConfig(childPath)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if conf.WaitPolicy.Exec != "2m" {
+		t.Errorf("expected child wait.exec to override base, got %q", conf.WaitPolicy.Exec)
+	}
+	if conf.WaitPolicy.CloudInit != "5m" {
+		t.Errorf("expected inherited cloud_init 5m, got %q", conf.WaitPolicy.CloudInit)
+	}
+	if !conf.WaitPolicy.Presence["exec"] {
+		t.Errorf("expected wait.exec presence to be tracked")
+	}
 }

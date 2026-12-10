@@ -1,4 +1,4 @@
-package ovs
+package hostexec
 
 import (
 	"context"
@@ -41,13 +41,6 @@ func TestRunnerLocalAndSSHCommandConstruction(t *testing.T) {
 			wantArgs: []string{"-j", "addr"},
 		},
 		{
-			name:     "local target prefix",
-			host:     "localish",
-			argv:     []string{"ovs-ofctl", "dump-flows", "br0", "--no-stats"},
-			wantName: "ovs-ofctl",
-			wantArgs: []string{"dump-flows", "br0", "--no-stats"},
-		},
-		{
 			name:     "ssh with user and port",
 			host:     "lab",
 			argv:     []string{"ovs-vsctl", "list-br"},
@@ -81,6 +74,24 @@ func TestRunnerLocalAndSSHCommandConstruction(t *testing.T) {
 				t.Errorf("args = %v, want %v", args, tc.wantArgs)
 			}
 		})
+	}
+}
+
+// TestRunnerOnlyExactLocalTokenIsLocal pins P2-8: only the exact token "local"
+// means the local machine. A value such as "localhost" or "localish" must not
+// silently run privileged commands on the lxm host.
+func TestRunnerOnlyExactLocalTokenIsLocal(t *testing.T) {
+	t.Parallel()
+	for _, target := range []string{"localhost", "localish", "local.example"} {
+		runner := NewRunner(map[string]string{"node2": target}).(*execRunner)
+		_, _, err := runner.command("node2", []string{"ip", "route", "show"})
+		if err == nil {
+			t.Errorf("target %q must not be treated as the local host", target)
+			continue
+		}
+		if !strings.Contains(err.Error(), "unsupported transport") {
+			t.Errorf("target %q error = %v", target, err)
+		}
 	}
 }
 
@@ -157,5 +168,34 @@ func TestShellQuoteEmptyArgument(t *testing.T) {
 	}
 	if got, want := remoteCommand([]string{"ovs-vsctl", "", "list"}), "'ovs-vsctl' '' 'list'"; got != want {
 		t.Errorf("remoteCommand with an empty element = %q, want %q", got, want)
+	}
+}
+
+// TestRunnerUnknownHostMessage pins the neutral wording of the transport
+// error: the host-routes provider shares this Runner, so the message must not
+// claim the host is declared under an OVS-specific map only.
+func TestRunnerUnknownHostMessage(t *testing.T) {
+	t.Parallel()
+	runner := NewRunner(nil).(*execRunner)
+	_, _, err := runner.command("missing", []string{"true"})
+	if err == nil {
+		t.Fatal("command succeeded for an undeclared host")
+	}
+	for _, want := range []string{`"missing"`, "no declared transport", "hosts:", "ovs.hosts"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("unknown-host error missing %q: %v", want, err)
+		}
+	}
+}
+
+func TestRunnerUnsupportedTransport(t *testing.T) {
+	t.Parallel()
+	runner := NewRunner(map[string]string{"web": "http://example"}).(*execRunner)
+	_, _, err := runner.command("web", []string{"true"})
+	if err == nil {
+		t.Fatal("command succeeded for an unsupported transport")
+	}
+	if !strings.Contains(err.Error(), "unsupported transport") || !strings.Contains(err.Error(), "ssh://[user@]host[:port]") {
+		t.Errorf("unsupported-transport error = %v", err)
 	}
 }

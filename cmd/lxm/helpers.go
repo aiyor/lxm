@@ -50,7 +50,7 @@ func discoverYAMLFiles(target string, includeHidden bool, logger *slog.Logger) (
 func logSkippedBaseFile(logger *slog.Logger, path, name string) {
 	probe, err := probeManifestFile(path)
 	if err != nil {
-		logger.Warn("Skipping base config file; remove _ prefix or add 'base: true' if intended as a container", "file", name)
+		logger.Warn("Skipping base config file; remove _ prefix or add 'base: true' if intended as an instance manifest", "file", name)
 		return
 	}
 	if probe.Base {

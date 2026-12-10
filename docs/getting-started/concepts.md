@@ -41,16 +41,30 @@ That property, **idempotency**, is what makes lxm safe to run on a schedule, in 
 * You can re-run `apply` after a failure and it finishes only the work that is still outstanding.
 * A teammate can apply the same manifests to their own LXD or Incus host and get the same result — reproducible fleets, not one-off setups.
 
+Recipes follow the same rule at a finer grain. Each provisioning script stores a digest of its
+resolved inputs (`user.lxm.recipe.<id>.hash`) on the instance; the next apply re-runs only the
+recipes whose inputs changed. `lxm plan` shows that drift up front (`Recipes: 1 to run, 2
+unchanged`), and a `rerun: always` or `--force` is the explicit way to ask for a re-run. An upgrade
+of lxm itself never mass re-runs recipes: old-format digests are accepted and upgraded in place.
+Reordering recipes re-runs them (order is part of the declared state), but adding or removing one
+only runs or forgets that recipe; a failed or interrupted recipe is retried, not silently skipped.
+
 ## What happens when you run lxm
 
 In broad terms, every `plan`/`apply` pass does the same thing:
 
 1. Read every manifest in the target directory and merge each instance's file with the shared base.
 2. Fetch the current state of your LXD/Incus host.
-3. Compare the two and work out the minimal set of steps — create what is missing, update what drifted, leave what already matches alone.
+3. Compare the two and work out the minimal set of steps — create what is missing, update what drifted, leave what already matches alone (including recipes whose digests still match).
 4. `plan` prints those steps; `apply` executes them.
 
 That is the whole model: **declare, preview, apply.** Everything else in lxm — mounts, virtual switches, network segmentation, disks, published ports, Unix-socket proxies, provisioning recipes, snapshots — is a way to say more about the end state you want.
+
+Fleet-scoped state works the same way at a larger scale. A `vswitches:`/`network_policy:` block is
+reconciled as a network plane, `host_routes:` (and the routes derived from a member-homed segment)
+as a host-route plane, and raw `ovs:` state as an OVS plane. `plan` folds all of them into one
+summary and shows each plane's steps; `apply` runs them in dependency order (networks, then routes,
+then instances) and never claims success for a plane it could not verify.
 
 ## Next steps
 

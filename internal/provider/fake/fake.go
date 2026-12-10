@@ -46,6 +46,14 @@ type FakeDriver struct {
 	// Cluster
 	Clustered bool
 	Members   map[string]*provider.ClusterMember
+	// LocalMemberNameValue is what LocalMemberName reports. The zero value
+	// means "local" (a single-machine fleet); tests can pin a real cluster
+	// member name.
+	LocalMemberNameValue string
+	// LocalEndpointValue is what IsLocalEndpoint reports. Nil means true (the
+	// fake models a host-local Unix-socket daemon, the common test setup); set
+	// it to false to model a remote HTTPS endpoint.
+	LocalEndpointValue *bool
 
 	// Projects
 	Projects map[string]string // name -> description
@@ -200,6 +208,24 @@ func (f *FakeDriver) UseTarget(targetNode string) provider.Driver {
 	return &clone
 }
 
+// IsLocalEndpoint reports whether the fake models a host-local Unix-socket
+// daemon (default true; pinned false by tests that model a remote endpoint).
+func (f *FakeDriver) IsLocalEndpoint() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.LocalEndpointValue != nil {
+		return *f.LocalEndpointValue
+	}
+	return true
+}
+
+// TargetNode reports the UseTarget value ("" when untargeted).
+func (f *FakeDriver) TargetNode() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.Target
+}
+
 func (f *FakeDriver) HasExtension(name string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -235,6 +261,17 @@ func (f *FakeDriver) GetClusterMembers(ctx context.Context) ([]provider.ClusterM
 		result = append(result, *m)
 	}
 	return result, nil
+}
+
+// LocalMemberName returns the configured fake local member name ("local" by
+// default), mirroring the provider API that exposes Environment.ServerName.
+func (f *FakeDriver) LocalMemberName(ctx context.Context) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.LocalMemberNameValue != "" {
+		return f.LocalMemberNameValue, nil
+	}
+	return "local", nil
 }
 
 func (f *FakeDriver) GetClusterMember(ctx context.Context, name string) (*provider.ClusterMember, error) {

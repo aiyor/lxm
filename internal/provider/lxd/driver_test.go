@@ -598,3 +598,72 @@ func TestLXDDriver_CreateNetwork_ClusterStaging(t *testing.T) {
 		}
 	})
 }
+
+// TestLXDDriverLocalMemberName mirrors the Incus test: the local member name is
+// Environment.ServerName and empty when the daemon is not clustered.
+func TestLXDDriverLocalMemberName(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		clustered bool
+		want      string
+	}{
+		{name: "clustered", clustered: true, want: "node-a"},
+		{name: "standalone", clustered: false, want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/1.0", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"type":"sync","status":"Success","status_code":200,"metadata":{"auth":"trusted","api_extensions":[],"environment":{"server_name":"node-a","server_clustered":%t}}}`, tc.clustered)
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+			d, err := lxd.NewRemoteDriver(srv.URL, &lxd_client.ConnectionArgs{InsecureSkipVerify: true})
+			if err != nil {
+				t.Fatalf("NewRemoteDriver failed: %v", err)
+			}
+			got, err := d.LocalMemberName(t.Context())
+			if err != nil {
+				t.Fatalf("LocalMemberName: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("LocalMemberName = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestDriver_TransportIdentity proves the local-endpoint/target identity is
+// exposed for host-execution features: a remote endpoint is never "this
+// machine", and UseTarget carries the target node (P1-1).
+func TestDriver_TransportIdentity(t *testing.T) {
+	t.Parallel()
+	conservative := lxd.NewDriver(nil)
+	if conservative.IsLocalEndpoint() {
+		t.Error("NewDriver must be conservative: an arbitrary client is not known to be a host-local endpoint")
+	}
+	if conservative.TargetNode() != "" {
+		t.Errorf("TargetNode = %q, want empty", conservative.TargetNode())
+	}
+	targeted := conservative.UseTarget("node2")
+	if targeted.TargetNode() != "node2" {
+		t.Errorf("TargetNode = %q, want node2", targeted.TargetNode())
+	}
+	if targeted.IsLocalEndpoint() {
+		t.Error("targeting must not make the endpoint local")
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/1.0", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"type":"sync","status":"Success","status_code":200,"metadata":{"auth":"trusted","api_extensions":[],"environment":{"server_name":"node-a","server_clustered":true}}}`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	remote, err := lxd.NewRemoteDriver(srv.URL, &lxd_client.ConnectionArgs{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatalf("NewRemoteDriver: %v", err)
+	}
+	if remote.IsLocalEndpoint() {
+		t.Error("a TLS/HTTPS endpoint must not be reported as a local endpoint")
+	}
+}

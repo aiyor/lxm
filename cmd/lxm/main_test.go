@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aiyor/lxm/internal/apply"
 	"github.com/aiyor/lxm/internal/config"
 	"github.com/aiyor/lxm/internal/output"
 	"github.com/aiyor/lxm/internal/plan"
@@ -21,6 +22,10 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	// Keep the advisory forwarding-precondition probes in-process: they are
+	// covered by the routes package tests, and a real ssh probe would make the
+	// command tests depend on network reachability.
+	stubForwardingProbes()
 	tmpDir, err := os.MkdirTemp("", "lxm_cmd_test_*")
 	if err == nil {
 		_ = os.Setenv("LXM_KNOWN_HOSTS_FILE", filepath.Join(tmpDir, "known_hosts"))
@@ -2088,21 +2093,85 @@ func TestRun_ApplyConfirmationGate(t *testing.T) {
 }
 
 func TestCountDestructiveSteps(t *testing.T) {
-	p := &plan.Plan{Steps: []plan.Step{
-		{Container: "keep", Action: "create", Changed: true},
-		{Container: "update", Action: "update", Changed: true},
-		{Container: "gone", Action: "delete", Changed: true},
-		{Container: "already-gone", Action: "delete", Changed: false},
-		{Container: "rebuild", Action: "recreate", Changed: true},
-		{Container: "same", Action: "recreate", Changed: false},
-		{Container: "noop", Action: "noop", Changed: false},
-	}}
-	deletes, recreates := countDestructiveSteps(p)
-	if deletes != 2 || recreates != 1 {
-		t.Errorf("countDestructiveSteps = (%d, %d), want (2, 1)", deletes, recreates)
+	p := &plan.Plan{
+		Steps: []plan.Step{
+			{Container: "keep", Action: "create", Changed: true},
+			{Container: "update", Action: "update", Changed: true},
+			{Container: "gone", Action: "delete", Changed: true},
+			{Container: "already-gone", Action: "delete", Changed: false},
+			{Container: "rebuild", Action: "recreate", Changed: true},
+			{Container: "same", Action: "recreate", Changed: false},
+			{Container: "noop", Action: "noop", Changed: false},
+		},
+		NetworkSteps: []plan.NetworkStep{
+			{Kind: "delete_vswitch", Name: "old", Changed: true},
+		},
+		OVSSteps: []plan.OVSStep{
+			{Kind: "delete_bridge", Bridge: "ovs0", Changed: true},
+			{Kind: "update_bridge", Bridge: "ovs1", Changed: true},
+		},
+		RouteSteps: []plan.RouteStep{
+			{Kind: "delete_route", Member: "lab", Destination: "10.99.14.0/24", Changed: true},
+			{Kind: "create_route", Member: "lab", Destination: "10.99.13.0/24", Changed: true},
+			{Kind: "check_route", Member: "lab", Destination: "10.99.12.0/24"},
+		},
 	}
-	if d, r := countDestructiveSteps(nil); d != 0 || r != 0 {
-		t.Errorf("countDestructiveSteps(nil) = (%d, %d), want (0, 0)", d, r)
+	counts := countDestructiveSteps(p)
+	// 2 instance deletes + 1 vswitch delete + 1 OVS bridge delete.
+	if counts.Objects != 4 || counts.Recreates != 1 || counts.HostRoutes != 1 {
+		t.Errorf("countDestructiveSteps = %+v, want 4 objects / 1 recreate / 1 host route", counts)
+	}
+	if got := countDestructiveSteps(nil); got != (destructiveCounts{}) {
+		t.Errorf("countDestructiveSteps(nil) = %+v, want zero", got)
+	}
+}
+
+// TestConfirmDestructivePlan_HostRouteDeletes covers P1-5: a route-only plan
+// with delete_route steps joins the interactive destructive gate, and the
+// prompt reports the route count.
+func TestConfirmDestructivePlan_HostRouteDeletes(t *testing.T) {
+	stubApplyConfirmation(t, true, strings.NewReader("n\n"))
+	p := &plan.Plan{RouteSteps: []plan.RouteStep{
+		{Kind: "delete_route", Member: "lab", Destination: "10.99.14.0/24", Changed: true},
+		{Kind: "delete_route", Member: "node2", Destination: "2001:db8:99::/64", Changed: true},
+	}}
+	var stderr bytes.Buffer
+	err := confirmDestructivePlan(&cmdOptions{}, p, &stderr)
+	if err == nil {
+		t.Fatal("expected the declined gate to abort")
+	}
+	var exitErr *exitError
+	if !errors.As(err, &exitErr) || exitErr.code != 1 {
+		t.Fatalf("error = %v, want exit 1", err)
+	}
+	if !strings.Contains(stderr.String(), "Plan will delete 2 host route(s). Apply this plan? [y/N]: ") {
+		t.Errorf("prompt = %q", stderr.String())
+	}
+
+	// A non-destructive route plan (observations only) never prompts.
+	stubApplyConfirmation(t, true, failingStdinReader{t: t})
+	p = &plan.Plan{RouteSteps: []plan.RouteStep{{Kind: "check_route", Member: "lab", Destination: "10.99.12.0/24"}}}
+	stderr.Reset()
+	if err := confirmDestructivePlan(&cmdOptions{}, p, &stderr); err != nil {
+		t.Fatalf("observation-only plan must not prompt: %v", err)
+	}
+}
+
+// TestFormatApplySummaryLine_FoldsRouteResults covers P2-10: route result
+// changes are folded into the apply change count while the host-route step
+// suffix stays.
+func TestFormatApplySummaryLine_FoldsRouteResults(t *testing.T) {
+	report := &apply.ApplyReport{
+		RouteResults: []apply.RouteResult{
+			{Kind: "create_route", Member: "lab", Destination: "10.99.13.0/24", Changed: true, OK: true},
+			{Kind: "check_route", Member: "lab", Destination: "10.99.12.0/24"},
+		},
+	}
+	line := formatApplySummaryLine(report, 0, false, 2)
+	for _, want := range []string{"Applied 1 change(s)", "; 2 host-route step(s)"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("summary %q missing %q", line, want)
+		}
 	}
 }
 
@@ -2283,6 +2352,11 @@ func TestDiscoverYAMLFiles_BaseSkipLogLevels(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "_not-base.yaml"), []byte("schema: lxm/config/v2\nname: stray\nimage: ubuntu:24.04\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
+	// An unparseable base file keeps the generic WARN, whose wording must stay
+	// instance-neutral (issue #47 D1 / review P2-10).
+	if err := os.WriteFile(filepath.Join(dir, "_broken.yaml"), []byte("not: [valid"), 0644); err != nil {
+		t.Fatal(err)
+	}
 
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -2296,7 +2370,7 @@ func TestDiscoverYAMLFiles_BaseSkipLogLevels(t *testing.T) {
 	}
 
 	out := logs.String()
-	var sawBaseDebug, sawNotBaseWarn bool
+	var sawBaseDebug, sawNotBaseWarn, sawBrokenWarn bool
 	for _, line := range strings.Split(out, "\n") {
 		if strings.Contains(line, "file=_base.yaml") {
 			sawBaseDebug = true
@@ -2316,11 +2390,26 @@ func TestDiscoverYAMLFiles_BaseSkipLogLevels(t *testing.T) {
 				t.Errorf("WARN should carry the actionable hint, got: %q", line)
 			}
 		}
+		if strings.Contains(line, "file=_broken.yaml") {
+			sawBrokenWarn = true
+			if !strings.Contains(line, "level=WARN") {
+				t.Errorf("unparseable _-prefixed file should be logged at WARN, got: %q", line)
+			}
+			if strings.Contains(line, "container") {
+				t.Errorf("skipped-base WARN still says container (review P2-10): %q", line)
+			}
+			if !strings.Contains(line, "if intended as an instance manifest") {
+				t.Errorf("skipped-base WARN is not instance-neutral: %q", line)
+			}
+		}
 	}
 	if !sawBaseDebug {
 		t.Errorf("missing DEBUG log for _base.yaml: %q", out)
 	}
 	if !sawNotBaseWarn {
 		t.Errorf("missing WARN log for _not-base.yaml: %q", out)
+	}
+	if !sawBrokenWarn {
+		t.Errorf("missing WARN log for _broken.yaml: %q", out)
 	}
 }

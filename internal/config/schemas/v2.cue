@@ -190,6 +190,12 @@ import (
 	agent?:      string
 	cloud_init?: string | *"10m"
 	network?:    string | *"60s"
+	// exec adds an explicit exec-reachability gate (poll `/bin/sh -c "exit 0"`
+	// every `poll` up to this duration). Empty = no exec gate. With
+	// `required: true` a timeout fails closed (WAIT_TIMEOUT); otherwise it is a
+	// soft warning. This is the opt-in fail-loud fallback for images without
+	// cloud-init.
+	exec?:       string
 	poll?:       string | *"5s"
 	required?:   bool   | *true
 })
@@ -211,6 +217,14 @@ import (
 	mtu?:      int
 	config?:   {[string]: string}
 	host_access?: bool | *false
+	// member homes a segment on one cluster member (issue #45). The Incus
+	// network stays cluster-wide; lxm derives managed override routes on the
+	// other members (NETWORK-SPEC §8.7).
+	member?:   #ClusterTarget
+	// via optionally pins the IPv4 underlay address other members use as the
+	// next hop for the segment's derived routes (overrides the address derived
+	// from hosts: or the cluster member URL).
+	via?:      string & =~"^([0-9]{1,3}\\.){3}[0-9]{1,3}$"
 })
 
 // Published ports (issue #11): a host -> instance proxy device.
@@ -409,6 +423,49 @@ import (
 })
 
 // ============================================================================
+// Fleet host transport registry and host static routes (ROUTES-SPEC, issue #46)
+//
+// `hosts:` maps a fleet member name to the transport lxm uses for privileged
+// host commands (`local` or `ssh://[user@]host[:port]`); `host_routes:` declares
+// kernel FIB entries owned by lxm (tagged with a reserved RTPROT value).
+// Semantic validation (CIDR masking, family match, reserved proto values,
+// duplicate identity) runs Go-side in internal/config/host_routes.go.
+// ============================================================================
+
+#HostTarget: string & =~"^(local|ssh://[A-Za-z0-9_.@:/-]+)$"
+// #HostKey follows the Incus/LXD API-name rule for cluster member names
+// (<=64 chars, letters/digits/dot/underscore/hyphen, may start with a digit).
+#HostKey:    string & =~"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"
+
+#HostRoutesProto: int & >=1 & <=255
+#HostRouteCIDR:   string & =~"^[0-9a-fA-F:.]+/[0-9]{1,3}$"
+#HostRouteAddr:   string & =~"^[0-9a-fA-F:.]+$"
+#HostRouteDevice: string & =~"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$"
+
+#HostRouteObj: close({
+	member:      #HostKey
+	destination: #HostRouteCIDR
+	via:         #HostRouteAddr
+	metric?:     int & >=0 & <=4294967295
+	device?:     #HostRouteDevice
+	override?:   bool
+})
+
+#HostRoutesObj: close({
+	proto?:   #HostRoutesProto
+	// members: explicit route-plane ownership scope. When set, observation and
+	// orphan cleanup cover exactly these members (both address families) and
+	// every declared/derived route member must be listed. When omitted, the
+	// scope is the union of the declared route members only (never every
+	// cluster member or every hosts: key).
+	members?: [...#HostKey]
+	// entries may be empty (or omitted for a proto-only block): the block's
+	// presence enables the lxm route plane, so removing the last declaration
+	// still cleans up orphaned managed routes.
+	entries?: [...#HostRouteObj]
+})
+
+// ============================================================================
 // Routing intent & data-plane assertions (ROUTING-SPEC, issues #27–#32)
 //
 // Observation-only model: lxm asserts invariants and reports drift. It does
@@ -518,6 +575,13 @@ import (
 	// both; plan enforces the ownership invariant.
 	ovs?: #OvsConfigObj
 
+	// Fleet host transport registry (ROUTES-SPEC §3). General form of
+	// ovs.hosts: shared by every host-executing provider feature.
+	hosts?: {[#HostKey]: #HostTarget}
+
+	// Fleet-scoped kernel host routes owned by lxm (ROUTES-SPEC §2).
+	host_routes?: #HostRoutesObj
+
 	// Per-instance routing intent (observation only; ROUTING-SPEC).
 	routing?: #RoutingObj
 
@@ -540,9 +604,12 @@ import (
 	// loader normalization and the recipe metadata schema). Empty or
 	// comment-only script entries are rejected loudly (mirroring the
 	// migrator's Transform 8 emptiness check).
-	recipes?: [...((string & != "" & !~"^\\s*#") | close({root: [...(string & != "" & !~"^\\s*#")] & [_, ...]}) | close({
+	recipes?: [...((string & != "" & !~"^\\s*#") | close({root: [...(string & != "" & !~"^\\s*#")] & [_, ...], rerun?: "always" | "on_change"}) | close({
 		run_as?: string | *"root"
 		scripts: [...(string & != "" & !~"^\\s*#")] & [_, ...]
+		// rerun: always opts this group out of digest idempotency and re-runs
+		// it on every apply. Default (unset) is on_change.
+		rerun?: "always" | "on_change"
 	}))]
 
 	// Cloud-Init inclusion & configuration (Hyphenated v1 keys preserved)
@@ -637,6 +704,8 @@ import (
 		mtu?:      int
 		config?:   {[string]: string}
 		host_access?: bool
+		member?:   #ClusterTarget
+		via?:      string & =~"^([0-9]{1,3}\\.){3}[0-9]{1,3}$"
 	})]
 
 	network_policy?: close({
@@ -658,6 +727,13 @@ import (
 	// Go; the resolved form is the same shape (defaults are materialised
 	// Go-side before this schema is consulted).
 	ovs?: #OvsConfigObj
+
+	// Fleet host transport registry (ROUTES-SPEC §3). General form of
+	// ovs.hosts: shared by every host-executing provider feature.
+	hosts?: {[#HostKey]: #HostTarget}
+
+	// Fleet-scoped kernel host routes owned by lxm (ROUTES-SPEC §2).
+	host_routes?: #HostRoutesObj
 	routing?: #RoutingObj
 	assertions?: [...#AssertionObj]
 
@@ -666,6 +742,7 @@ import (
 	recipes: [...close({
 		run_as:  string
 		scripts: [...string] & [_, ...]
+		rerun?:  "always" | "on_change"
 	})]
 
 	"cloud-init-include"?: [...string]

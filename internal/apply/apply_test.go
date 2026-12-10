@@ -1034,7 +1034,7 @@ func TestExecutor_WaitPolicy_NonCloudInitImage(t *testing.T) {
 		Steps: []plan.Step{
 			{
 				Container: "alpinebox",
-				Action:    "noop",
+				Action:    "update",
 				WaitPolicy: &config.WaitConfig{
 					CloudInit: "10s",
 					Required:  true,
@@ -1067,7 +1067,7 @@ func TestExecutor_WaitPolicy_SoftWaitWarning(t *testing.T) {
 		Steps: []plan.Step{
 			{
 				Container: "softbox",
-				Action:    "noop",
+				Action:    "update",
 				WaitPolicy: &config.WaitConfig{
 					CloudInit: "timeout",
 					Required:  false,
@@ -1106,8 +1106,7 @@ func TestExecutor_WaitPolicy_ContextCancelledMidWait(t *testing.T) {
 		Steps: []plan.Step{
 			{
 				Container: "cancelbox",
-				Action:    "noop",
-				Recipes:   []plan.RecipeStep{{Path: "dummy.sh"}},
+				Action:    "update",
 				WaitPolicy: &config.WaitConfig{
 					CloudInit: "10s",
 					Required:  true,
@@ -1145,8 +1144,7 @@ func TestExecutor_WaitPolicy_TransportError(t *testing.T) {
 		Steps: []plan.Step{
 			{
 				Container: "transportbox",
-				Action:    "noop",
-				Recipes:   []plan.RecipeStep{{Path: "dummy.sh"}},
+				Action:    "update",
 				WaitPolicy: &config.WaitConfig{
 					CloudInit: "10s",
 					Required:  true,
@@ -1177,7 +1175,7 @@ func TestExecutor_WaitPolicy_NetworkSuccess(t *testing.T) {
 		Steps: []plan.Step{
 			{
 				Container: "netbox",
-				Action:    "noop",
+				Action:    "update",
 				WaitPolicy: &config.WaitConfig{
 					Network:  "500ms",
 					Required: true,
@@ -1208,7 +1206,7 @@ func TestExecutor_WaitPolicy_NetworkTimeout(t *testing.T) {
 		Steps: []plan.Step{
 			{
 				Container: "netfailbox",
-				Action:    "noop",
+				Action:    "update",
 				WaitPolicy: &config.WaitConfig{
 					Network:  "200ms",
 					Required: true,
@@ -1239,7 +1237,7 @@ func TestExecutor_WaitPolicy_NonHostnameImage(t *testing.T) {
 		Steps: []plan.Step{
 			{
 				Container: "nohostnamebox",
-				Action:    "noop",
+				Action:    "update",
 				WaitPolicy: &config.WaitConfig{
 					Network:  "10s",
 					Required: true,

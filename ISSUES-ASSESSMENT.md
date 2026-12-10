@@ -374,3 +374,422 @@ break that single-host shape. Marking it "required" in the field table would be 
 
 Neither the reviewer's live-lab verification nor the fixes changed the pre-existing assessment:
 the raw-OVS apply path remains live-unverified in this environment (registered in TESTING.md §2.1).
+
+---
+
+# Batch 2 — issues #45–#48 (v1.9.2 → next release)
+
+**Date:** 2026-12-10
+**Scope:** all four issues filed against v1.9.2 (`35291fb`): #45 per-node vswitch scope, #46 host-route
+management, #47 output correctness, #48 recipe/readiness visibility.
+**Inputs:** the issue texts, an independent investigation pass per issue (findings reproduced with
+unit/CLI probes and, where necessary, the Incus v7.3.0 daemon source), and the executable
+kernel/iproute2 semantics experiments recorded below. This batch deliberately **challenges the
+premises** of two issues before implementing anything; when a proposed mechanism is not
+implementable, the record says so and ships the achievable equivalent.
+
+Cross-cutting rule (unchanged): lxm only mutates state it can attribute to itself, and every new
+check is an *assertion or a reported step* — never a silent success. A second rule added in this
+batch: **no silent no-op**. If a declared object cannot be produced, plan/apply must say so
+(exit 3/4) instead of reporting success.
+
+---
+
+## J. Issue #45 — cluster-wide vswitches make L3 segments unrepresentable
+
+### J1. The reported problem is real; the proposed mechanism is not.
+
+The reporter's diagnosis of the *failure mode* is correct and reproduced: `vswitches[]` are unioned
+fleet-wide, staged as pending definitions on every cluster member, and committed with one targetless
+create (`internal/provider/incus/driver.go`; `internal/plan/network.go`; documented in NETWORK-SPEC
+§8.6). Every member therefore configures `ipv4.address` for every subnet and installs a connected
+route; a member that owns no VM on a remote subnet still claims it locally, so cross-host traffic is
+dropped while `apply` exits 0.
+
+The proposed fix — `scope: member`, "created on the named member only" — is **not implementable**.
+`incus network create <name> --target <member>` does not create a member-local network; it stages a
+*pending definition* that accepts only member-specific keys (`parent`, `bridge.external_interfaces`,
+`bgp.*.nexthop`, `tunnel.*`), and the network only becomes usable after a targetless create that
+instantiates it on **every** member. A pending network cannot be attached to an instance, and
+`ipv4.address` itself is a cluster-wide key, so a per-member gateway cannot be expressed through the
+managed-network API at all. Evidence: Incus v7.3.0 `cmd/incusd/networks.go` (`networksPost` /
+`networksPostCluster`: member-targeted POST only calls `CreatePendingNetwork`; the targetless path
+notifies every node), Incus docs *How to create a network in a cluster*, and the repo's own mock
+daemon (`internal/provider/incus/driver_test.go` encodes "Network not defined on nodes: <member>").
+The issue's help transcript for #47 D3 is likewise not reproducible at HEAD.
+
+### J2. What was shipped instead — a *home member* for a segment.
+
+`vswitches[]` gains one optional field, exactly the authoring surface the issue asked for:
+
+```yaml
+vswitches:
+  - name: l3-a
+    ipv4: 10.99.11.1/24
+    member: lab          # the segment is homed on cluster member "lab"
+```
+
+Because the Incus network object stays cluster-wide (daemon contract), lxm gives the segment a
+**routing home**: on every *other* cluster member it installs a managed host route
+`<subnet> via <home-member-underlay-address>` that replaces that member's connected route. The home
+member keeps its connected route. This is precisely the reporter's manual
+`ip route replace 10.99.13.0/24 via 10.30.1.107` fix, derived declaratively from the manifest, and it
+removes the black hole (no member believes a remote segment is local any more).
+
+- Home-address resolution: explicit `hosts[member]` ssh target, else the cluster member URL host
+  (`https://10.30.1.107:8443` → `10.30.1.107`). Unresolvable → exit 3 with the explicit-route hint.
+- The derived routes are ordinary managed route steps (`route_steps`, visible in plan/apply, with
+  `derived: vswitch:<name>`), so they inherit the #46 drift/removal/ownership machinery — with the
+  bound that removal cleanup requires the route plane to remain enabled for the affected members
+  (see J3).
+- Plan warns when a live instance on another member attaches a NIC to a member-homed segment.
+- All other vswitch fields (policy, NAT, OVS driver, OVN type) keep their cluster-wide semantics; the
+  new field only declares where the subnet's L3 home is. The duplicated gateway on non-home members
+  is documented as an Incus-side artefact (the address exists but its route points home); instances
+  must not be attached there, and plan warns if one is.
+- The mechanism requires a clustered provider and the same host transport as #46; on non-clustered
+  providers `member:` is rejected at plan time.
+
+**Why not "declaration only" or a host-managed bridge.** A declaration-only field would not fix the
+black hole (the issue's actual impact) and would make `vswitches:` lie about what lxm provisions;
+host-managed bridges would have to replace the Incus network entirely (losing DHCP/ACLs and
+duplicating half of Incus). The home-route model fixes the reported failure with the smallest
+surface and reuses the #46 transport that is needed anyway.
+
+### J3. Verification and interactions.
+
+- Config/CUE/union: `member` is part of `vswitchEqual` (conflicting declarations cite both files);
+  subnet-overlap rules are unchanged (two homes declaring the same CIDR remain an error — that is an
+  L3 collision, not a per-host repeat).
+- Plan: `NetworkStep.Member` is informational; the create/update/delete calls stay cluster-wide. The
+  derived route steps run in the new route phase after the network phase, before instances.
+- Removal: removing the vswitch declaration leaves the Incus network (unmanaged-by-omission, never
+  deleted). Its derived managed routes become orphans and are removed by the orphan-route path
+  **only while the route plane is enabled for the members that carry them**: every declared
+  member-homed vswitch's **home member is part of the route-plane observation scope**, so the home
+  side is observable even when `members:` is omitted (an explicit `members:` list that omits a home
+  is exit 3), but if the last route source disappears (the
+  whole `host_routes:` block removed, or the last member-homed vswitch removed with no block) the
+  plane is disabled and the routes are left in place (unmanage-by-omission). Retiring them requires
+  a plane-enabled declaration for one apply (`host_routes: {members: [...]}`); a removed *explicit*
+  entry's cleanup likewise requires an explicit `members:` scope because the auto-scope shrinks with
+  the declaration. See ROUTES-SPEC §4.5/§8.3.
+- Deleting or replacing a derived override does **not** restore the connected route the kernel
+  destroyed when the override was installed. A removed/re-homed segment therefore needs its Incus
+  network re-created (or the route restored manually); removal is warned about, not silently
+  repaired. Changing `member:` on an existing vswitch is detected as a stale-override transition
+  and **fails the plan** with remediation instead of looping traffic.
+- Not claimed: lxm does not make `incus network list` show the segment on one member only (it cannot),
+  and it does not prevent an operator from attaching an instance on the wrong member (plan warns).
+  It also does not restore destroyed connected routes, and it cannot distinguish two lxm fleets
+  sharing one `proto` tag (see K2).
+
+---
+
+## K. Issue #46 — host-route management
+
+### K1. Assessment.
+
+Correct and unambiguous: without FIB entries the rebuilt topology cannot talk, and `apply` currently
+has no way to install them. lxm *does* carry one route model today
+(`ovs.bridges[].l3_ports[].routes[]`), but it is device-scoped (routes installed on an OVS internal
+port) and therefore cannot express "remote subnet via the other host's underlay address"; it also
+requires the OVS block and raw-OVS prerequisites. The issue's note is accepted: this is not a request
+for a routing daemon, and the observation-only `routing:`/`assertions:` model is untouched.
+
+### K2. Decision.
+
+New fleet-scoped `host_routes:` block, with an explicit transport registry (`hosts:`), installed and
+reconciled over the same local/ssh `Runner` contract as raw OVS (extracted to `internal/hostexec`
+so both features share one implementation instead of copying it):
+
+```yaml
+hosts:
+  lab: local
+  node2: ssh://root@10.30.1.149
+host_routes:
+  proto: 88                  # reserved RTPROT tag marking lxm-owned routes (default 88)
+  entries:
+    - {member: lab,   destination: 10.99.13.0/24, via: 10.30.1.107}
+    - {member: node2, destination: 10.99.11.0/24, via: 10.30.1.149}
+```
+
+**Ownership marker.** Kernel routes carry no `user.*` metadata. The FIB-native analogue is the
+`rtm_protocol` tag: lxm reserves `proto 88` (configurable, fixed-meaning values rejected), enumerates
+its own routes with `ip -j route show proto 88`, and never touches a route it cannot attribute.
+Verified locally (iproute2 6.19.0): the numeric selector filters server-side, `proto` survives
+`ip route replace`, and `ip route replace` replaces a connected `proto kernel` route for the same
+prefix (the property #45 relies on). A foreign route on a declared destination is never overwritten:
+identical intent ⇒ observation + warning; different intent ⇒ exit 3 unless the declaration sets
+`override: true`, in which case the route is replaced by a **FIB-key-safe sequence** and the plan
+says so: the managed route is added first when its `(destination, metric)` key does not collide with
+an observed foreign route, and the foreign/connected route(s) are then deleted exactly, with
+recorded rollback commands that re-add them if a later command fails; when the declared metric
+collides with an observed FIB key, the action is exact delete-then-add with the same rollback.
+(`ip route replace` alone is insufficient when metrics differ, and a blind `replace` would either
+leave the foreign route winning or — after a failed add — destroy the working route first; both
+were fixed in review, see N.1.)
+
+**Plan/apply.** Additive `route_steps` on `lxm/plan/v1` (`create_route` / `update_route` /
+`delete_route` / `check_route`), folded into the plan summary counts and rendered as a
+`Host routes:` section. Apply executes the route phase after network steps and before instance
+steps; a route failure aborts before any instance mutation (exit 3 config, exit 4 transport, with
+actionable hints for permission/ssh/iproute2 failures). `ApplyReport` gains `route_results`; the
+result envelope gains the additive `route_results` array. A plan containing route steps must never be
+silently skipped by an executor that has no applier wired.
+
+**Not claimed / limitations.** The transport is privileged (root locally or an ssh user that can run
+`ip route`); lxm never injects `sudo` and never prompts (BatchMode). Routes are runtime FIB state:
+they survive until reboot and are restored by the next `apply`, not written to networkd/netplan.
+Default routes, multicast, policy tables and forwarding sysctl management are out of scope. The plan
+now **probes and warns about** disabled forwarding: `net.ipv4.ip_forward` on every member with
+routing work plus `/proc/sys/net/ipv6/conf/all/forwarding` for IPv6 work, including the home member
+of a member-homed segment; unreadable `/proc` warns instead of failing. It never configures
+sysctls or host firewalls, so a host with forwarding off still black-holes while `apply` exits 0 —
+the warning is advisory, not a guarantee. **Single-fleet-per-proto-per-host:** the RTPROT tag has no
+per-fleet identity, so two lxm fleets sharing one `proto` on a member delete each other's
+undeclared routes; use a distinct tag per fleet (ROUTES-SPEC §4.4). Transport targets are explicit
+`hosts:` entries, the provider's local-member identity (only for a local Unix-socket, untargeted
+endpoint), `ovs.hosts`, or an ssh alias/hostname fallback — never derived from the Incus API URL,
+which is an HTTPS endpoint. (The #45 home-underlay next hop may fall back to the member URL host
+because it is a *routing* address, not a transport target, and `vswitches[].via` pins it when that
+is wrong.) Whole-block removal unmanages the plane instead of deleting routes; destroyed connected
+routes are not restored (see J3).
+
+**Spec home:** new `ROUTES-SPEC.md` owns the feature; SPEC_MANIFEST gets the schema section,
+ROUTING-SPEC gets an explicit carve-out (FIB routes ≠ routing intent), NETWORK-SPEC/OvsSPEC get
+cross-references, SPEC_RESULT documents the additive envelope fields.
+
+---
+
+## L. Issue #47 — output correctness
+
+### L1. Assessment.
+
+All four defects were reproduced at HEAD, with one correction to the report: **`--target` exists**
+(`cmd/lxm/root.go`, since v1.4.0) and is printed by `plan --help`. The reporter's three-line excerpt is
+`grep 'Target'` (case-sensitive) rather than `grep -i target`; the flag's absence is a
+misobservation. The *underlying* D3 complaint is still valid: the conflict error suggests `--target`
+as the remedy for a fleet that legitimately spans members, but the flag is an invocation-wide
+override — passing it would place every instance on one member. The message named a fix that does not
+fix the problem (and, for a mixed fleet, is actively wrong), so it is reworded to state the
+one-target-per-invocation constraint and the real workarounds (one directory per target, one
+manifest at a time, or the deliberate override).
+
+### L2. Decisions.
+
+- **D1 (VM wording).** Human-facing shared messages now say **instance(s)**, matching VM-SPEC's
+  unified instance model; type-aware wording is used only where the live type is fetched (readiness
+  warnings say "virtual machine"/"container"). JSON keys remain `container` for v1 compatibility;
+  additive `type` is emitted on list/status result items, and the status header prints
+  `Instance:`/`Type:`. Rationale: neutral wording can never be wrong, type-aware wording cannot be
+  wrong where the type is live, and neither risks lying about a dead-reckoned manifest default.
+- **D2 (summary counts).** The headline counters now fold every executable plane (instances +
+  network + raw OVS, and the new route plane). `to start`/`to stop` clauses appear only when
+  non-zero so existing transcripts stay valid. The JSON envelope keeps the same seven summary keys
+  (with corrected values) and gains additive `plan.summary_details` per-plane breakdowns. The OVS
+  detail header reports `N change(s), M step(s)` so observations are not counted as changes. The
+  apply headline becomes `Applied N change(s) across M instance(s); K unchanged`, never claims to
+  have applied anything in a dry run, and counts distinct instances rather than manifests.
+- **D3 (`--target`).** A typed fleet-conflict error replaces string-matching message checks; all
+  four planes (target/remote/provider/project) get the same accurate message, and the conflict is
+  uniformly `CONFIG_ERROR` (exit 3) in `plan`/`apply`/`diff`/`verify`.
+- **D4 (warnings).** New persistent `--quiet-warnings` suppresses text-mode `Warning:` lines only
+  (JSON `warnings` and exit codes are unchanged), and the never-delete warnings now name their real
+  remedies: re-declare to re-adopt, `lxm vswitch gc` for orphaned managed ACLs, manual deletion for
+  networks/OVS objects, or the quiet flag. Plan warnings are emitted in a deterministic sorted
+  order; **apply** warnings are appended from concurrently executed instance steps in completion
+  order and are **not** guaranteed byte-identical between runs, so the determinism guarantee is
+  documented for the plan path only (review P2-8). Acknowledgment state/adopt-forget commands were
+  considered and deferred:
+  state on the control host would break fresh-clone reproducibility, and an unmanaged-object
+  adoption command needs a separate ownership design.
+- Nearby defects fixed in the same pass: dry-run "Applied" line, noop steps counted as applied,
+  hidden `start`/`stop` in the headline, `lxm list --format json` dropping `TYPE`, deterministic
+  plan-warning order (apply warnings are completion-ordered, see P2-8 above), duplicate OVS
+  warnings in text output, manifest-count instead of instance-count in the apply line.
+
+---
+
+## M. Issue #48 — recipes invisible to plan, readiness gate
+
+### M1. Assessment — the mechanism claim is wrong, the *experience* is right.
+
+Reproduced before changing anything: content-hash state already exists
+(`user.lxm.recipe.*.hash`, written by apply after each run). A second apply with unchanged scripts
+executes **zero** recipes; R2's mechanism ("not in state, re-runs every apply") is false at HEAD.
+What the reporter experienced is explainable and still a defect:
+
+1. adding `recipes:` to an existing instance creates the first hash → the recipe legitimately runs on
+   an otherwise `2 noop` apply, while the plan says nothing and the output line is unconditional;
+2. R1 is true: plan never compares recipe digests, so adding/changing a recipe is invisible to
+   `plan`/`diff`;
+3. several real state defects made the model feel nonexistent: any one changed recipe re-runs **all**
+   recipes of the instance; `recreate`/rebuild silently skips recipes even though plan says they must
+   re-run (the rebuild preserves `user.*`); recipe order, group-level `run_as`, and removal are not
+   tracked; stale hash keys are never pruned although the docs claim they are;
+4. R3: readiness gates exist, but the cloud-init-missing branch returned early and skipped the
+   exec/network fallback; the VM agent gate accepted `systemctl is-system-running` exit 1
+   ("starting") as ready; `required: true` did not fail when nothing could actually be waited on;
+5. R4 (inline recipes) is true but was explicitly marked minor — deferred (see M4).
+
+### M2. Decisions — visibility and state model.
+
+- Recipe digests are computed **at plan time** from the manifest + live instance config (the
+  reconciler already reads manifest-relative files for cloud-init and recipe metadata, so this is
+  consistent). `RecipeStep` becomes an explicit action (`run_recipe`/`noop_recipe`/
+  `reorder_recipes`/`forget_recipe`) with `reason`, desired/stored digest and `changed`. The instance
+  `Step.Action` is **not** changed for recipe-only drift (that would cause a spurious config PUT and
+  misreport updates); the plan gets a separate `Recipes:` section and `summary_details.recipes_to_run`
+  for CI. Plan fails (exit 3) on a missing/unreadable recipe file instead of silently diverging from
+  apply.
+- Apply remains hash-authoritative (it re-checks the live digest) but is now **per recipe**: only
+  changed/new recipes run, order changes run all in the new order, recreate runs all regardless of
+  stored digests (fixing the rebuild bug), stopped instances skip execution with a warning, and
+  stale `user.lxm.recipe.*.hash` keys are deleted. A versioned digest (effective run-as included)
+  keeps the legacy digest accepted during migration, so upgrading does not mass re-run recipes; the
+  new digest is upgraded opportunistically without executing.
+- Order is tracked as a separate `user.lxm.recipe.order` key; a missing key is "unknown baseline"
+  (no reorder drift, no re-run on upgrade). Only a change in the **relative order of the keys
+  present in both** the stored and declared sequences is reorder drift (a relative-order change
+  re-runs every declared recipe in the new order); adding or removing a recipe is not, so it runs
+  only the new recipe / forgets only the removed key and never re-runs survivors. The order key is
+  written only when the reorder is **settled** — not after a stop-skip, interruption or failure —
+  so a deferred reorder retries on the next apply.
+- Retry semantics: a recipe selected to run but not completed (failure, interruption, deferred
+  stopped-recreate skip) has its stored digest **cleared**, so the next plan sees `stored==""` and
+  retries it as `run_recipe/new` without `--force`; completed recipes keep their v2 digests. A
+  stopped instance skips execution with a warning and writes neither digest nor order key (the
+  planned-stop wording is `… is not running after the planned stop; skipping N recipe(s)`).
+- `rerun: always` (group-level, default `on_change`) is the explicit opt-out for genuinely imperative
+  scripts; it re-runs on every apply and is visible as such in the plan.
+
+### M3. Decisions — readiness.
+
+The gate order is made explicit and fall-through: a missing cloud-init no longer returns early; it
+warns (`cloud-init not installed on <type> %q; falling back to exec readiness`) and continues to the
+exec and/or network gates. The fall-through does **not** re-enable an *implicit* `wait.network`: the
+network gate is the default `60s` policy, but after a missing cloud-init it only runs when
+`wait.network` was explicitly declared or `wait.exec` is declared — otherwise the create succeeds
+with `no readiness gate available on <type> %q (no cloud-init; declare wait.exec to fail closed)`.
+That is how issue #34 is preserved (an image without cloud-init must not fail an otherwise
+successful create) while an explicit gate can still fail closed. A new `wait.exec` duration adds an
+explicit exec-reachability poll that can fail closed (`required: true` ⇒ exit 7 when it times out).
+The VM agent gate now requires boot completion (only `running`/`degraded`, not `starting`) instead
+of mere agent reachability. A cloud-init **exec error** (the daemon could not run the probe, as
+opposed to a missing binary) is `PROVIDER_ERROR`/exit 4 for both `required` values — `required`
+governs gate timeouts, not provider exec failures. The whole wait gate is skipped on a pure no-op
+step with no recipe work, so a converged apply is quiet; gates only probe a running guest.
+
+### M4. Deferred: inline recipes (R4).
+
+Inline `run:` bodies need coordinated changes to the strict authoring+resolved CUE schemas, the
+migrator transforms, `remove:` matching (which is documented to match metadata names but currently
+does not — a pre-existing defect), and a new hash identity for unnamed bodies. The issue itself marks
+R4 minor and it interacts with the state model that is still settling in this batch, so it is
+deferred to a follow-up; this record and the updated specs note the omission explicitly instead of
+leaving it implicit.
+
+---
+
+## N. Verification record for batch 2
+
+- Investigation reproduced every defect claim (and falsified two mechanisms) with executable probes
+  before changes; the probes and reasoning are recorded in the report files referenced by the issue
+  sections above.
+- Kernel/iproute2 semantics used by #45/#46 were verified in an isolated network namespace on the
+  analysis host (iproute2 6.19.0): numeric `proto` selectors, `ip route replace` replacing a
+  connected `proto kernel` route, and the JSON shape of filtered route dumps.
+- Incus network semantics were verified against the v7.3.0 daemon source and upstream cluster docs,
+  and against the repo's own cluster mock (`internal/provider/incus/driver_test.go`).
+- Unit/integration tests: `go test ./...` (including the new suite) is the gate for each change set;
+  formatting/vet/lint are run in CI. Live two-member-cluster verification of the host-route phase is
+  recorded as a manual pre-release gate (TESTING.md) because CI has no privileged multi-host
+  cluster; the local-transport path is covered by a root-network-namespace E2E script.
+- Documentation: every affected spec and docs page was updated in the same change set (schema,
+  behaviour, outputs, examples) and the docs site build/compile gates are part of the acceptance
+  evidence. Where a limitation cannot be removed (member-local networks; runtime FIB routes; no
+  inline recipes yet), it is stated in the owning spec rather than left implicit.
+
+### N.1 Independent review & correction log
+
+Two independent adversarial reviewers ran four verification passes against the batch-2
+implementation before it was accepted (artifacts: `.scratch/review/routes-review.md` for #45/#46 and
+`.scratch/review/output-review.md` for #47/#48: initial review plus three re-verification rounds).
+Each finding below was reproduced by the reviewer (CLI probes and/or a real kernel network
+namespace) and then fixed with regression tests; the reviews also falsified several **claims made
+in the original assessment**, which is why J2/J3/K2/L2/M2/M3 above were corrected.
+
+A final verification round closed two residual gaps found while reviewing the fixes: the route-plane
+observation scope now always includes the **home member of every declared member-homed vswitch**
+(so re-home detection works without an explicit `members:` list, and an explicit list that omits a
+home is exit 3), and **rollback failures are surfaced** in the returned apply error and in
+`route_results[].error` instead of being dropped.
+
+**P0/P1 classes found and fixed.**
+
+| Class | Review finding | Resolution |
+| :-- | :-- | :-- |
+| IPv6/metric idempotency | An IPv6 destination never converged: the kernel assigns metric `1024` while the reconciler compared against `0`, so every plan reported drift and every apply flapped the route; IPv6 `override` was a silent no-op. | `metric` is an optional pin (family defaults accepted); `metric: 0` on IPv6 is rejected at config validation; IPv6 command forms and connected-route override tested (real kernel). |
+| Override + metric silent success | `ip route replace` only replaces the same `(destination, metric)` FIB key, so an override with a different metric left the connected route winning while plan/apply reported success. | FIB-key-safe override: add-first at a non-colliding metric where possible, exact delete-then-add with rollback when the declared metric collides; post-apply verification fails (exit 4) if a foreign route survives. |
+| Non-atomic override | The fix for the row above made a failed add destroy the pre-existing connected route with no rollback. | Multi-command actions carry rollback commands executed in reverse order on failure; a failed add now leaves the working route in place or restores it. |
+| Orphan cleanup scope | Managed routes were only observed for members/families that still declared something, so removing the last declaration (or `member:`/a whole block) leaked routes while `apply` exited 0; re-homing could create a routing loop. | Observation is bounded but independent of the new declaration (both families; explicit `members:` or the declared/derived auto-scope incl. member-homed home members); `entries: []`/proto-only blocks enable cleanup; re-home is detected and fails the plan with remediation. |
+| Local-identity provenance | The daemon's `ServerName` was assumed to be "the machine lxm runs on" even for remote endpoints and `--target`, which could install routes on the wrong host. | Provider exposes `IsLocalEndpoint`/`TargetNode`; local execution is only inferred for a local Unix-socket, untargeted endpoint (plus tight hostname fallbacks), otherwise an explicit transport is required. |
+| Cluster-probe failure silently skipped derived routes | An online apply with member-homed vswitches could apply instance state while routing was absent. | Online plan/apply now hard-fails (exit 4) when cluster state cannot be read; only the offline (provider-less) preview degrades to a warning. |
+| Forwarding precondition | No code checked forwarding although the assessment claimed a warning existed. | Plan probes `/proc/sys/net/ipv4/ip_forward` and IPv6 `conf/all/forwarding` on affected members and the home member of a homed segment; advisory warnings only. |
+| Destructive gate / shared proto tag | `delete_route` bypassed the interactive confirmation gate, and cross-fleet tag sharing had no warning. | Route deletes join the destructive gate; orphan deletes warn that another lxm fleet using the same proto/host would be affected; the single-fleet-per-proto invariant is specified (ROUTES-SPEC §4.4). |
+| Member-name grammar | Transport/route keys rejected real FQDN-style cluster member names (31 chars, no dots, letter start). | Key grammar widened to the cluster-member shape (`≤64`, dots, digit start); `ovs.hosts` keeps its legacy grammar. |
+| Recipe add/reorder re-runs | Adding or removing one recipe re-ran every declared recipe (relative-order bug), a failed/interrupted recipe kept its old digest and was never retried, and the order key was written even when the reorder had not completed. | Relative-order-only reorder rule shared by plan and apply; selected-but-uncompleted recipes lose their digest (detached-context flush on interrupt); the order key is written only when settled and never on a stop-skip/failure. Add/remove runs/forgets only the affected recipe. |
+| Readiness contract | The missing-cloud-init fall-through exposed images to the default network gate (weakening issue #34); the network gate missed the daemon's missing-binary exec-error form; the spec claimed a cloud-init exec error was governed by `required`. | Missing cloud-init skips the implicit network gate unless `wait.network`/`wait.exec` is declared (with the `no readiness gate available …` warning); missing `hostname` is detected in both forms and skips the gate; the cloud-init exec-error/exit-4 contract is documented. |
+
+**Regression tests added** (all green, full suite race-clean): IPv6 create/update/override and metric
+pin/collision (`internal/routes/*_test.go`); non-destructive failed override and rollback
+(`execute_test.go`); bounded scope, home-member scope, orphan cleanup and re-home rejection
+(`cmd/lxm/host_routes_integration_test.go`, `member_segments_test.go`); local-identity provenance and
+exit-code/hint classification (`resolve_test.go`, command tests); forwarding warnings; relative-
+order/add/remove/retry/order-settled/dry-run recipe semantics (`internal/apply/recipes_test.go`,
+`readiness_test.go`, `internal/plan/recipes_test.go`); plus the real-kernel E2E gate
+(`simulation/scripts/test-host-routes-e2e.sh`, stages documented in TESTING.md Pillar 10).
+
+**Documented remaining limitations (explicitly not fixed).**
+
+1. **Whole-block unmanage** — deleting the entire `host_routes:` block (or the last member-homed
+   vswitch with no block) leaves managed routes in the FIB; retiring them needs a plane-enabled
+   declaration for one apply (ROUTES-SPEC §4.5). This is deliberate (no hidden state).
+2. **Destroyed connected routes are not restored** — deleting/replacing an override does not bring
+   back the connected route the kernel destroyed; a re-home fails the plan with remediation, and a
+   removed segment needs its network re-created (ROUTES-SPEC §8.3).
+3. **Forwarding is advisory** — lxm warns about disabled forwarding and host firewalls; it never
+   configures sysctls, so a misconfigured host can still black-hole while `apply` exits 0.
+4. **Single fleet per proto per host** — the RTPROT tag has no fleet identity; two fleets sharing a
+   tag on one member delete each other's undeclared routes (ROUTES-SPEC §4.4).
+5. **No live multi-host cluster gate for derived `member:` routes** — derivation/re-home logic is
+   covered by tests, the route plane by a real-kernel single-host gate, but crossing real members is
+   a manual pre-release gate (TESTING.md §2.1). This record does **not** claim live cluster
+   verification of that path.
+
+
+---
+
+## O. Post-PR verification follow-up
+
+### #51 — `hosts: {member: local}` silently targeted the wrong host
+
+Found by the reporter while exercising PR #49 on a live two-member cluster from a non-member host.
+`local` is a *transport primitive* ("run on the machine lxm is running on"), not a cluster
+identity, so declaring `hosts: {lab: local}` on a workstation silently observed and would have
+mutated the workstation FIB while reporting member `lab`. The feature permits running lxm from any
+machine (all transports `ssh://`), so this was easy to hit with the shipped examples.
+
+**Fix.** Explicitly declared `local` transports are now identity-checked before observation:
+the provider endpoint must be a host-local Unix socket, no `--target` may be set, and (when
+clustered) `LocalMemberName()` must equal the declared member. Failures are `CONFIG_ERROR` (exit 3)
+naming both identities and the `ssh://` remedy; the same check covers a `local` target coming from
+`ovs.hosts:`. A provider-less offline plan cannot verify identity, so it warns that `apply` will
+verify (it cannot mutate anything); apply always has a provider. Regression tests cover remote
+endpoints, `--target`, wrong-member, unknown local identity, standalone local daemons, offline
+plans, and the exact issue-#51 CLI scenario (`cmd/lxm/hosts_local_identity_test.go`,
+`internal/routes/resolve_test.go`). ROUTES-SPEC §3.4, SPEC_MANIFEST §3.17.1,
+`docs/reference/manifest.md`, the host-routes how-to/troubleshooting and the l3-segments example
+were updated. Verified with `go test ./...`, `go test -race ./...` and the full lint/vet/docs gates;
+live-cluster verification remains the reporter's manual gate.

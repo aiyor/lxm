@@ -124,6 +124,9 @@ These are the stand-ins for your real data tree; mount real paths the same way.
 ```text
 $ lxm plan ml-workstation.yaml
 Plan: 1 to create, 0 to update, 0 to recreate, 0 to delete, 0 noop across 1 manifest(s)
+Recipes: 2 to run, 0 unchanged
+  run_recipe install-mise on ml-workstation (create)
+  run_recipe install-pyenv on ml-workstation (create)
 $ echo $?
 0
 ```
@@ -136,7 +139,7 @@ One container to create. As always, nothing has changed yet.
 
 ```text
 $ lxm apply ml-workstation.yaml
-Applied 1 step(s) across 1 container(s)
+Applied 1 change(s) across 1 instance(s); 0 unchanged; 2 recipe(s) run
 $ echo $?
 0
 ```
@@ -149,7 +152,8 @@ This step is slower than the first tutorial's — cloud-init plus two tool insta
 
 ```text
 $ lxm status ml-workstation
-Container:     ml-workstation
+Instance:      ml-workstation
+Type:          container
 Status:        Running (Code 103)
 Architecture:  x86_64
 IP Address:    10.171.13.107
@@ -157,8 +161,8 @@ Managed:       true
 Groups:        ml
 
 Recipe Hash Trail:
-  - recipes_install_pyenv_sh: d54093500153df44a7e42db59a49c5ea3533cb3ad27152a8a3e4cbc0ae9f40ee
-  - recipes_install_mise_sh: 07b47651d95b0e313bfd16b8bbc6d9d971fac26290dc526e1be4c8e5862d6cd4
+  - recipes_install_pyenv_sh: v2:da6aff5b8e4b21bb77d50dac0b9be978a760c925dbd5d40b670a649d6d9a6881
+  - recipes_install_mise_sh: v2:0a16a4ff7cb5ab6aeb128ebc4e8282e1c6940ca4d13767afb47fae2666e199fa
 ```
 
 ## 6. Verify the tools

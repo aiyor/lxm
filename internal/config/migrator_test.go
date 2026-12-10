@@ -909,3 +909,81 @@ network_policy:
 		}
 	}
 }
+
+// TestMigrateManifest_RecipeRerunPreserved verifies the compile transform keeps
+// the group-level rerun policy, including on the root: shorthand (issue #48).
+func TestMigrateManifest_RecipeRerunPreserved(t *testing.T) {
+	input := `name: rerun-mig
+image: ubuntu:24.04
+recipes:
+  - recipes/bootstrap.sh
+  - run_as: root
+    rerun: always
+    scripts:
+      - recipes/always.sh
+  - root:
+      - recipes/root-always.sh
+    rerun: always
+`
+	migrated, _, err := MigrateManifest([]byte(input))
+	if err != nil {
+		t.Fatalf("MigrateManifest: %v", err)
+	}
+	for _, want := range []string{"rerun: always", "recipes/always.sh", "recipes/root-always.sh"} {
+		if !strings.Contains(string(migrated), want) {
+			t.Errorf("compiled output is missing %q:\n%s", want, migrated)
+		}
+	}
+
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "rerun-mig.yaml")
+	if err := os.WriteFile(outPath, migrated, 0644); err != nil {
+		t.Fatal(err)
+	}
+	conf, err := LoadConfig(outPath)
+	if err != nil {
+		t.Fatalf("compiled rerun manifest failed to load: %v", err)
+	}
+	if len(conf.Recipes) != 3 {
+		t.Fatalf("expected 3 recipe groups, got %d: %+v", len(conf.Recipes), conf.Recipes)
+	}
+	if conf.Recipes[1].Rerun != RecipeRerunAlways {
+		t.Errorf("object-form rerun lost: %+v", conf.Recipes[1])
+	}
+	if conf.Recipes[2].Rerun != RecipeRerunAlways {
+		t.Errorf("root-shorthand rerun lost: %+v", conf.Recipes[2])
+	}
+	if conf.Recipes[2].RunAs != "root" || len(conf.Recipes[2].Scripts) != 1 || conf.Recipes[2].Scripts[0] != "recipes/root-always.sh" {
+		t.Errorf("root shorthand normalization wrong: %+v", conf.Recipes[2])
+	}
+}
+
+// TestMigrateManifest_WaitExecPreserved keeps the new wait.exec gate through
+// compile + resolved-schema validation.
+func TestMigrateManifest_WaitExecPreserved(t *testing.T) {
+	input := `name: wait-exec-mig
+image: ubuntu:24.04
+wait:
+  exec: 2m
+  cloud_init: 5m
+`
+	migrated, _, err := MigrateManifest([]byte(input))
+	if err != nil {
+		t.Fatalf("MigrateManifest: %v", err)
+	}
+	if !strings.Contains(string(migrated), "exec: 2m") {
+		t.Errorf("compiled output lost wait.exec:\n%s", migrated)
+	}
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "wait-exec-mig.yaml")
+	if err := os.WriteFile(outPath, migrated, 0644); err != nil {
+		t.Fatal(err)
+	}
+	conf, err := LoadConfig(outPath)
+	if err != nil {
+		t.Fatalf("compiled wait.exec manifest failed to load: %v", err)
+	}
+	if conf.WaitPolicy.Exec != "2m" {
+		t.Errorf("wait.exec = %q, want 2m", conf.WaitPolicy.Exec)
+	}
+}

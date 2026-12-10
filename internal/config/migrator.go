@@ -84,6 +84,8 @@ var knownTopLevelKeys = map[string]bool{
 	"network_policy":     true,
 	"image_remotes":      true,
 	"ovs":                true,
+	"hosts":              true,
+	"host_routes":        true,
 	"routing":            true,
 	"assertions":         true,
 	"wait":               true,
@@ -449,13 +451,22 @@ func MigrateManifest(rawYAML []byte) ([]byte, []string, error) {
 					}
 					switch {
 					case rootIdx != -1 && !hasScripts && !hasRunAs:
-						// root: shorthand -> {run_as: root, scripts: [...]}
-						norm := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Content: []*yaml.Node{
+						// root: shorthand -> {run_as: root, scripts: [...]}. Any
+						// other authoring keys on the same group (rerun) are
+						// carried over so compiled output is lossless.
+						content := []*yaml.Node{
 							{Kind: yaml.ScalarNode, Tag: "!!str", Value: "run_as"},
 							{Kind: yaml.ScalarNode, Tag: "!!str", Value: "root"},
 							{Kind: yaml.ScalarNode, Tag: "!!str", Value: "scripts"},
 							grpNode.Content[rootIdx+1],
-						}}
+						}
+						for r := 0; r+1 < len(grpNode.Content); r += 2 {
+							if grpNode.Content[r].Value == "root" {
+								continue
+							}
+							content = append(content, grpNode.Content[r], grpNode.Content[r+1])
+						}
+						norm := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Content: content}
 						if aliasRefs[grpNode.Anchor] {
 							norm.Anchor = grpNode.Anchor
 						}
@@ -607,6 +618,17 @@ func normalizeCompiledManifest(cfg *Config, root *yaml.Node) (bool, error) {
 	changed, err := normalizeCompiledSockets(cfg, root)
 	if err != nil {
 		return false, err
+	}
+
+	if err := ValidateHosts(cfg.Hosts); err != nil {
+		return false, err
+	}
+	if cfg.HostRoutes != nil {
+		normalized, err := normalizeCompiledHostRoutes(cfg, root)
+		if err != nil {
+			return false, err
+		}
+		changed = changed || normalized
 	}
 
 	if cfg.NetworkPolicy != nil && len(cfg.NetworkPolicy.IngressAllow) > 0 {
@@ -880,4 +902,111 @@ func SaveMigratedFile(srcPath string, migratedBytes []byte, inPlace bool) (strin
 	}
 
 	return compiledPath, nil
+}
+
+// ----------------------------------------------------------------------------
+// host_routes: compile-path normalization (ROUTES-SPEC §3)
+// ----------------------------------------------------------------------------
+
+// normalizeCompiledHostRoutes validates and canonicalizes `lxm compile`'s
+// host_routes: block exactly like LoadConfig + Validate do at plan/apply time
+// (masked CIDR, canonical gateway, reserved-proto rejection, canonical members:
+// scope) and rewrites the YAML nodes with the canonical values, so compile
+// never emits a manifest that plan/apply would reject or normalize differently.
+func normalizeCompiledHostRoutes(cfg *Config, root *yaml.Node) (bool, error) {
+	if cfg == nil || cfg.HostRoutes == nil {
+		return false, nil
+	}
+	if err := NormalizeHostRoutes(cfg.HostRoutes); err != nil {
+		return false, err
+	}
+	if root == nil || len(root.Content) == 0 || root.Content[0].Kind != yaml.MappingNode {
+		return false, fmt.Errorf("internal: migrated manifest root is not a mapping")
+	}
+	block := derefAliasNode(mappingValue(root.Content[0], "host_routes"))
+	if block == nil || block.Kind != yaml.MappingNode {
+		return false, fmt.Errorf("internal: host_routes node missing during normalization")
+	}
+	changed := false
+	if cfg.HostRoutes.Members != nil {
+		// members: canonicalise the resolved form to a sorted, de-duplicated
+		// sequence so `lxm compile` is stable across runs and authorship order.
+		if err := setMappingStringSequence(block, "members", cfg.HostRoutes.Members); err != nil {
+			return false, err
+		}
+		changed = true
+	}
+	if len(cfg.HostRoutes.Entries) == 0 {
+		// A proto-only / entries-less block is valid (it enables the route
+		// plane); there are no entries to canonicalize.
+		return changed, nil
+	}
+	seq := derefAliasNode(mappingValue(block, "entries"))
+	if seq == nil || seq.Kind != yaml.SequenceNode {
+		return false, fmt.Errorf("internal: host_routes.entries node missing during normalization")
+	}
+	if len(seq.Content) != len(cfg.HostRoutes.Entries) {
+		return false, fmt.Errorf("internal: host_routes entry count %d != decoded entry count %d", len(seq.Content), len(cfg.HostRoutes.Entries))
+	}
+	for i := range cfg.HostRoutes.Entries {
+		entry := &cfg.HostRoutes.Entries[i]
+		node := derefAliasNode(seq.Content[i])
+		if node == nil || node.Kind != yaml.MappingNode {
+			return false, fmt.Errorf("host_routes.entries[%d]: entry is not a mapping", i)
+		}
+		if err := setMappingScalar(node, "destination", entry.Destination); err != nil {
+			return false, err
+		}
+		if err := setMappingScalar(node, "via", entry.Via); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// setMappingStringSequence replaces (or appends) a mapping key with a YAML
+// sequence of scalar strings. It is the sequence counterpart of
+// setMappingScalar, used to canonicalise the host_routes.members: scope.
+func setMappingStringSequence(node *yaml.Node, key string, values []string) error {
+	if node == nil || node.Kind != yaml.MappingNode {
+		return fmt.Errorf("internal: cannot set %q on a non-mapping node", key)
+	}
+	seq := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+	for _, value := range values {
+		seq.Content = append(seq.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value})
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Value != key {
+			continue
+		}
+		node.Content[i+1] = seq
+		return nil
+	}
+	keyNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}
+	node.Content = append(node.Content, keyNode, seq)
+	return nil
+}
+
+// setMappingScalar replaces (or appends) a scalar value in a YAML mapping node.
+func setMappingScalar(node *yaml.Node, key, value string) error {
+	if node == nil || node.Kind != yaml.MappingNode {
+		return fmt.Errorf("internal: cannot set %q on a non-mapping node", key)
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Value != key {
+			continue
+		}
+		val := node.Content[i+1]
+		val.Kind = yaml.ScalarNode
+		val.Tag = "!!str"
+		val.Value = value
+		val.Content = nil
+		val.Alias = nil
+		val.Anchor = ""
+		return nil
+	}
+	keyNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}
+	valNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value}
+	node.Content = append(node.Content, keyNode, valNode)
+	return nil
 }

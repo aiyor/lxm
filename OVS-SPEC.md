@@ -88,6 +88,18 @@ OVS itself cannot tell whether a bridge is Incus-managed: Incus records that in 
 Therefore every unmarked bridge is reported as `unmanaged` with a note that its owner is unknown
 from OVS alone (§10) — the tool never guesses.
 
+**Route ownership is separate from bridge/flow ownership.** This provider's `l3_ports[].routes[]`
+are **device-scoped** routes installed on an lxm-owned OVS internal port; they are reconciled by
+replacing the declared forms and are **never deleted** when undeclared (§3.4, §6.4). Host-scoped
+static routes — routes not tied to any OVS port, tagged with a kernel RTPROT protocol — are the
+separate `host_routes:` plane owned by [`ROUTES-SPEC.md`](ROUTES-SPEC.md): only that plane performs
+proto-tagged orphan deletion, and only within its declared member scope. Neither plane's
+*automatic* deletion ever targets the other's routes (the host-route plane only orphan-deletes
+routes carrying its own RTPROT tag); the one explicit crossing is a `host_routes` entry with
+`override: true`, which is the operator granting permission to replace a foreign route — including
+an OVS-installed L3-port route if a destination is declared by both features. Treat such an overlap
+as a genuine conflict and pick one owner.
+
 ---
 
 ## 3. Manifest schema
@@ -163,7 +175,7 @@ uses in default dump output; combining it with an explicit non-IPv4 base (`ipv6:
 | :-- | :-- | :-- | :-- |
 | `name` | string | yes | OVS port created with `type=internal`; becomes a host interface. |
 | `ipv4` / `ipv6` | CIDR | one of them | Host address on the internal interface (`10.90.1.1/24`, not `10.90.1.0/24`). |
-| `routes[]` | list | no | `to` (CIDR) + `via` (gateway IP). Installed as `ip route replace <to> via <via> dev <port>`. |
+| `routes[]` | list | no | `to` (CIDR) + `via` (gateway IP). Installed as `ip route replace <to> via <via> dev <port>`. **Device-scoped**: the route belongs to this OVS port and is only ever replaced; a live route on the port that is not declared is warned about and **never deleted** (§6.4). Host-scoped static routes (no owning port, proto-tagged) are a different plane — `host_routes:`, ROUTES-SPEC §4 — and are not expressible here. |
 
 Declaring a name that already exists as a **non-internal** port is a hard error: lxm refuses to
 hijack a foreign port (§6.4).
@@ -337,6 +349,15 @@ Deletion only ever happens through an identity lxm owns: orphaned lxm cookies (b
 mirrors (the old OVSDB Mirror row), replaced telemetry rows (non-root table garbage collection),
 and addresses of a declared L3 port in a declared address family.
 
+**Scope note on routes.** The never-delete promise above is about **device-scoped** L3-port routes:
+they have no lxm ownership tag and are only authoritative while their port is declared. The
+host-scoped `host_routes:` plane (ROUTES-SPEC §4) is different: its routes **are** enumerable by a
+kernel RTPROT tag, so that plane *does* delete orphaned managed routes — but only inside its
+declared member scope and only routes carrying its own protocol tag. An OVS L3-port route carries
+no such tag and is foreign to that plane; it is never adopted or deleted by the *automatic* paths
+(orphan cleanup, managed update). Only an explicit `override: true` declaration on the same
+destination may replace it — do not declare both.
+
 ### 6.4 `l3_ports[]` — identity: name
 
 | Situation | Action |
@@ -483,10 +504,12 @@ observation shows no drift, so every step is skipped.
 ### 7.4 Integration with `lxm plan` / `lxm apply`
 
 The integration contract is `plan.OVSSteps` (struct `plan.OVSStep`, ordered by
-`plan.OVSStepKindOrder`) inside the `lxm/plan/v1` document. Raw-OVS steps execute **after the
-network phase and before instance steps**. In the result envelope (`lxm/result/v1`) they appear as
-`plan.ovs_steps`. The audit surface is executable today via `lxm ovs plan` (§9); `lxm apply`
-execution is wired into the apply pipeline alongside this provider.
+`plan.OVSStepKindOrder`) inside the `lxm/plan/v1` document. Raw-OVS steps execute **first in
+`lxm apply`**: the command layer applies them through the OVS manager before handing the plan to
+the executor, i.e. before the executor's image-fetch, storage-volume, network, host-route and
+instance phases; a failure aborts the apply before any instance mutation. In the result envelope
+(`lxm/result/v1`) they appear as `plan.ovs_steps`. The audit surface is executable today via
+`lxm ovs plan` (§9); `lxm apply` execution is wired into the apply pipeline alongside this provider.
 
 **Exit codes** (standard lxm catalogue, `docs/reference/results-and-exit-codes.md`):
 
@@ -504,6 +527,11 @@ execution is wired into the apply pipeline alongside this provider.
 
 ### 8.1 Local and ssh execution contract
 
+The transport is **owned by `internal/hostexec`** and shared with the host-route provider
+(ROUTES-SPEC §3); `internal/ovs/runner.go` keeps thin type aliases (`Runner`, `NewRunner`,
+`LocalHost`, `CommandLine`) so every OVS call site is unchanged. The contract is identical for both
+features:
+
 All command execution goes through the injectable interface
 
 ```go
@@ -512,7 +540,8 @@ type Runner interface {
 }
 ```
 
-`host` is a key in `ovs.hosts`; the empty string and `local` mean this machine. `ssh://[user@]host[:port]`
+`host` is a key in the fleet's **merged transport view** (below); the empty string and `local` mean
+this machine. `ssh://[user@]host[:port]`
 targets execute exactly:
 
 ```
@@ -531,6 +560,15 @@ argv array.
   transport (issue #41: ssh used to strip the quotes, breaking NetFlow/sFlow over ssh).
 * The default (no `member`, or a member resolving to `local`) runs the binary directly on the
   local host.
+* **Merged transport view.** OVS bridge resolution uses the union of `ovs.hosts` and the
+  fleet-scoped top-level `hosts:` registry (`config.EffectiveHostTransports`): a bridge `member:`
+  may be declared in either **in the include tree that declares the bridge** (config validation
+  resolves the member against that tree; the fleet union supplies the runtime map), so an existing
+  raw-OVS fleet does not have to duplicate its transports and a mixed OVS/routes fleet declares
+  each host once. A key declared with two different targets
+  (within one manifest or across the fleet union) is `CONFIG_ERROR` — a transport key must have
+  exactly one target. `hosts:` is the general registry; `ovs.hosts` remains the OVS-local form
+  (and the form raw-OVS-only fleets have always used).
 
 ### 8.2 Host prerequisites
 
@@ -791,6 +829,9 @@ if the bridge already exists without the lxm marker, plan warns before touching 
 3. **No bridge deletion.** The schema has no `status: absent` for OVS bridges; lxm never issues
    `del-br`. `lxm ovs plan` warns about lxm-managed bridges no longer declared (§6.3).
 4. **No BGP/EVPN integration** and no routing-daemon management (separate feature area, issue #27).
+   **Host-scoped static routes are also out of scope here**: `host_routes:` owns proto-tagged FIB
+   entries (issue #46, ROUTES-SPEC), while this provider only owns device-scoped routes on its own
+   L3 internal ports. The two planes do not reconcile each other's routes (§2.2, §6.3).
 5. **No flow-table optimisation** (flow aggregation, table design hints).
 6. **No OVN.** That is a separate control plane managed by Incus (`type: ovn`), not by this
    provider.
@@ -824,6 +865,13 @@ if the bridge already exists without the lxm marker, plan warns before touching 
 * **`lxm ovs plan` / `lxm ovs status`** were exercised end to end against scripted stand-ins for
   `ovs-vsctl`/`ovs-ofctl`/`ovs-dpctl` placed on `PATH`, proving manifest loading, fleet union, the
   ownership invariant, step ordering, text/JSON rendering and exit-code mapping.
+* **Shared transport extraction** is verified: `internal/hostexec` is a behaviour-preserving move
+  of the OVS runner, its moved test suite and the unchanged OVS tests pin the ssh invocation
+  (`BatchMode=yes`, `ConnectTimeout=10`, `-p`, `[user@]host`), the one-POSIX-quoted-command-string
+  rule, exact-`local` semantics (a `localhost` value is a config error, never a silent local
+  execution) and the unknown-host error. The same transport is exercised against a real kernel by
+  the host-routes E2E gate (`make -C simulation test-host-routes`, ROUTES-SPEC §13.2) for both the
+  local and the ssh transport path.
 
 ### 14.2 Not verified (no OVS daemon on the development host)
 
@@ -869,7 +917,8 @@ cookies, mirror attachment, policing and exporter configuration.
 | `internal/plan/ovs.go` | `plan.OVSStep` schema and `OVSStepKindOrder` (owned by the plan layer) |
 | `internal/ovs/cookie.go` | cookie compilation/parsing; `0xPPPP0000IIIIIIII` layout |
 | `internal/ovs/canonical.go` | declared ↔ installed canonicalisation; `ovs-ofctl` flow specification |
-| `internal/ovs/runner.go` | injectable `Runner`; local and ssh transport |
+| `internal/hostexec/runner.go` | **shared** injectable `Runner`; local and ssh transport, POSIX command quoting (contract in §8.1) |
+| `internal/ovs/runner.go` | thin type aliases (`Runner`, `NewRunner`, `LocalHost`, `CommandLine`) over `internal/hostexec` |
 | `internal/ovs/client.go` | live-state observation (OVSDB JSON, `dump-flows`, `ip -j`) |
 | `internal/ovs/reconcile.go` | pure reconciler: desired + live → ordered steps (+ commands) |
 | `internal/ovs/execute.go` | executor: re-observe, resolve lookups, run commands, fail fast |

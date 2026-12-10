@@ -47,16 +47,16 @@ Every `lxm` command exits with a categorized code from 0–8. The table maps eac
 | **0** | Success | Command completed with no errors. | — |
 | **1** | Internal error | Not user-triggerable in normal operation; an interrupted wait can surface as "wait policy cancelled by user interrupt". | Re-run; if it persists, report it with the output. |
 | **2** | Usage error | `--prune` on a single file; `--format json` on `shell`/`ssh`; an invalid `--format` value. | Read the error message; it names the flag. See [Prune rejected](#prune-rejected-on-a-single-file) and [Interactive commands reject the JSON format](#interactive-commands-reject-the-json-format). |
-| **3** | Config error | Unknown manifest key; unbound `{{ .Env.X }}` template variable; invalid value (bad mount path, bad IP); duplicate listener or host-side socket path. | Fix the manifest. `lxm compile` reports the exact file and field. See [Unbound template variable](#unbound-template-variable) and [Socket proxy fails validation](#socket-proxy-fails-validation-sockets). |
-| **4** | LXD error | LXD socket unreachable; image alias not resolvable; the container was modified outside lxm (drift); a socket's parent directory is missing; the daemon lacks a proxy capability. | Depends on the message — see [LXD unreachable](#lxd-unreachable), [Image not found](#image-alias-not-found), [Drift](#drift-container-modified-outside-lxm), and [Socket proxy is unreachable](#socket-proxy-is-unreachable-or-clients-fail). |
-| **5** | Target not found | Selector matches no containers; target file does not exist. | For selectors: nothing to do — treat as "no-op" in pipelines. For files: check the path. See [Selector matches nothing](#selector-matches-nothing). |
+| **3** | Config error | Unknown manifest key; unbound `{{ .Env.X }}` template variable; invalid value (bad mount path, bad IP); duplicate listener or host-side socket path; manifests disagreeing on `target:`/`remote:`/`provider:`/`project:`; a declared recipe file missing/unreadable at plan time; a host-route declaration problem or a foreign route on a declared destination without `override: true`. | Fix the manifest (or remove the conflicting route). `lxm compile` reports the exact file and field. See [Unbound template variable](#unbound-template-variable), [Conflicting fleet targets](#conflicting-fleet-targets), [Recipe drift is plan-visible](#recipe-drift-is-plan-visible), [Foreign route blocks a host route](#foreign-route-blocks-a-host-route) and [Socket proxy fails validation](#socket-proxy-fails-validation-sockets). |
+| **4** | Provider / host error | LXD socket unreachable; image alias not resolvable; the instance was modified outside lxm (drift); a socket's parent directory is missing; the daemon lacks a proxy capability; a host-route command failed (permission, missing `ip`, ssh BatchMode) or post-apply route verification failed. | Depends on the message — see [LXD unreachable](#lxd-unreachable), [Image not found](#image-alias-not-found), [Drift](#drift-instance-modified-outside-lxm), [Host-route command or permission failures](#host-route-command-or-permission-failures) and [Socket proxy is unreachable](#socket-proxy-is-unreachable-or-clients-fail). |
+| **5** | Target not found | Selector matches no instances; target file does not exist. | For selectors: nothing to do — treat as "no-op" in pipelines. For files: check the path. See [Selector matches nothing](#selector-matches-nothing). |
 | **6** | Execution failed | Recipe script exits non-zero; `run`/`script` command fails; `ssh`/`shell` cannot reach or authenticate to the container. | Check the script's output, or the ssh errors in [Host key problems](#host-key-problems). |
-| **7** | Wait timeout | Cloud-init or network readiness did not complete within the configured wait. | See [Wait timeout](#wait-timeout). |
+| **7** | Wait timeout | An enabled readiness gate (VM boot completion, cloud-init, `wait.exec`, or network) did not complete within the configured wait. | See [Wait timeout](#wait-timeout). |
 | **8** | Assertion failed | A declared `assertions:` check (or a post-apply data-plane probe) reports drift with `severity: error`; the mutation itself succeeded. | Run `lxm verify <target>` for the full check report, then fix the topology/config the check names. See [Verifying the Data Plane](howto/verify-data-plane.md). |
 
 ## Common failure signatures
 
-### Drift: container modified outside lxm
+### Drift: instance modified outside lxm
 
 **Symptoms.** `apply` fails with a message about the configuration having changed since the operation began:
 
@@ -67,9 +67,9 @@ $ echo $?
 4
 ```
 
-**Cause.** Something else changed the container **while lxm was working** — another `lxc`/`lxm` process or a script wrote to it between the moment lxm computed its plan and the moment it wrote its own change. lxm protects the apply with an optimistic check: if the live container no longer matches what the plan was computed against, the change is refused instead of overwriting the concurrent modification.
+**Cause.** Something else changed the instance **while lxm was working** — another `lxc`/`lxm` process or a script wrote to it between the moment lxm computed its plan and the moment it wrote its own change. lxm protects the apply with an optimistic check: if the live instance no longer matches what the plan was computed against, the change is refused instead of overwriting the concurrent modification.
 
-**Fix.** Re-run `plan`, review the (new) plan, and `apply` again — the fresh plan is computed against current state, so the conflict resolves itself. This error is classified as retryable, and the JSON output names the container and the flag so a pipeline can act on it:
+**Fix.** Re-run `plan`, review the (new) plan, and `apply` again — the fresh plan is computed against current state, so the conflict resolves itself. This error is classified as retryable, and the JSON output names the instance and the flag so a pipeline can act on it:
 
 ```json
 {
@@ -81,7 +81,7 @@ $ echo $?
 
 [Automating in CI](howto/automate-ci.md#3-read-the-summary-and-errors-with-jq) shows the pipeline pattern: detect the retryable error, re-plan, re-apply.
 
-**Prevention.** If it keeps happening, something on your host is mutating containers behind lxm's back — find it. The error is a safety feature, not a bug: it exists so that two writers cannot silently clobber each other.
+**Prevention.** If it keeps happening, something on your host is mutating instances behind lxm's back — find it. The error is a safety feature, not a bug: it exists so that two writers cannot silently clobber each other.
 
 ### Prune rejected on a single file
 
@@ -100,9 +100,9 @@ $ echo $?
 
 ### Prune proposes more than you expected
 
-**Symptoms.** `plan --prune` lists containers you did not intend to delete.
+**Symptoms.** `plan --prune` lists instances you did not intend to delete.
 
-**Cause.** Prune scope is **target directory ∩ selectors** — *every* lxm-managed container in scope that no manifest declares is a candidate, including containers belonging to other fleets sharing the same LXD host.
+**Cause.** Prune scope is **target directory ∩ selectors** — *every* lxm-managed instance in scope that no manifest declares is a candidate, including instances belonging to other fleets sharing the same LXD/Incus host.
 
 **Fix.** This is a preview — nothing was deleted. Bound the scope with `--group`/`--name` and re-preview until the list matches your intent, then `apply --prune` with the same selector. The warning in [Pruning Orphans](howto/prune-orphans.md) explains the exact rule.
 
@@ -193,22 +193,147 @@ $ echo $?
 
 ```text
 $ lxm apply wait-timeout.yaml
-Error: cloud-init wait timed out after 3s on "ug5-wait"
+Error: cloud-init wait timed out after 3s on container "ug5-wait"
 $ echo $?
 7
 ```
 
 **Cause.** The container did not reach readiness inside `wait.cloud_init` (or `wait.network`). On a first apply this usually means the image is slow to boot and run cloud-init — not that anything is broken.
 
-**Fix.** Check the container actually works (`lxm shell <name>`, `lxc list`) and then raise the timeout in the manifest — see [Best Practices: Tune wait policies](best-practices.md#tune-wait-policies-for-slow-images). If the container is genuinely stuck, `lxc exec <name> -- cloud-init status` shows where cloud-init stopped. `wait.required: false` downgrades the timeout to a warning while you tune the value; `LXM_WAIT_REQUIRED=true` re-arms fail-closed behavior for a single CI run.
+**Fix.** Check the instance actually works (`lxm shell <name>`, `lxc list`) and then raise the
+timeout in the manifest — see [Best Practices: Tune wait policies](best-practices.md#tune-wait-policies-for-slow-images).
+If the instance is genuinely stuck, `lxc exec <name> -- cloud-init status` shows where cloud-init
+stopped. `wait.required: false` downgrades the timeout to a warning while you tune the value;
+`LXM_WAIT_REQUIRED=true` re-arms fail-closed behavior for a single CI run.
+
+### Image has no cloud-init (`cloud-init not installed … falling back`)
+
+**Symptoms.** A successful create/update prints a warning instead of failing:
+
+```text
+Warning: cloud-init not installed on container "lab1"; falling back to exec readiness
+Warning: waiting for exec on "lab1" (no cloud-init)
+```
+
+**Cause.** The image has no `cloud-init` binary. This is **not** a failure: a readiness timeout on
+such an image must not fail an otherwise successful create (issue #34), so lxm warns and continues
+to the remaining gates. Two consequences:
+
+* The **implicit default** `wait.network` gate is suppressed after a missing cloud-init; it only
+  runs when `wait.network` was explicitly declared or `wait.exec` is set.
+* If neither fallback is declared, lxm also warns
+  `no readiness gate available on <type> "<name>" (no cloud-init; declare wait.exec to fail closed)`
+  and provisioning proceeds without a readiness check.
+
+**Fix.** To fail closed on such an image, declare an exec gate — this is the opt-in, explicit
+readiness check:
+
+```yaml
+wait:
+  exec: 60s        # poll /bin/sh -c "exit 0"
+  required: true   # a timeout exits 7 instead of warning
+```
+
+If the warning is expected and you want quiet logs, pass `--quiet-warnings` (text mode only; JSON
+keeps the `warnings` array).
+
+### Conflicting fleet targets
+
+**Symptoms.** `plan`/`apply` fails before touching the daemon:
+
+```text
+$ lxm plan config/
+Error: fleet contains conflicting cluster target nodes ("node1", "node2"); one lxm invocation resolves a single target — reconcile each target separately (one directory per target, or one manifest at a time), or pass --target to override every manifest for this run
+$ echo $?
+3
+```
+
+**Cause.** `target:` (and `remote:`/`provider:`/`project:`) select the daemon connection for the
+**whole invocation**; they are not per-instance placement controls. Two manifests declaring
+different values cannot be reconciled in one run. The message names the real remedies because
+`--target` would place *every* instance on one member — not what a genuinely mixed fleet needs.
+
+**Fix.** Split the fleet into one directory per target and run one invocation per directory, target
+one manifest at a time for an ad-hoc operation, or pass `--target` deliberately when you do want the
+whole invocation on one member. See [Fleet targeting](reference/cli.md#fleet-targeting-is-one-target-per-invocation).
+
+### Recipe drift is plan-visible
+
+**Symptoms.** You edited a recipe script and expect the next `apply` to re-run it; the terminal
+output above the headline may not mention it, or a CI job reports "no changes".
+
+**Cause.** Recipe execution is tracked separately from instance config. Recipe-only drift does
+**not** change the instance's plan action (it stays `action: noop`), because a config rewrite would
+be wrong. The drift is reported in the `Recipes:` section and in
+`plan.summary_details.recipes_to_run`, not in the seven headline counters.
+
+```text
+$ lxm plan config/
+Plan: 0 to create, 0 to update, 0 to recreate, 0 to delete, 1 noop across 1 manifest(s)
+Recipes: 1 to run, 2 unchanged
+  run_recipe hello on recipe-demo (changed 5c4874b9→9c191eb6)
+```
+
+**Fix.** Gate CI on the recipe fields instead of `summary.create/update`:
+
+```bash
+lxm plan config/ --format json \
+  | jq -e '.plan.summary_details.recipes_to_run // 0 > 0'
+```
+
+Use `lxm diff config/dev.yaml <instance>` to inspect one instance. If the recipe keeps re-running
+without a change, check its inputs outside the script body: effective `run_as`, `sudo`, `snapshot`,
+`retries`, and `env` are all part of the digest, and a `rerun: always` group always runs.
+
+Two state-machine details explain most "it re-ran anyway" surprises:
+
+* **`(new)` can be a retry.** A recipe selected to run but not completed (failure, interrupt, or a
+  deferral on a stopped/recreated guest) has its stored digest cleared. The next plan therefore says
+  `run_recipe … (new)`, not `(changed)` — there is no baseline digest left to compare. Check the
+  previous apply's exit code and warnings.
+* **Reordering, adding and removing differ.** Only a change in the relative order of the recipes
+  present before and after the edit re-runs every declared recipe (`reorder_recipes … (order)`).
+  Adding one runs only the new recipe; removing one only forgets the stale key. A **planned stop**
+  (`stop`/`state: stopped`/`--no-start`) defers recipes with
+  `<type> "<name>" is not running after the planned stop; skipping N recipe(s)` — this is expected,
+  not drift: start the instance and re-apply.
+
+### Repeated "no longer declared" warnings
+
+**Symptoms.** Every `plan`/`apply` prints warnings such as:
+
+```text
+Warning: vswitch "vmbr0" no longer declared; left unmanaged (lxm never deletes networks — re-declare it to manage it again, delete it manually, or pass --quiet-warnings)
+Warning: network ACL "lxm-vmbr0" no longer declared; left unmanaged (plan/apply never delete ACLs — run 'lxm vswitch gc' to delete it, re-declare the vswitch to re-adopt it, or pass --quiet-warnings)
+Warning: bridge "ovslab0" is lxm-managed but no longer declared; left in place (lxm never deletes OVS bridges — re-declare it to manage it again, delete it manually, or pass --quiet-warnings)
+```
+
+**Cause.** lxm only mutates objects it can attribute to itself, and it never deletes a managed
+network, ACL, or OVS bridge merely because the declaration disappeared. The warning is the
+no-silent-ownership contract: the object still exists and is still marked lxm-managed, but no
+manifest declares it.
+
+**Fix.** Pick the remedy named in the message:
+
+* **Re-declare it** to resume managing the object (re-adopts it on the next apply).
+* **`lxm vswitch gc`** deletes orphaned managed network ACLs (`lxm-<name>`); `lxm disk gc` deletes
+  orphaned managed storage volumes.
+* **Delete it manually** for networks, OVS bridges, and OVS telemetry — lxm never does.
+* **`--quiet-warnings`** hides the recurring text lines without changing the JSON `warnings` array
+  or any exit code.
+
+`lxm plan` warning order is deterministic, so plan stderr can be compared between runs. `lxm apply`
+runs instance steps concurrently, so the instance-phase warnings (readiness fallbacks, recipe skips)
+may appear in a different order; the warning set is stable but do not compare apply stderr
+byte-for-byte.
 
 ### Selector matches nothing
 
-**Symptoms.** A filter (`--group`, `--name`) or target matches zero containers:
+**Symptoms.** A filter (`--group`, `--name`) or target matches zero instances:
 
 ```text
 $ lxm list --name zzz-nomatch
-Error: no containers found matching filter criteria
+Error: no instances found matching filter criteria
 $ echo $?
 5
 ```
@@ -430,9 +555,120 @@ host filesystem prefix (`/var/lib/snapd/hostfs/...`). The *effective* path can t
 bind and `apply` exits 4 with `Failed listening`/`invalid argument`. Shorten the host-side path in
 that case.
 
+### Cross-host traffic is black-holed
+
+**Symptoms.** Instances on one member cannot reach a subnet (or the instances behind it) that exists
+on another member, even though `apply` succeeds. `ip route get <address>` on the sending member
+resolves to a local (bridge/connected) device instead of the next hop you expected.
+
+**Cause.** One of the following:
+
+* **No route at all** — a member-homed vswitch segment routes the subnet to its home member. Without
+  `vswitches[].member` (or explicit `host_routes`), every member holds the bridge's connected
+  address and black-holes the remote subnet. Declare the segment home or the route.
+* **A connected route wins** — the segment is cluster-wide by daemon contract, so non-home members
+  hold a connected `proto kernel` route for the subnet. lxm's derived override (`proto 88`)
+  replaces it; if the override is missing (plan disabled or member out of scope), traffic stays
+  local.
+* **Forwarding is disabled** — the member that should forward has `net.ipv4.ip_forward=0` (or
+  `net.ipv6.conf.all.forwarding=0`). lxm warns
+  `member "<m>" does not forward IPv4 packets (net.ipv4.ip_forward=0); routed segments will be
+  black-holed until forwarding is enabled` but never changes sysctls.
+* **Instance on the wrong member** — a workload attached to a member-homed segment must run on its
+  home member. `plan` warns
+  `instance "<name>" is on cluster member "<a>" but its NIC … attaches to vswitch "<vs>", which is
+  homed on member "<b>"`.
+
+**Fix.** Run `lxm plan` and read the `Host routes:` section and warnings; verify on each member with
+`ip route show proto 88`, `ip route get <address>` and `sysctl net.ipv4.ip_forward`. Enable
+forwarding, place the instance on the home member (`target:`), and re-apply. See
+[Managing host routes](howto/manage-host-routes.md).
+
+### Foreign route blocks a host route
+
+**Symptoms.** `lxm plan` exits `3` with `refusing to hijack a foreign route` (or the plan shows a
+`- check_route … already routed by an unmanaged route` observation that never converges to a
+managed route).
+
+**Cause.** A destination in `host_routes.entries` already has a route lxm does not own (for example
+an operator-added static route, a `proto boot`/`proto dhcp` route, or a connected route from the
+bridge). Installing a competing route would either fail or silently leave traffic on the wrong
+path, so lxm fails instead of claiming success. A foreign route that already **satisfies** the
+declaration is reported as an observation and never adopted — it stays foreign, and the plan keeps
+showing it.
+
+**Fix.** Remove the foreign route yourself, or set `override: true` on that entry to let lxm
+replace it (the plan prints an `override` warning, and the managed route is installed before the
+foreign route is deleted so a failed add leaves the working path in place). After an override,
+re-check `ip route get`. If the route is a connected route, note that the kernel does not restore it
+automatically when the override is later removed.
+
+### Host-route command or permission failures
+
+**Symptoms.** `apply` exits `4` with `host-route command failed on member "<m>"` and one of the
+hints:
+
+* `kernel route changes need CAP_NET_ADMIN (permission denied)` — lxm or the ssh login user cannot
+  change the FIB.
+* `ssh could not authenticate non-interactively` / `ssh could not reach the member` /
+  `ssh transport failed before the remote command ran (exit 255)` — BatchMode ssh has no usable key,
+  known_hosts entry, or route.
+* `the iproute2 package is not installed or 'ip' is not on PATH` — install iproute2 on the member.
+* `iproute2 on this host is too old to print JSON route tables` — lxm parses `ip -j`; upgrade
+  iproute2 (or route the member over a transport whose host has a modern one).
+* `a route for this destination already exists with the same FIB key` — the live FIB changed after
+  the plan was computed; re-plan (or set `override: true` after removing the conflict).
+
+**Fix.** Follow the hint. lxm never injects sudo: run it as root/with `CAP_NET_ADMIN` on the local
+transport, or declare `hosts[<member>]: ssh://root@<address>` for a privileged remote login. Test
+the transport manually with `ssh -o BatchMode=yes <target> true`, then run
+`ssh … ip -j route show proto 88`. If apply exits `4` *after* mutating, the post-apply verification
+failed and lxm rolled the changes back best-effort; the step's `error` (and
+`route_results[].error` in JSON) names the surviving conflict and any rollback failure.
+
+### `hosts: "<member>" is declared local`, but lxm runs elsewhere (issue #51)
+
+**Symptoms.** `plan`/`apply` exits `3` with `hosts: "lab" is declared local, but this machine is
+cluster member "node2"` (or `... connected to a remote provider endpoint ...`, or `... this
+invocation is targeted at cluster member ...`).
+
+**Cause.** `local` is a *transport*, not a cluster identity: it means "run commands on this
+machine". The declaration is only valid when lxm runs on the named member with an untargeted
+host-local daemon. Reusing an example that ships `lab: local` on a workstation (or with
+`--target`) used to write routes to the wrong kernel FIB while reporting success.
+
+**Fix.** Run lxm on that member, or declare the transport as
+`hosts[lab]: ssh://root@<lab-underlay-address>` (key auth, `BatchMode=yes`, user able to run
+`ip route`). A provider-less offline plan cannot verify the identity and warns instead of failing;
+`apply` always verifies.
+
+### Managed host routes survive cleanup, or a re-home plan fails
+
+**Symptoms.** Removing a `host_routes` entry (or a member-homed vswitch) leaves `proto 88` routes in
+the FIB; or moving `vswitches[].member` from one member to another fails with exit `3` and
+re-create instructions.
+
+**Cause.** The route plane is enabled by a **declaration**, not by hidden state: deleting the whole
+`host_routes:` block disables the plane, and a member dropped from an explicit `members:` list is
+no longer observed. Both leave its routes in place by design. For a **re-home**, the previous
+override destroyed the connected route on the new home, and the kernel does not recreate it — a
+silent apply would leave a routing loop.
+
+**Fix.** For cleanup, keep the block declared with an explicit scope and no entries
+(`host_routes: {members: [<member>]}`) and apply; remove the block afterwards. Removed
+member-homed vswitches are cleaned automatically while the route plane remains enabled (the home
+member of a declared segment is always in the computed scope). For a re-home, follow the message:
+re-create the Incus network on the new home (`incus network delete` then re-create), or remove the
+stale override manually, then apply. See
+[Retire routes without deleting the block](howto/manage-host-routes.md#5-retire-routes-without-deleting-the-block).
+
+**Also:** routes are kernel state, not daemon state — a reboot clears them. Re-run `lxm apply` from
+your normal convergence automation.
+
 ## Next steps
 
 * [Best Practices](best-practices.md) — the operating habits that prevent most of these failures.
 * [Results & Exit Codes](reference/results-and-exit-codes.md) — the exact machine contract for the codes above.
 * [Configuring Networking](howto/configure-networking.md) — OVN and virtual switch guide.
+* [Managing host routes](howto/manage-host-routes.md) — cross-host L3 segments and explicit host routes.
 * [Diagnosing with doctor](howto/diagnose-with-doctor.md) — the doctor output in full.

@@ -345,9 +345,17 @@ var dlTypeKeywords = map[string]string{
 // are materialised here (cookie prefix), names and cross-references are
 // checked, and match scalars are canonicalised so plan/apply compare stable
 // forms.
-func NormalizeOvs(ovs *OvsConfig) error {
+// NormalizeOvs validates and canonicalises the ovs: block in place. fallbackHosts
+// is the fleet-scoped top-level hosts: registry: a bridge member may be
+// declared there instead of under ovs.hosts (the merged transport view is what
+// the runner uses), and a key declared with two different targets is an error.
+func NormalizeOvs(ovs *OvsConfig, fallbackHosts ...map[string]string) error {
 	if ovs == nil {
 		return nil
+	}
+	var extraHosts map[string]string
+	if len(fallbackHosts) > 0 {
+		extraHosts = fallbackHosts[0]
 	}
 	if ovs.CookiePrefix == "" {
 		ovs.CookiePrefix = DefaultOvsCookiePrefix
@@ -364,8 +372,8 @@ func NormalizeOvs(ovs *OvsConfig) error {
 		if !ovsHostKeyRe.MatchString(name) {
 			return fmt.Errorf("ovs.hosts: invalid host name %q (allowed: [a-zA-Z][a-zA-Z0-9_-]{0,30})", name)
 		}
-		if !strings.HasPrefix(target, "local") && !strings.HasPrefix(target, "ssh://") {
-			return fmt.Errorf("ovs.hosts[%q]: target %q must be 'local' or 'ssh://[user@]host[:port]'", name, target)
+		if target != "local" && !strings.HasPrefix(target, "ssh://") {
+			return fmt.Errorf("ovs.hosts[%q]: target %q must be exactly 'local' or 'ssh://[user@]host[:port]'", name, target)
 		}
 		if strings.HasPrefix(target, "ssh://") && len(strings.TrimPrefix(target, "ssh://")) == 0 {
 			return fmt.Errorf("ovs.hosts[%q]: ssh target %q has no host", name, target)
@@ -375,7 +383,7 @@ func NormalizeOvs(ovs *OvsConfig) error {
 	seenBridges := make(map[string]string)
 	for bi := range ovs.Bridges {
 		b := &ovs.Bridges[bi]
-		if err := normalizeOvsBridge(b, ovs.Hosts); err != nil {
+		if err := normalizeOvsBridge(b, ovs.Hosts, extraHosts); err != nil {
 			return err
 		}
 		if prev, ok := seenBridges[b.Name]; ok {
@@ -386,13 +394,15 @@ func NormalizeOvs(ovs *OvsConfig) error {
 	return nil
 }
 
-func normalizeOvsBridge(b *OvsBridge, hosts map[string]string) error {
+func normalizeOvsBridge(b *OvsBridge, hosts, fallbackHosts map[string]string) error {
 	if !ovsBridgeNameRe.MatchString(b.Name) {
 		return fmt.Errorf("ovs: invalid bridge name %q (1–15 chars: letters, digits, '_' or '-', starting with a letter)", b.Name)
 	}
 	if b.Member != "" {
-		if _, ok := hosts[b.Member]; !ok {
-			return fmt.Errorf("ovs bridge %q: member %q is not declared under ovs.hosts (declare it, or omit member for the local host)", b.Name, b.Member)
+		_, inOvs := hosts[b.Member]
+		_, inFleet := fallbackHosts[b.Member]
+		if !inOvs && !inFleet {
+			return fmt.Errorf("ovs bridge %q: member %q is not declared under ovs.hosts or hosts: (declare it, or omit member for the local host)", b.Name, b.Member)
 		}
 	}
 	switch b.FailMode {
@@ -783,6 +793,19 @@ func CollectOvs(configs []*Config) (*OvsConfig, error) {
 			bridgeSpec[b.Name] = b
 			bridgeAttrib[b.Name] = file
 			out.Bridges = append(out.Bridges, b)
+		}
+	}
+	if out != nil {
+		// Merge the fleet-scoped hosts: registry into the OVS transport view so
+		// a bridge may be addressed through the general transport map; an OVS
+		// bridge resolution must never fail on a transport the fleet declared
+		// elsewhere. Conflicting targets for the same key are CONFIG_ERROR.
+		merged, err := EffectiveHostTransports(configs)
+		if err != nil {
+			return nil, err
+		}
+		if merged != nil {
+			out.Hosts = merged
 		}
 	}
 	return out, nil

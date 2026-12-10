@@ -2,6 +2,15 @@
 
 This guide shows you how to operate on a subset of your fleet using the selector flags `--group`, `--exclude-group`, and `--name`. Selectors work on `plan`, `apply`, `run`, and `list`.
 
+The transcripts below were produced against the example fleet with its fleet-scoped `vswitches:`
+already converged, so no network steps add to the plan headline. The headline still folds them when
+they are pending, and recipe-bearing manifests add a `Recipes:` section (shown where relevant).
+
+Selectors filter **manifests**. A fleet-scoped block declared in a selected manifest (`vswitches:`,
+`network_policy:`, `ovs:`, `host_routes:`) is still reconciled for the whole selected set — the
+selector does not independently shrink the steps of those planes, and host-route members are never
+filtered by `--group`/`--name`.
+
 ## Prerequisites
 
 * lxm installed ([Installation](../getting-started/installation.md))
@@ -9,7 +18,7 @@ This guide shows you how to operate on a subset of your fleet using the selector
 
 ## 1. Groups
 
-Containers are tagged with groups in their manifest:
+Instances are tagged with groups in their manifest:
 
 ```yaml
 # config/web-01.yaml
@@ -43,6 +52,9 @@ Repeated `--group` flags or a comma-separated list are a union:
 ```text
 $ lxm plan docs/examples/ -g demo,recipes
 Plan: 3 to create, 0 to update, 0 to recreate, 0 to delete, 1 noop across 4 manifest(s)
+Recipes: 2 to run, 0 unchanged
+  run_recipe bootstrap on recipes-demo (create)
+  run_recipe user-setup on recipes-demo (create)
 ```
 
 The `demo` and `recipes` manifests (4 total) are selected.
@@ -65,10 +77,13 @@ Plan: 1 to create, 0 to update, 0 to recreate, 0 to delete, 0 noop across 1 mani
 
 ```text
 $ lxm plan docs/examples/ --exclude-group demo
-Plan: 4 to create, 0 to update, 0 to recreate, 0 to delete, 0 noop across 4 manifest(s)
+Plan: 7 to create, 0 to update, 0 to recreate, 0 to delete, 0 noop across 7 manifest(s)
+Recipes: 2 to run, 0 unchanged
+  run_recipe bootstrap on recipes-demo (create)
+  run_recipe user-setup on recipes-demo (create)
 ```
 
-All manifests except the three `demo` ones are considered.
+All manifests except the three `demo` ones (7 of the 10) are considered.
 
 ## 6. Empty matches fail with exit 5
 
@@ -85,7 +100,7 @@ $ echo $?
 
 ```text
 $ lxm list --name zzz
-Error: no containers found matching filter criteria
+Error: no instances found matching filter criteria
 $ echo $?
 5
 ```
@@ -97,7 +112,7 @@ This is deliberate: pipelines can branch on `5` to mean "nothing matched" instea
 | Error | Cause | Fix |
 |---|---|---|
 | `target not found: no manifests found matching filter criteria` | The selector matches zero manifests | Widen the group or fix the name pattern. |
-| `no containers found matching filter criteria` (on `list`) | The selector matches zero live containers | Check the container exists and its groups (`lxm status <name>`). |
+| `no instances found matching filter criteria` (on `list`) | The selector matches zero live instances | Check the instance exists and its groups (`lxm status <name>`). |
 | `--prune` deletes more than expected | Prune scope is target-dir ∩ selectors | Combine `--prune` with `--group`/`--name`; see [Pruning Orphans](prune-orphans.md). |
 
 ## Next steps

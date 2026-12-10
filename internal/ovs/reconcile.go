@@ -151,7 +151,7 @@ func computeActions(desired *config.OvsConfig, live *LiveState) ([]*action, erro
 			changed: false,
 			summary: "lxm-managed bridge is no longer declared; left in place",
 			warnings: []string{fmt.Sprintf(
-				"bridge %q is lxm-managed but no longer declared; left in place (lxm never deletes OVS bridges)",
+				"bridge %q is lxm-managed but no longer declared; left in place (lxm never deletes OVS bridges — re-declare it to manage it again, delete it manually, or pass --quiet-warnings)",
 				bridge.Name)},
 		})
 	}
@@ -393,7 +393,7 @@ func reconcileL3(bridge config.OvsBridge, live *LiveBridge, exists bool, declare
 		for _, port := range live.internalPorts() {
 			if !declaredPorts[port] {
 				warnings = append(warnings, fmt.Sprintf(
-					"internal port %q on bridge %q is not declared; left in place (lxm never deletes undeclared OVS ports)",
+					"internal port %q on bridge %q is not declared; left in place (lxm never deletes undeclared OVS ports — delete it manually or pass --quiet-warnings)",
 					port, bridge.Name))
 			}
 		}
@@ -714,7 +714,7 @@ func reconcileMirrors(bridge config.OvsBridge, live *LiveBridge, exists bool, de
 		for _, name := range names {
 			if !declaredMirrors[name] {
 				warnings = append(warnings, fmt.Sprintf(
-					"mirror %q on bridge %q is not declared; left in place (lxm never deletes undeclared mirrors)",
+					"mirror %q on bridge %q is not declared; left in place (lxm never deletes undeclared mirrors — delete it manually or pass --quiet-warnings)",
 					name, bridge.Name))
 			}
 		}
@@ -788,7 +788,7 @@ func reconcileQoS(bridge config.OvsBridge, live *LiveBridge, exists bool, declar
 		for _, port := range live.Ports {
 			if _, ok := live.QoS[port]; ok && !declaredQoS[port] {
 				warnings = append(warnings, fmt.Sprintf(
-					"port %q on bridge %q has ingress policing configured but is not declared; left in place",
+					"port %q on bridge %q has ingress policing configured but is not declared; left in place (clear it manually or pass --quiet-warnings)",
 					port, bridge.Name))
 			}
 		}
@@ -838,7 +838,7 @@ func reconcileNetFlow(bridge config.OvsBridge, live *LiveBridge, exists bool) *a
 			changed: false,
 			summary: "netflow no longer declared; left in place",
 			warnings: []string{fmt.Sprintf(
-				"bridge %q has a NetFlow configuration that is no longer declared; left in place (lxm never deletes undeclared telemetry)",
+				"bridge %q has a NetFlow configuration that is no longer declared; left in place (lxm never deletes undeclared telemetry — clear it manually or pass --quiet-warnings)",
 				bridge.Name)},
 		}
 	}
@@ -887,7 +887,7 @@ func reconcileSFlow(bridge config.OvsBridge, live *LiveBridge, exists bool) *act
 			changed: false,
 			summary: "sflow no longer declared; left in place",
 			warnings: []string{fmt.Sprintf(
-				"bridge %q has an sFlow configuration that is no longer declared; left in place (lxm never deletes undeclared telemetry)",
+				"bridge %q has an sFlow configuration that is no longer declared; left in place (lxm never deletes undeclared telemetry — clear it manually or pass --quiet-warnings)",
 				bridge.Name)},
 		}
 	}

@@ -27,6 +27,12 @@ type NetworkStep struct {
 	NetPost   *provider.NetworkCreateRequest    `json:"network_post,omitempty"`
 	NetPut    *provider.NetworkUpdateRequest    `json:"network_put,omitempty"`
 
+	// Member is the segment's home cluster member when the vswitch declares
+	// `member:` (issue #45). It is informational on the provider step (the
+	// network remains cluster-wide by daemon contract); the derived override
+	// routes are separate route_steps.
+	Member string `json:"member,omitempty"`
+
 	// Cluster staging surface (issue #23). On a clustered provider a bridge
 	// network is created in two phases: a pending stage on every member
 	// (member-specific config only), then one targetless commit carrying the
@@ -202,6 +208,7 @@ func (r *defaultReconciler) ComputeNetworks(f *network.Fleet, live *NetworkLiveS
 					Kind:    "delete_vswitch",
 					Name:    vs.Name,
 					Changed: true,
+					Member:  vs.Member,
 					Diff: []FieldDiff{
 						{Field: "status", Old: "present", New: "absent"},
 					},
@@ -217,6 +224,7 @@ func (r *defaultReconciler) ComputeNetworks(f *network.Fleet, live *NetworkLiveS
 				Kind:    "create_vswitch",
 				Name:    vs.Name,
 				Changed: true,
+				Member:  vs.Member,
 				NetPost: post,
 			}
 			// Cluster staging surface (issue #23, NETWORK-SPEC §8.6): on a
@@ -255,6 +263,7 @@ func (r *defaultReconciler) ComputeNetworks(f *network.Fleet, live *NetworkLiveS
 				Kind:    "update_vswitch",
 				Name:    vs.Name,
 				Changed: true,
+				Member:  vs.Member,
 				NetPut:  put,
 				Diff:    diff,
 			})
@@ -290,20 +299,28 @@ func (r *defaultReconciler) ComputeNetworks(f *network.Fleet, live *NetworkLiveS
 	}
 
 	// 3. Unmanage warning: lxm-managed networks/ACLs no longer declared.
-	for name, liveNet := range live.Networks {
+	// Names are sorted so repeated runs produce byte-identical stderr and JSON
+	// (map iteration order was nondeterministic, issue #47 D4/N7).
+	for _, name := range slices.Sorted(maps.Keys(live.Networks)) {
+		liveNet := live.Networks[name]
 		if liveNet.Config["user.lxm.managed"] != "true" {
 			continue
 		}
 		if _, desired := f.ByName[name]; !desired {
-			np.Warnings = append(np.Warnings, fmt.Sprintf("vswitch %q no longer declared; left unmanaged (lxm never deletes networks)", name))
+			np.Warnings = append(np.Warnings, fmt.Sprintf(
+				"vswitch %q no longer declared; left unmanaged (lxm never deletes networks — re-declare it to manage it again, delete it manually, or pass --quiet-warnings)",
+				name))
 		}
 	}
-	for aclName, liveACL := range live.ACLs {
+	for _, aclName := range slices.Sorted(maps.Keys(live.ACLs)) {
+		liveACL := live.ACLs[aclName]
 		if liveACL.Config["user.lxm.managed"] != "true" {
 			continue
 		}
 		if _, desired := aclByName[aclName]; !desired {
-			np.Warnings = append(np.Warnings, fmt.Sprintf("network ACL %q no longer declared; left unmanaged (lxm never deletes ACLs)", aclName))
+			np.Warnings = append(np.Warnings, fmt.Sprintf(
+				"network ACL %q no longer declared; left unmanaged (plan/apply never delete ACLs — run 'lxm vswitch gc' to delete it, re-declare the vswitch to re-adopt it, or pass --quiet-warnings)",
+				aclName))
 		}
 	}
 

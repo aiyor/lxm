@@ -44,6 +44,10 @@ type cmdOptions struct {
 	// LXM_AUTO_APPROVE=1; destructive plans are confirmed interactively when
 	// stdin is a terminal and this is false.
 	autoApprove bool
+
+	// quietWarnings suppresses text-mode `Warning:` lines (issue #47 D4). The
+	// JSON warnings array and exit codes are unaffected.
+	quietWarnings bool
 }
 
 type serviceGetter func() (provider.Driver, error)
@@ -85,6 +89,9 @@ func newRootCmd(ctx context.Context, stdout, stderr io.Writer, getSvc serviceGet
 			if opts.force {
 				logger.Info("Force mode enabled. Will re-run recipes even if hashes match.")
 			}
+			if opts.quietWarnings {
+				logger.Debug("Quiet warnings mode enabled; text warning lines are suppressed.")
+			}
 			if opts.includeHidden {
 				logger.Info("Including hidden (_-prefixed) config files.")
 			}
@@ -114,16 +121,17 @@ func newRootCmd(ctx context.Context, stdout, stderr io.Writer, getSvc serviceGet
 	pf.BoolVar(&opts.dryRun, "dry-run", false, "Show what would change without applying")
 	pf.BoolVar(&opts.debug, "debug", false, "Show verbose output")
 	pf.BoolVar(&opts.wait, "wait", false, "Wait for cloud-init to finish")
-	pf.BoolVar(&opts.force, "force", false, "Re-run recipes even if hashes match")
+	pf.BoolVar(&opts.force, "force", false, "Re-run recipes even if hashes match, and allow destructive recreate/rebuild gates")
 	pf.BoolVar(&opts.includeHidden, "include-hidden", false, "Include _-prefixed base config files")
+	pf.BoolVar(&opts.quietWarnings, "quiet-warnings", false, "Suppress warning lines in text output (warnings stay in --format json)")
 	pf.StringVar(&opts.format, "format", "text", "Output format (text, json)")
-	pf.StringSliceVarP(&opts.groupFilters, "group", "g", nil, "Filter to containers matching ANY tag (OR)")
-	pf.StringSliceVar(&opts.excludeFilters, "exclude-group", nil, "Exclude containers matching ANY tag (OR)")
+	pf.StringSliceVarP(&opts.groupFilters, "group", "g", nil, "Filter to instances matching ANY tag (OR)")
+	pf.StringSliceVar(&opts.excludeFilters, "exclude-group", nil, "Exclude instances matching ANY tag (OR)")
 
-	pf.StringVar(&opts.provider, "provider", "", "Target provider type (incus, lxd, auto)")
-	pf.StringVar(&opts.remote, "remote", "", "Target remote name from remotes.yaml")
-	pf.StringVar(&opts.target, "target", "", "Cluster member target node")
-	pf.StringVar(&opts.project, "project", "", "Target project name")
+	pf.StringVar(&opts.provider, "provider", "", "Provider type for this invocation (incus, lxd, auto); overrides every manifest")
+	pf.StringVar(&opts.remote, "remote", "", "Remote for this invocation, from remotes.yaml; overrides every manifest")
+	pf.StringVar(&opts.target, "target", "", "Cluster member node for this invocation; overrides every manifest's target:")
+	pf.StringVar(&opts.project, "project", "", "Project for this invocation; overrides every manifest")
 
 	registerCommands(rootCmd, opts, ctx, stdout, stderr, getSvc, logger)
 

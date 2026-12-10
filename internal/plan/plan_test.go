@@ -10,6 +10,18 @@ import (
 	"github.com/aiyor/lxm/internal/plan"
 )
 
+// writeRecipeFixture creates a runnable recipe script in a fresh temp dir and
+// returns the dir plus the manifest-relative script path. Plan reads declared
+// recipe files at plan time (issue #48 R1), so every recipe fixture must exist.
+func writeRecipeFixture(t *testing.T, name string) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("writing recipe fixture %s: %v", name, err)
+	}
+	return dir, name
+}
+
 func TestReconciler_NilManifest_Error(t *testing.T) {
 	r := plan.NewReconciler()
 	_, err := r.Compute(nil, nil, nil, nil, config.BuiltinImageRemotes(), false)
@@ -20,13 +32,15 @@ func TestReconciler_NilManifest_Error(t *testing.T) {
 
 func TestReconciler_Compute_Create(t *testing.T) {
 	rec := plan.NewReconciler()
+	baseDir, script := writeRecipeFixture(t, "setup.sh")
 
 	conf := &config.Config{
-		Name:  "box1",
-		Image: "ubuntu:24.04",
-		User:  "ubuntu",
+		Name:          "box1",
+		Image:         "ubuntu:24.04",
+		User:          "ubuntu",
+		ConfigBaseDir: baseDir,
 		Recipes: []config.RecipeGroup{
-			{RunAs: "root", Scripts: []string{"setup.sh"}},
+			{RunAs: "root", Scripts: []string{script}},
 		},
 	}
 
@@ -86,12 +100,14 @@ func TestReconciler_Compute_AbsentStatus(t *testing.T) {
 
 func TestReconciler_Compute_Update_UserGroupsMountsNetworks(t *testing.T) {
 	rec := plan.NewReconciler()
+	baseDir, script := writeRecipeFixture(t, "app.sh")
 
 	conf := &config.Config{
-		Name:   "box1",
-		Image:  "ubuntu:24.04",
-		User:   "devuser",
-		Groups: []string{"dev", "staging"},
+		Name:          "box1",
+		Image:         "ubuntu:24.04",
+		User:          "devuser",
+		ConfigBaseDir: baseDir,
+		Groups:        []string{"dev", "staging"},
 		Mounts: []config.Mount{
 			{Source: "/tmp/data", Path: "/mnt/data"},
 		},
@@ -99,7 +115,7 @@ func TestReconciler_Compute_Update_UserGroupsMountsNetworks(t *testing.T) {
 			{Name: "eth0", IPv4: "10.0.0.10", Parent: "lxdbr0"},
 		},
 		Recipes: []config.RecipeGroup{
-			{Scripts: []string{"app.sh"}},
+			{Scripts: []string{script}},
 		},
 	}
 
@@ -311,13 +327,15 @@ func TestReconciler_Compute_NetworkConfig_EmittedAndDiffed(t *testing.T) {
 
 func TestReconciler_Compute_Recreate_ImageChange(t *testing.T) {
 	rec := plan.NewReconciler()
+	baseDir, script := writeRecipeFixture(t, "setup.sh")
 
 	conf := &config.Config{
-		Name:  "box1",
-		Image: "ubuntu:24.04",
-		User:  "ubuntu",
+		Name:          "box1",
+		Image:         "ubuntu:24.04",
+		User:          "ubuntu",
+		ConfigBaseDir: baseDir,
 		Recipes: []config.RecipeGroup{
-			{RunAs: "root", Scripts: []string{"setup.sh"}},
+			{RunAs: "root", Scripts: []string{script}},
 		},
 	}
 
@@ -734,6 +752,9 @@ func TestReconciler_Compute_RecipeYAML(t *testing.T) {
 	tmpDir := t.TempDir()
 	recipeFile := filepath.Join(tmpDir, "test_recipe.yaml")
 	_ = os.WriteFile(recipeFile, []byte("schema: lxm/recipe/v1\nname: custom-recipe\nrun_as: appuser\nscripts: [setup.sh]\n"), 0644)
+	if err := os.WriteFile(filepath.Join(tmpDir, "setup.sh"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("writing script: %v", err)
+	}
 
 	rec := plan.NewReconciler()
 	conf := &config.Config{
@@ -952,6 +973,9 @@ func TestReconciler_NilManifestAndRebuildExtension(t *testing.T) {
 	dir := t.TempDir()
 	recipeMetaFile := filepath.Join(dir, "setup.yaml")
 	_ = os.WriteFile(recipeMetaFile, []byte("schema: lxm/recipe/v1\nname: setup-tool\nrun_as: ubuntu\nscripts:\n  - setup.sh\n"), 0644)
+	if err := os.WriteFile(filepath.Join(dir, "setup.sh"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("writing script: %v", err)
+	}
 	confYAMLRecipe := &config.Config{
 		Name:          "box1",
 		Image:         "ubuntu:24.04",

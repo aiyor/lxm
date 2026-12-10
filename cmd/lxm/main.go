@@ -29,6 +29,7 @@ var logLevelVar = new(slog.LevelVar)
 
 var (
 	lastComputedPlan   *plan.Plan
+	lastPlanDetails    *plan.SummaryDetails
 	lastApplyReport    *apply.ApplyReport
 	lastCommandResults []output.ResultItem
 	lastImageResults   []output.ImageInfo
@@ -63,6 +64,7 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: logLevelVar}))
 
 	lastComputedPlan = nil
+	lastPlanDetails = nil
 	lastApplyReport = nil
 	lastCommandResults = nil
 	lastImageResults = nil
@@ -174,6 +176,13 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 				},
 				Steps: lastComputedPlan.Steps,
 			}
+			// summary_details is additive: emit it only when the plan has a
+			// network or raw-OVS plane or recipe work to report, so
+			// network-free recipe-free fleets keep their byte-identical
+			// envelope (issue #47 D2, issue #48 R1).
+			if lastPlanDetails != nil && (lastPlanDetails.Network != nil || lastPlanDetails.OVS != nil || lastPlanDetails.Routes != nil || lastPlanDetails.RecipesToRun > 0) {
+				env.Plan.SummaryDetails = lastPlanDetails
+			}
 			// Optional collections are only emitted when non-empty, so a
 			// no-network / no-OVS / no-check command produces a minimal
 			// envelope instead of explicit nulls.
@@ -183,6 +192,9 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 			if len(lastComputedPlan.OVSSteps) > 0 {
 				env.Plan.OVSSteps = lastComputedPlan.OVSSteps
 			}
+			if len(lastComputedPlan.RouteSteps) > 0 {
+				env.Plan.RouteSteps = lastComputedPlan.RouteSteps
+			}
 			if len(lastComputedPlan.Checks) > 0 {
 				env.Plan.Checks = lastComputedPlan.Checks
 			}
@@ -191,11 +203,13 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 		if lastApplyReport != nil {
 			for _, r := range lastApplyReport.Results {
 				env.Results = append(env.Results, output.ResultItem{
-					Container:  r.Container,
-					Action:     r.Action,
-					Changed:    r.Changed,
-					OK:         r.OK,
-					DurationMS: r.DurationMS,
+					Container:      r.Container,
+					Action:         r.Action,
+					Changed:        r.Changed,
+					OK:             r.OK,
+					DurationMS:     r.DurationMS,
+					RecipesRun:     r.RecipesRun,
+					RecipesSkipped: r.RecipesSkipped,
 				})
 			}
 			for _, n := range lastApplyReport.NetworkResults {
@@ -206,6 +220,17 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 					OK:         n.OK,
 					DurationMS: n.DurationMS,
 					Error:      n.Error,
+				})
+			}
+			for _, r := range lastApplyReport.RouteResults {
+				env.RouteResults = append(env.RouteResults, output.RouteResult{
+					Kind:        r.Kind,
+					Member:      r.Member,
+					Destination: r.Destination,
+					Changed:     r.Changed,
+					OK:          r.OK,
+					DurationMS:  r.DurationMS,
+					Error:       r.Error,
 				})
 			}
 		}

@@ -102,6 +102,8 @@ mkdir -p /tmp/projects
 ```text
 $ lxm plan dev-station.yaml
 Plan: 1 to create, 0 to update, 0 to recreate, 0 to delete, 0 noop across 1 manifest(s)
+Recipes: 1 to run, 0 unchanged
+  run_recipe setup on dev-station (create)
 $ echo $?
 0
 ```
@@ -114,7 +116,7 @@ One container needs to be created, nothing else. This is your safety net: you al
 
 ```text
 $ lxm apply dev-station.yaml
-Applied 1 step(s) across 1 container(s)
+Applied 1 change(s) across 1 instance(s); 0 unchanged; 1 recipe(s) run
 $ echo $?
 0
 ```
@@ -125,8 +127,8 @@ Behind that one line, lxm ran `recipes/setup.sh` — `apt-get install jq ripgrep
 
 ```text
 $ lxm list --name dev-station
-NAME         STATUS   MANAGED  GROUPS  IMAGE   IP
-dev-station  Running  true     dev     ubuntu  10.171.13.200
+NAME         TYPE       STATUS   MANAGED  GROUPS  IMAGE   IP             PORTS  SOCKETS
+dev-station  container  Running  true     dev     ubuntu  10.171.13.200  -      -
 $ echo $?
 0
 ```
@@ -137,7 +139,8 @@ $ echo $?
 
 ```text
 $ lxm status dev-station
-Container:     dev-station
+Instance:      dev-station
+Type:          container
 Status:        Running (Code 103)
 Architecture:  x86_64
 IP Address:    10.171.13.200
@@ -145,7 +148,7 @@ Managed:       true
 Groups:        dev
 
 Recipe Hash Trail:
-  - recipes_setup_sh: 368e264c14778e1e638bd15140c946f30d69896de514b0f7b9894aaab261aa9a
+  - recipes_setup_sh: v2:0a7055ef8992a18cee7028f51e5655812fac5dc5ff992c6f0751750680358149
 ```
 
 The `recipes_setup_sh` hash is the record that the recipe already ran. Change the script and the hash changes; the recipe runs again. Keep it the same and a re-`apply` is a no-op. That is [idempotency](../getting-started/concepts.md) in action.

@@ -25,6 +25,18 @@ var recipeSchemaBytes []byte
 
 var posixEnvRegex = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
+// DigestV2Prefix distinguishes the current recipe digest schema from the
+// legacy (unprefixed 64-hex) digest. The v2 digest covers the *effective*
+// run-as (metadata run_as -> group run_as -> manifest user fallback), so a
+// run-as change invalidates a recipe the same way a content change does.
+const DigestV2Prefix = "v2:"
+
+// OrderStateKey is the per-instance config key that records the ordered list
+// of declared recipe hash keys (comma-joined). A missing key means "unknown
+// baseline" for instances provisioned before order tracking existed: it never
+// causes drift or a re-run, it is only back-filled on the next state write.
+const OrderStateKey = "user.lxm.recipe.order"
+
 // RecipeMetadata describes an optional recipe specification file (lxm/recipe/v1).
 type RecipeMetadata struct {
 	Schema   string            `yaml:"schema,omitempty" json:"schema,omitempty"`
@@ -99,6 +111,53 @@ func PathQualifiedHashKey(scriptPath string, recipeName string) string {
 	clean = strings.ReplaceAll(clean, ".", "_")
 	clean = strings.ReplaceAll(clean, "-", "_")
 	return "user.lxm.recipe." + clean + ".hash"
+}
+
+// HashKeyID extracts the identity part of a recipe hash key. It reports false
+// for keys outside the lxm-owned recipe hash namespace.
+func HashKeyID(key string) (string, bool) {
+	const prefix = "user.lxm.recipe."
+	const suffix = ".hash"
+	if !strings.HasPrefix(key, prefix) || !strings.HasSuffix(key, suffix) {
+		return "", false
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(key, prefix), suffix)
+	if id == "" {
+		return "", false
+	}
+	return id, true
+}
+
+// EffectiveRunAs resolves the user a recipe actually executes as: the
+// metadata run_as wins, then the caller-provided fallback (the recipe group's
+// run_as, then the manifest user). The resolved value is part of the v2
+// digest, so changing it invalidates the recipe.
+func EffectiveRunAs(rMeta *RecipeMetadata, fallback string) string {
+	runAs := ""
+	if rMeta != nil {
+		runAs = rMeta.GetRunAs()
+	}
+	if runAs == "root" || runAs == "" {
+		if fallback != "" {
+			return fallback
+		}
+		return "root"
+	}
+	return runAs
+}
+
+// IsLegacyDigest reports whether digest is a pre-v2 recipe digest (bare
+// lowercase 64-hex SHA-256).
+func IsLegacyDigest(digest string) bool {
+	if len(digest) != sha256.Size*2 {
+		return false
+	}
+	for _, r := range digest {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // LoadRecipe loads a recipe from a script file or a metadata YAML manifest.
@@ -215,12 +274,69 @@ func ComputeRecipeHash(rMeta *RecipeMetadata, baseDir string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// ExecuteRecipeScript runs a script inside a container with POSIX env map and retry policy.
+// ComputeRecipeHashV2 computes the current recipe digest. It covers the same
+// resolved content as ComputeRecipeHash (script bytes and their order within a
+// metadata recipe, sudo, snapshot, retries, env) plus the effective run-as
+// passed by the caller. The result is prefixed with DigestV2Prefix so legacy
+// digests remain distinguishable during migration.
+//
+// Order across the `recipes:` list is deliberately NOT part of this digest;
+// it is tracked separately in OrderStateKey so a reorder does not require a
+// per-recipe content-digest migration.
+func ComputeRecipeHashV2(rMeta *RecipeMetadata, baseDir string, effectiveRunAs string) (string, error) {
+	if rMeta == nil {
+		return "", fmt.Errorf("recipe metadata cannot be nil")
+	}
+	scripts := rMeta.Scripts
+	if len(scripts) == 0 {
+		scripts = []string{rMeta.Path}
+	}
+
+	h := sha256.New()
+	h.Write([]byte("lxm-recipe-v2\n"))
+	for _, s := range scripts {
+		target := s
+		if baseDir != "" && !filepath.IsAbs(target) {
+			target = filepath.Join(baseDir, s)
+		}
+		target = filepath.Clean(target)
+		data, err := os.ReadFile(target)
+		if err != nil {
+			return "", fmt.Errorf("reading script file %q: %w", target, err)
+		}
+		fmt.Fprintf(h, "script:%s\n", s)
+		h.Write(data)
+		h.Write([]byte{0})
+	}
+
+	if effectiveRunAs == "" {
+		effectiveRunAs = "root"
+	}
+	fmt.Fprintf(h, "run_as:%s\n", effectiveRunAs)
+	fmt.Fprintf(h, "sudo:%t\n", rMeta.Sudo)
+	fmt.Fprintf(h, "snapshot:%t\n", rMeta.IsSnapshotEnabled())
+	fmt.Fprintf(h, "retries:%d\n", rMeta.Retries)
+
+	if len(rMeta.Env) > 0 {
+		keys := make([]string, 0, len(rMeta.Env))
+		for k := range rMeta.Env {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			fmt.Fprintf(h, "env:%s=%s\n", k, rMeta.Env[k])
+		}
+	}
+
+	return DigestV2Prefix + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ExecuteRecipeScript runs a script inside an instance (container or VM) with POSIX env map and retry policy.
 func ExecuteRecipeScript(svc provider.InstanceService, containerName string, scriptPath string, baseDir string, runAs string, env map[string]string, retries int) (provider.ExecResult, string, error) {
 	return ExecuteRecipeScriptContext(context.Background(), svc, containerName, scriptPath, baseDir, runAs, env, retries)
 }
 
-// ExecuteRecipeScriptContext runs a script inside a container with POSIX env map, retry policy, and context cancellation.
+// ExecuteRecipeScriptContext runs a script inside an instance (container or VM) with POSIX env map, retry policy, and context cancellation.
 func ExecuteRecipeScriptContext(ctx context.Context, svc provider.InstanceService, containerName string, scriptPath string, baseDir string, runAs string, env map[string]string, retries int) (provider.ExecResult, string, error) {
 	if err := ValidateEnvKeys(env); err != nil {
 		return provider.ExecResult{ExitCode: 3}, "", err
@@ -245,7 +361,7 @@ func ExecuteRecipeScriptContext(ctx context.Context, svc provider.InstanceServic
 	uid, err := svc.ResolveUID(ctx, containerName, runAs)
 	if err != nil {
 		if runAs != "root" && runAs != "" {
-			return provider.ExecResult{ExitCode: 6}, "", fmt.Errorf("failed to resolve UID for user %q in container %q: %w", runAs, containerName, err)
+			return provider.ExecResult{ExitCode: 6}, "", fmt.Errorf("failed to resolve UID for user %q in instance %q: %w", runAs, containerName, err)
 		}
 		uid = 0
 	}

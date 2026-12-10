@@ -35,11 +35,12 @@ $ lxm plan docs/examples/absent-demo.yaml --format json
         "action": "noop",
         "changed": false,
         "wait_policy": {
+          "Agent": "",
           "CloudInit": "10m",
           "Network": "60s",
+          "Exec": "",
           "Poll": "5s",
-          "Required": true,
-          "Presence": {}
+          "Required": true
         },
         "config_base_dir": "/mnt/devel/tools/lxm/docs/examples"
       }
@@ -75,8 +76,21 @@ Branching on `5` is the standard "no-op" signal for pipelines: an empty selector
 Because the envelope shape never changes, `jq` recipes are stable across commands:
 
 ```bash
-# gate on "nothing to create"
-jq -e '.plan.summary.create == 0' plan.json > /dev/null || echo "containers will be created"
+# gate on "nothing to create" (create also counts network/OVS creates)
+jq -e '.plan.summary.create == 0' plan.json > /dev/null || echo "resources will be created"
+
+# gate on any executable change across planes (network, raw-OVS and host-route steps are folded
+# into the summary — do not look only at the instance counters)
+jq -e '([.plan.summary[]] | add) - .plan.summary.noop == 0' plan.json > /dev/null \
+  || echo "changes will be applied"
+
+# recipe drift is reported separately: recipe-only changes leave the instance action noop
+jq -e '.plan.summary_details.recipes_to_run // 0 > 0' plan.json > /dev/null \
+  && echo "recipes would run: $(jq -r '.plan.summary_details.recipes_to_run' plan.json)"
+
+# host-route drift: any changed route step? (observations are changed:false and never count)
+jq -e '[.plan.route_steps[]? | select(.changed)] | length == 0' plan.json > /dev/null \
+  || echo "route changes pending"
 
 # print the first error message
 jq -r '.errors[0].message' plan.json
@@ -101,6 +115,25 @@ jq -e '.plan.summary.delete == 0 and .plan.summary.recreate == 0' plan.json > /d
 lxm apply config/ --yes
 ```
 
+After an apply, the headline and envelope carry the recipe/network work, and a route fleet appends
+`; N host-route step(s)`:
+
+```text
+Applied 1 change(s) across 1 instance(s); 0 unchanged; 2 network step(s); 1 recipe(s) run
+Applied 1 change(s) across 1 instance(s); 1 unchanged; 1 host-route step(s)
+```
+
+```bash
+# fail the job if a network step failed
+lxm apply config/ --yes --format json | jq -e '[.network_results[] | select(.ok != true)] | length == 0'
+
+# fail the job if a host-route step failed (ok=false includes a failed post-apply FIB verification)
+jq -e '[.route_results[]? | select(.ok != true)] | length == 0' result.json
+
+# list what recipes actually ran
+jq -r '.results[] | select((.recipes_run // []) | length > 0) | "\(.container): \(.recipes_run | join(", "))"'
+```
+
 `apply` also honors the global `--dry-run` flag, which computes the plan and prints the summary without mutating anything — useful as a pipeline smoke test:
 
 ```bash
@@ -112,6 +145,10 @@ lxm apply config/ --dry-run
 `apply` asks for confirmation on stderr before executing a plan that deletes or recreates objects:
 
 `Plan will delete 2 object(s) and recreate 1 object(s). Apply this plan? [y/N]: `
+
+The prompt lists each destructive kind it found, and host-route `delete_route` steps count as
+destructive too (for example `Plan will delete 1 object(s) and delete 2 host route(s). Apply this
+plan? [y/N]: `).
 
 Only `y`/`yes` (case-insensitive) proceeds; anything else — including just Enter or EOF — cancels with exit `1` and no object is changed.
 
