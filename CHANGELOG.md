@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.10.0](https://github.com/aiyor/lxm/compare/v1.9.2...v1.10.0) (2026-12-10)
+
+
+### Features
+
+* resolve issues [#45](https://github.com/aiyor/lxm/issues/45)–[#48](https://github.com/aiyor/lxm/issues/48) (host routes, member-homed segments, output correctness, recipe drift) ([#49](https://github.com/aiyor/lxm/issues/49)) ([7083e09](https://github.com/aiyor/lxm/commit/7083e093d0f4c4ab443052d195f4e81b60f4d2be))
+
 ## [1.9.2](https://github.com/aiyor/lxm/compare/v1.9.1...v1.9.2) (2026-12-06)
 
 
