@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.11.0](https://github.com/aiyor/lxm/compare/v1.10.0...v1.11.0) (2026-12-15)
+
+
+### Bug Fixes
+
+* placement-aware mount validation and structured instance addresses ([#53](https://github.com/aiyor/lxm/issues/53), [#54](https://github.com/aiyor/lxm/issues/54)) ([#55](https://github.com/aiyor/lxm/issues/55)) ([5b0f244](https://github.com/aiyor/lxm/commit/5b0f244a88c44177e9a122e8d36a32c6957ece76))
+
+
+### Documentation
+
+* **releasing:** note how to correct an under-reported merge title ([474a375](https://github.com/aiyor/lxm/commit/474a37533a87e52c98014eb79df727e2ef08e16c))
+
 ## [1.10.0](https://github.com/aiyor/lxm/compare/v1.9.2...v1.10.0) (2026-12-10)
 
 
