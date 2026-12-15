@@ -23,6 +23,7 @@ import (
 	"github.com/aiyor/lxm/internal/plan"
 	"github.com/aiyor/lxm/internal/ports"
 	"github.com/aiyor/lxm/internal/provider"
+	"github.com/aiyor/lxm/internal/provider/common"
 	"github.com/aiyor/lxm/internal/provider/remote"
 	"github.com/aiyor/lxm/internal/recipe"
 	"github.com/aiyor/lxm/internal/sockets"
@@ -132,6 +133,15 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 				return &exitError{code: 4, err: err}
 			}
 
+			// Mount sources live on the member that runs the instance, not
+			// necessarily on this machine (issue #53). Validate locally only
+			// when placement is provably local; otherwise warn and let the
+			// provider enforce it.
+			mountWarnings, mountErr := validateFleetMountSources(selectedConfigs, resolveMountPlacement(ctx, svc, opts, selectedConfigs))
+			if mountErr != nil {
+				return mountErr
+			}
+
 			if err := checkDiskExtensions(svc, selectedConfigs); err != nil {
 				return err
 			}
@@ -162,8 +172,9 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 			hasRebuild := svc.HasExtension("instances_rebuild")
 
 			combinedPlan := &plan.Plan{
-				Schema: "lxm/plan/v1",
-				Steps:  []plan.Step{},
+				Schema:   "lxm/plan/v1",
+				Steps:    []plan.Step{},
+				Warnings: append([]string(nil), mountWarnings...),
 			}
 
 			for _, conf := range selectedConfigs {
@@ -424,11 +435,20 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 				hasRebuild = svc.HasExtension("instances_rebuild")
 			}
 
+			// Mount sources are member-relative (issue #53): validate locally
+			// only when placement is provably this machine, otherwise warn and
+			// leave enforcement to the provider.
+			mountWarnings, mountErr := validateFleetMountSources(selectedConfigs, resolveMountPlacement(ctx, svc, opts, selectedConfigs))
+			if mountErr != nil {
+				return mountErr
+			}
+
 			provType := resolveProviderType(opts, svc, loaded)
 			reconciler := plan.NewReconcilerWithProvider(provType)
 			combinedPlan := &plan.Plan{
-				Schema: "lxm/plan/v1",
-				Steps:  []plan.Step{},
+				Schema:   "lxm/plan/v1",
+				Steps:    []plan.Step{},
+				Warnings: append([]string(nil), mountWarnings...),
 			}
 
 			imageRemotes, err := config.EffectiveImageRemotesForProvider(provType, loaded)
@@ -606,6 +626,14 @@ func newDiffCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 				hasRebuild = svc.HasExtension("instances_rebuild")
 			}
 
+			// Mount sources are member-relative (issue #53): validate locally
+			// only when placement is provably this machine, otherwise warn and
+			// leave enforcement to the provider.
+			mountWarnings, mountErr := validateFleetMountSources([]*config.Config{conf}, resolveMountPlacement(ctx, svc, opts, []*config.Config{conf}))
+			if mountErr != nil {
+				return mountErr
+			}
+
 			provType := resolveProviderType(opts, svc, []*config.Config{conf})
 			reconciler := plan.NewReconcilerWithProvider(provType)
 			imageRemotes, err := config.EffectiveImageRemotesForProvider(provType, []*config.Config{conf})
@@ -617,6 +645,7 @@ func newDiffCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 			if err != nil {
 				return planComputeError(err)
 			}
+			p.Warnings = append(p.Warnings, mountWarnings...)
 			lastComputedPlan = p
 
 			if opts.format == "text" {
@@ -631,6 +660,7 @@ func newDiffCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 					// the instance action is noop (issue #48 R1).
 					printRecipeSection(stdout, p.Steps)
 				}
+				printWarnings(stderr, mountWarnings, opts.quietWarnings)
 			}
 
 			return nil
@@ -688,6 +718,7 @@ func newListCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 					OK:               true,
 					PublishedPorts:   inst.PublishedPorts,
 					PublishedSockets: inst.PublishedSockets,
+					Addresses:        inst.Addresses,
 				})
 			}
 
@@ -742,6 +773,19 @@ func newStatusCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 			}
 			publishedPorts := ports.Published(devices)
 			publishedSockets := sockets.Published(devices)
+			addresses, addressErr := svc.GetInstanceAddresses(ctx, name)
+			if addressErr != nil {
+				// Addresses are an enrichment of the status output: a state
+				// read failure must not hide the rest (recipes, snapshots,
+				// ports). Report it as a warning, like other advisory status
+				// detail.
+				warning := fmt.Sprintf("could not read instance addresses on %q: %v", name, addressErr)
+				lastComputedPlan = &plan.Plan{Schema: "lxm/plan/v1", Warnings: []string{warning}}
+				if opts.format == "text" {
+					printWarnings(stderr, []string{warning}, opts.quietWarnings)
+				}
+				addresses = nil
+			}
 
 			lastCommandResults = []output.ResultItem{
 				{
@@ -751,10 +795,11 @@ func newStatusCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 					OK:               true,
 					PublishedPorts:   publishedPorts,
 					PublishedSockets: publishedSockets,
+					Addresses:        addresses,
 				},
 			}
 
-			ip, _ := svc.GetIP(ctx, name)
+			ip := common.PrimaryIPv4(addresses)
 			recipeHashes := make(map[string]string)
 			for k, v := range inst.Config {
 				if rName, ok := strings.CutPrefix(k, "user.lxm.recipe."); ok {

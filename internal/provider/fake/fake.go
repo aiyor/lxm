@@ -60,6 +60,7 @@ type FakeDriver struct {
 
 	// Custom hook overrides
 	GetInstanceFunc             func(name string) (*provider.Instance, string, error)
+	GetInstanceAddressesFunc    func(name string) ([]provider.InstanceAddress, error)
 	CreateInstanceFunc          func(req provider.InstanceCreateRequest) error
 	UpdateInstanceFunc          func(name string, req provider.InstanceUpdateRequest, etag string) error
 	DeleteInstanceFunc          func(name string) error
@@ -969,6 +970,29 @@ func (f *FakeDriver) GetIP(ctx context.Context, name string) (string, error) {
 		return ip, nil
 	}
 	return "10.200.0.50", nil
+}
+
+// GetInstanceAddresses returns the fake instance's enriched network state as a
+// deterministic address list (issue #54).
+func (f *FakeDriver) GetInstanceAddresses(ctx context.Context, name string) ([]provider.InstanceAddress, error) {
+	f.mu.Lock()
+	if f.GetInstanceAddressesFunc != nil {
+		fn := f.GetInstanceAddressesFunc
+		f.mu.Unlock()
+		return fn(name)
+	}
+	defer f.mu.Unlock()
+
+	inst, ok := f.Instances[name]
+	if !ok {
+		return nil, fmt.Errorf("instance %q not found", name)
+	}
+	copyInst := *inst
+	f.enrichInstanceLocked(&copyInst)
+	if copyInst.State == nil {
+		return nil, nil
+	}
+	return common.ExtractAddresses(copyInst.State.Network), nil
 }
 
 func (f *FakeDriver) ClassifyError(err error, intent string) (int, bool) {

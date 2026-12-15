@@ -808,6 +808,20 @@ func (d *Driver) GetIP(ctx context.Context, name string) (string, error) {
 	return "", fmt.Errorf("no state available for %q", name)
 }
 
+// GetInstanceAddresses returns the instance's current network addresses with
+// interface, family, prefix length and scope (issue #54).
+func (d *Driver) GetInstanceAddresses(ctx context.Context, name string) ([]provider.InstanceAddress, error) {
+	state, _, err := d.client.GetInstanceState(name)
+	if err != nil {
+		return nil, err
+	}
+	pState := toProviderInstanceState(state)
+	if pState == nil {
+		return nil, fmt.Errorf("no state available for %q", name)
+	}
+	return common.ExtractAddresses(pState.Network), nil
+}
+
 // ============================================================================
 // Helpers & Mapping Functions
 // ============================================================================

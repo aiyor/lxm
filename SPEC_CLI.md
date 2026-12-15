@@ -179,6 +179,13 @@ Network: 4 step(s)
   create_vswitch ovnbr0
 ```
 
+**Mount-source validation (issue #53).** A mount source is relative to the member that runs the
+instance. `plan`/`apply` validate it locally only when placement is provably this machine (local
+untargeted daemon); for a remote provider endpoint, a cluster `target:`, or a scheduler-placed
+instance the source is not stat'ed here and an **unverified mount** warning naming the source and
+the placement reason joins the aggregate warning set. A local missing source stays `CONFIG_ERROR`
+(exit 3). `status: absent` instances skip the check; `lxm compile` validates structure only.
+
 **Text section order.** The plan body is deterministic: headline, `Recipes:`, `Network:`, inline raw
 OVS steps, inline `Host routes:`, then the aggregate `Warning:` block (stderr) and `Checks:`. Each
 section is omitted when its plane is empty. Inline step warnings are printed under their owning
@@ -289,6 +296,11 @@ lxm apply <file|dir> [--name N] [--rename-to NAME] [--prune] [--no-start] [--job
   * `--jobs`: Number of concurrent instance operations (default 5).
   * `--yes`/`-y`, `--auto-approve`: approve a destructive plan without the interactive gate.
 
+**Mount-source validation (issue #53).** Mount sources are member-relative. `apply` validates them
+locally only when placement is provably this machine; otherwise it prints an unverified-mount
+warning and lets the provider reject a missing path at create. A local missing source is
+`CONFIG_ERROR` (exit 3). See `SPEC_MANIFEST.md` §4.2.
+
 **Apply headline.** After the executor finishes (or predicts, in a dry run), `apply` prints exactly
 one summary line. It counts *instance step outcomes* — not plan steps, not manifests — so a plan
 that is partly noop reports both numbers:
@@ -374,7 +386,10 @@ lxm list [--name N] [--format json|text]
 * **Text output**: `NAME`, `TYPE`, `STATUS`, `MANAGED`, `GROUPS`, `IMAGE`, `IP`, `PORTS`,
   `SOCKETS`. `TYPE` is the live instance type (`container` / `virtual-machine`).
 * **JSON output**: every `results[]` item carries the additive `type` field alongside the stable
-  v1 `container` key (which keeps the instance name for compatibility).
+  v1 `container` key (which keeps the instance name for compatibility), and the additive
+  `addresses[]` array (`family`, `address`, `prefix?`, `interface?`, `scope?`; issue #54) when the
+  instance has a non-loopback address. The text `IP` column is the IPv4-only presentation of the
+  same data.
 * **Published ports**: text output gains a `PORTS` column (managed publishers only, e.g.
   `127.0.0.1:8080->127.0.0.1:80`; UDP is `udp:`-prefixed, NAT suffixed ` (nat)`; `-` when none).
   JSON `results[].published_ports[]` is an additive `lxm/result/v1` field.
@@ -394,7 +409,9 @@ lxm status <name> [flags]
   `Status:`, `Architecture:`, `IP Address:`, `Managed:`, `Groups:`. The `Recipe Hash Trail:` block
   lists the stored `user.lxm.recipe.*.hash` digests.
 * **JSON output**: `results[0]` carries the additive `type` field alongside the stable `container`
-  key.
+  key and the additive `addresses[]` array (issue #54) for every non-loopback address (IPv4 and
+  IPv6, with `prefix`/`interface`/`scope`). The `IP Address:` line is the primary IPv4 derived from
+  the same data; an address read failure is reported as a warning and leaves the array empty.
 * **Published ports**: text gains a `Published Ports:` block listing managed and foreign proxy
   devices (`<name>: <proto> <listen> -> <connect> (managed|foreign)`); JSON
   `results[].published_ports[]` is additive.

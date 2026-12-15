@@ -626,6 +626,20 @@ the transport manually with `ssh -o BatchMode=yes <target> true`, then run
 failed and lxm rolled the changes back best-effort; the step's `error` (and
 `route_results[].error` in JSON) names the surviving conflict and any rollback failure.
 
+### Mount source "does not exist on the placement host" (or an unverified-mount warning)
+
+**Symptoms.** `plan`/`apply` exits `3` with `mount N: source path "..." does not exist on the
+placement host`, or prints `mount source "..." ... was not validated` but continues.
+
+**Cause.** A mount source is a path on the member that runs the instance. lxm validates it locally
+only when placement is provably this machine (local untargeted daemon). For a remote endpoint, a
+cluster `target:`, or a scheduler-placed instance it cannot see the member's filesystem, so it warns
+and leaves the provider to enforce the path (issue #53). `status: absent` skips the check.
+
+**Fix.** Create the source directory on the member that runs the instance (or add the correct
+transport/target and re-run). For remote deployments use a member-absolute path rather than `~/...`,
+which is expanded against the machine running lxm.
+
 ### `hosts: "<member>" is declared local`, but lxm runs elsewhere (issue #51)
 
 **Symptoms.** `plan`/`apply` exits `3` with `hosts: "lab" is declared local, but this machine is

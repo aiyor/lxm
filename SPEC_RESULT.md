@@ -120,6 +120,9 @@ keep a byte-identical v1 envelope:
   for the instance name. `errors[].container` keeps the same convention.
 * `type` (`string`, additive): `"container"` or `"virtual-machine"`. Emitted by `lxm list` and
   `lxm status` from the live instance type (issue #47, D1); older consumers can ignore it.
+* `addresses` (`array`, additive, `omitempty`): structured network addresses emitted by `lxm list`
+  and `lxm status` (issue #54). See "Instance Address Additive Fields" below; older consumers can
+  ignore it.
 * `action` (`string`): the executed (or planned) step action.
 * `changed` (`bool`): real work happened. A **recipe-only run on an otherwise converged instance is
   `changed: true`** because execution occurred.
@@ -136,6 +139,35 @@ keep a byte-identical v1 envelope:
   failure did not execute. A dry run predicts the same counts as the real apply on the common paths;
   the one known divergence is a `recreate` power-state edge (an in-place rebuild keeps a running
   guest running, and `--no-start` does not stop it), where a dry run can over- or under-predict.
+
+### Instance Address Additive Fields (issue #54)
+
+`lxm list` and `lxm status` report the instance's current addresses as an additive array; text
+output derives its `IP` column / `IP Address:` line from the same data. The array is omitted when
+the instance has no state or no non-loopback address.
+
+* **`results[].addresses[]`** (`array`, `omitempty`) — one object per address:
+  `{family, address, prefix?, interface?, scope?}`.
+  * `family` (`string`): `"inet"` or `"inet6"` as reported by the daemon.
+  * `address` (`string`): the literal address (IPv4 or IPv6, no CIDR suffix).
+  * `prefix` (`int`, `omitempty`): prefix length derived from the daemon's netmask. Omitted when the
+    netmask is absent/malformed/non-contiguous (including a `/0`).
+  * `interface` (`string`, `omitempty`): the instance interface the address belongs to (for example
+    `eth0`).
+  * `scope` (`string`, `omitempty`): daemon scope (`global`, `link`, `host`, `site`, …). Consumers
+    that want only reachable addresses filter on `scope == "global"`; link-local IPv6 entries are
+    included and marked `scope: "link"`.
+* **Filtering and order.** Loopback interfaces (`lo`, `lo:*`) and loopback addresses are omitted.
+  Both address families are included. Order is deterministic: interface, then family (`inet`
+  before `inet6`), then scope (global before site/link/host), then address. This removes the old
+  map-order nondeterminism of the single `GetIP` value.
+* **Text output.** The list `IP` column keeps its historical IPv4-only rendering; the status
+  `IP Address:` line prints the primary IPv4 (first `global`, else first IPv4) from the same list.
+  The text selection is a presentation filter over the same array and cannot disagree with the
+  structured data.
+* **Compatibility.** Purely additive to `lxm/result/v1` (no schema bump, no key changes). A status
+  address read failure is a warning in `warnings` and leaves `addresses` empty rather than hiding
+  the rest of the status output.
 
 ### Network-Scoped Additive Fields
 

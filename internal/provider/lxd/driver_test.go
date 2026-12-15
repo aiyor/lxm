@@ -206,6 +206,14 @@ func TestLXDDriverMockServer(t *testing.T) {
 	if err != nil || ip != "10.0.0.5" {
 		t.Errorf("unexpected IP for c1: %s (err=%v)", ip, err)
 	}
+	addresses, err := d.GetInstanceAddresses(ctx, "c1")
+	if err != nil {
+		t.Fatalf("GetInstanceAddresses: %v", err)
+	}
+	if len(addresses) != 1 || addresses[0].Address != "10.0.0.5" ||
+		addresses[0].Interface != "eth0" || addresses[0].Family != "inet" || addresses[0].Scope != "global" {
+		t.Errorf("unexpected addresses for c1: %+v", addresses)
+	}
 
 	networks, err := d.GetNetworks(ctx)
 	if err != nil || len(networks) != 1 {

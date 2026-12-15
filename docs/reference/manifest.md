@@ -403,7 +403,14 @@ Complete example: [`mounts-demo.yaml`](../examples/mounts-demo.yaml).
 
 * **Absolute sources.** In the resolved schema, mount `source` must start with `/`. Tilde (`~/...`) and `{{ .Vars.* }}` templates are expanded during authoring.
 * **Clean destinations.** `path` values of `/`, `/proc`, `/sys`, and `/dev` are rejected during compilation (`exit 3`).
-* **Host-side existence.** At `plan`/`apply` time the source directory must exist on the host, or lxm exits `3` (`config validation ... source path ... does not exist on host`).
+* **Placement-aware existence (issue #53).** A mount source lives on the member that runs the
+  instance. lxm checks it early only when placement is provably the machine running lxm (local
+  untargeted daemon); for a remote endpoint, a cluster `target:`, or a scheduler-placed instance it
+  plans with an **unverified mount** warning and lets the provider reject a missing path. An
+  early local failure is exit `3` (`mount N: source path ... does not exist on the placement host`).
+  `status: absent` instances skip the check; `lxm compile` validates structure only.
+* **Tilde sources.** `~/...` is expanded against the machine running lxm at load time; for a remote
+  placement use a member-absolute path (the unverified-mount warning calls this out).
 * **ID mapping (`shift`).** lxm defaults host mounts to `shift: true`. For containers, this activates dynamic Linux Kernel VFS idmapping. For virtual machines, sharing is handled via VirtioFS. To disable shifting on containers (e.g. for raw NFS/FUSE/socket mounts), explicitly set `shift: false`.
 * **Duplicate destinations.** Two mounts with the same container path are rejected after merge.
 

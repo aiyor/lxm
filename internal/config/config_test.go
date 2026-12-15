@@ -54,15 +54,31 @@ func TestValidateConfig_ImageNotRequiredWhenAbsent(t *testing.T) {
 	}
 }
 
-func TestValidateConfig_MountSourceMustExist(t *testing.T) {
+// Structural validation no longer stats mount sources (issue #53): the source
+// is relative to the member that runs the instance, which is not necessarily
+// the machine running lxm. Existence is checked by ValidateMountSources only
+// when placement is known to be local.
+func TestValidateConfig_MountSourceExistenceIsPlacementAware(t *testing.T) {
 	conf := &Config{
 		Name:   "test",
 		Status: "absent",
 		Mounts: []Mount{{Source: "/nonexistent/path", Path: "/mnt"}},
 	}
-	err := conf.Validate("")
-	if err == nil {
-		t.Fatal("expected error for nonexistent mount source")
+	if err := conf.Validate(""); err != nil {
+		t.Fatalf("structural validation must not stat the mount source: %v", err)
+	}
+	if err := conf.ValidateMountSources(func(string) error {
+		return os.ErrNotExist
+	}); err == nil {
+		t.Fatal("expected ValidateMountSources to report the missing source")
+	}
+	if err := conf.ValidateMountSources(func(source string) error {
+		if source != "/nonexistent/path" {
+			t.Fatalf("unexpected check path %q", source)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("ValidateMountSources with a passing check: %v", err)
 	}
 }
 

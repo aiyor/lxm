@@ -23,6 +23,11 @@ type InstanceService interface {
 	CreateInstanceFile(ctx context.Context, name string, path string, content io.Reader, mode int, uid, gid int64) error
 	DeleteInstanceFile(ctx context.Context, name string, path string) error
 	GetIP(ctx context.Context, name string) (string, error)
+	// GetInstanceAddresses returns the instance's current network addresses,
+	// including interface name, family, prefix length and scope (issue #54).
+	// 'lxm list' reads this from the bulk inventory; 'lxm status' uses this
+	// method to describe one instance without a full fleet listing.
+	GetInstanceAddresses(ctx context.Context, name string) ([]InstanceAddress, error)
 
 	// Snapshot Operations
 	CreateInstanceSnapshot(ctx context.Context, name string, snapName string, stateful bool) error

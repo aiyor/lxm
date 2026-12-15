@@ -105,6 +105,19 @@ type InstanceStateNetworkAddress struct {
 	Scope   string `json:"scope"`
 }
 
+// InstanceAddress is one address of an instance interface, flattened for the
+// result envelope (issue #54). It includes the interface name because an
+// instance can have several addresses and a consumer must be able to select the
+// right one; Prefix is the mask length derived from the daemon's netmask and is
+// 0 when it is not representable.
+type InstanceAddress struct {
+	Family    string `json:"family"`
+	Address   string `json:"address"`
+	Prefix    int    `json:"prefix,omitempty"`
+	Interface string `json:"interface,omitempty"`
+	Scope     string `json:"scope,omitempty"`
+}
+
 type InstanceStateNetworkCounters struct {
 	BytesReceived   uint64 `json:"bytes_received"`
 	BytesSent       uint64 `json:"bytes_sent"`
