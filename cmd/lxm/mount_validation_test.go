@@ -135,6 +135,16 @@ func TestResolveMountPlacement(t *testing.T) {
 	if got := resolveMountPlacement(ctx, localLab, optsTarget, placementConfigs(t)); !got.validateLocally {
 		t.Errorf("--target equal to the local member must validate: %+v", got)
 	}
+
+	// The untargeted identity probe must fail safe: an error or an empty
+	// member name means "unknown", never "local".
+	probeErr := localFake()
+	probeErr.LocalMemberNameFunc = func() (string, error) { return "", errors.New("daemon did not report a member name") }
+	if got := resolveMountPlacement(ctx, probeErr.UseTarget("lab"), optsTarget, placementConfigs(t)); got.validateLocally {
+		t.Errorf("a failed identity probe must not validate locally: %+v", got)
+	} else if !strings.Contains(got.reason, "daemon did not report a member name") {
+		t.Errorf("probe failure reason should include the error: %q", got.reason)
+	}
 }
 
 func TestValidateFleetMountSources(t *testing.T) {

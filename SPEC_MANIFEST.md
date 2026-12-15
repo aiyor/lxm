@@ -929,9 +929,9 @@ mounts:
   **unverified mount** warning naming the source and the placement reason; the provider remains the
   final authority and rejects a missing path at instance create, with lxm annotating the optimistic
   apply error with the member-relative mount paths. `status: absent` instances skip the check (their
-  mounts are not used). Only the instance-lifecycle commands validate placement; `lxm compile`,
-  `verify`, `ovs`, `script` and other manifest-reading commands perform structural validation only
-  and never stat host paths.
+  mounts are not used). Only the instance-lifecycle commands validate placement (`plan`, `apply`,
+  `diff`); `lxm compile`, `verify` and `ovs` perform structural validation only and never stat host
+  paths.
 * **Tilde (`~`)**: `~/...` mount sources are expanded against the lxm process's home directory
   during load (authoring behavior, unchanged). When the placement is remote/unknown this expansion
   is reported in the unverified-mount warning; use a member-absolute path for remote deployments.

@@ -102,6 +102,12 @@ type Driver interface {
 	ProjectService
 
 	// Scope and Targeting
+	//
+	// UseTarget returns a driver scoped to one cluster member ("" clears the
+	// target). A decorator implementing Driver MUST forward UseTarget and
+	// LocalMemberName faithfully: the mount-placement validator resolves "this
+	// machine's member" through UseTarget("").LocalMemberName, and a target
+	// leak would make a remote member look local (issues #46/#51/#53).
 	UseProject(project string) Driver
 	UseTarget(targetNode string) Driver
 

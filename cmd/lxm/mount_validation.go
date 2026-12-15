@@ -78,7 +78,7 @@ func resolveMountPlacement(ctx context.Context, svc provider.Driver, opts *cmdOp
 		localMember, err := probe.LocalMemberName(ctx)
 		if err != nil || localMember == "" {
 			return mountPlacement{reason: fmt.Sprintf(
-				"this invocation targets cluster member %q, but this machine's member identity could not be verified (the local daemon did not report it); validate on the member itself or omit target: on a local deployment", target)}
+				"this invocation targets cluster member %q, but this machine's member identity could not be verified (%v); validate on the member itself or omit target: on a local deployment", target, err)}
 		}
 		if target != localMember {
 			return mountPlacement{reason: fmt.Sprintf(
@@ -100,7 +100,8 @@ func resolveMountPlacement(ctx context.Context, svc provider.Driver, opts *cmdOp
 
 // fleetHasMountSources reports whether any selected instance manifest declares
 // mounts. The placement probe and validation are skipped entirely otherwise, so
-// plans without mounts do not pay for provider identity calls.
+// commands without mounts do not pay for this extra identity probe (the route
+// plane's own resolution is independent).
 func fleetHasMountSources(configs []*config.Config) bool {
 	for _, conf := range configs {
 		if conf != nil && conf.Status != "absent" && len(conf.Mounts) > 0 {

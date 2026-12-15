@@ -180,11 +180,14 @@ Network: 4 step(s)
 ```
 
 **Mount-source validation (issue #53).** A mount source is relative to the member that runs the
-instance. `plan`/`apply` validate it locally only when placement is provably this machine (local
-untargeted daemon); for a remote provider endpoint, a cluster `target:`, or a scheduler-placed
-instance the source is not stat'ed here and an **unverified mount** warning naming the source and
-the placement reason joins the aggregate warning set. A local missing source stays `CONFIG_ERROR`
-(exit 3). `status: absent` instances skip the check; `lxm compile` validates structure only.
+instance. `plan`/`apply` validate it locally only when placement is provably this machine: a
+standalone local untargeted daemon, or a targeted invocation whose target equals the local daemon's
+own member identity (verified through an untargeted identity probe). For a remote provider
+endpoint, a target on another member, or a scheduler-placed instance the source is not stat'ed here
+and an **unverified mount** warning naming the source and the placement reason joins the aggregate
+warning set. A local missing source stays `CONFIG_ERROR` (exit 3). `status: absent` instances skip
+the check; only instance-lifecycle commands validate placement (`lxm compile`, `verify`, `ovs` are
+structural-only).
 
 **Text section order.** The plan body is deterministic: headline, `Recipes:`, `Network:`, inline raw
 OVS steps, inline `Host routes:`, then the aggregate `Warning:` block (stderr) and `Checks:`. Each
@@ -297,9 +300,13 @@ lxm apply <file|dir> [--name N] [--rename-to NAME] [--prune] [--no-start] [--job
   * `--yes`/`-y`, `--auto-approve`: approve a destructive plan without the interactive gate.
 
 **Mount-source validation (issue #53).** Mount sources are member-relative. `apply` validates them
-locally only when placement is provably this machine; otherwise it prints an unverified-mount
-warning and lets the provider reject a missing path at create. A local missing source is
-`CONFIG_ERROR` (exit 3). See `SPEC_MANIFEST.md` §4.2.
+locally only when placement is provably this machine (standalone local untargeted daemon, or a
+target that the local daemon confirms is its own member via an untargeted identity probe);
+otherwise it prints an unverified-mount warning and lets the provider reject a missing path at
+create. On an apply failure, deferred plan/report warnings are printed before the error, and a
+create/update/recreate failure on a step carrying `mount<N>` host mounts is annotated with the
+member-relative source paths. A local missing source is `CONFIG_ERROR` (exit 3). See
+`SPEC_MANIFEST.md` §4.2.
 
 **Apply headline.** After the executor finishes (or predicts, in a dry run), `apply` prints exactly
 one summary line. It counts *instance step outcomes* — not plan steps, not manifests — so a plan

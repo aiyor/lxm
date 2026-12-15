@@ -848,8 +848,10 @@ func (e *defaultExecutor) executeStep(ctx context.Context, step plan.Step, opts 
 		// on the machine running lxm (issue #53). When an instance mutation
 		// fails and the request carries host mounts, point at that contract so
 		// a remote provider's raw "source not found" is actionable.
-		if hint := mountSourceHint(step); hint != "" {
-			message += "; " + hint
+		if step.Action == "create" || step.Action == "update" || step.Action == "recreate" {
+			if hint := mountSourceHint(step); hint != "" {
+				message += "; " + hint
+			}
 		}
 		return res, &ErrorInfo{
 			Code:      errCodeStr,

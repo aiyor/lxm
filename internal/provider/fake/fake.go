@@ -46,6 +46,8 @@ type FakeDriver struct {
 	// Cluster
 	Clustered bool
 	Members   map[string]*provider.ClusterMember
+	// LocalMemberNameFunc overrides LocalMemberName (diagnostic paths).
+	LocalMemberNameFunc func() (string, error)
 	// LocalMemberNameValue is what LocalMemberName reports. The zero value
 	// means "local" (a single-machine fleet); tests can pin a real cluster
 	// member name.
@@ -268,6 +270,11 @@ func (f *FakeDriver) GetClusterMembers(ctx context.Context) ([]provider.ClusterM
 // default), mirroring the provider API that exposes Environment.ServerName.
 func (f *FakeDriver) LocalMemberName(ctx context.Context) (string, error) {
 	f.mu.Lock()
+	if f.LocalMemberNameFunc != nil {
+		fn := f.LocalMemberNameFunc
+		f.mu.Unlock()
+		return fn()
+	}
 	defer f.mu.Unlock()
 	if f.LocalMemberNameValue != "" {
 		return f.LocalMemberNameValue, nil

@@ -336,7 +336,7 @@ The interactive commands reject `--format json` with exit code 2, but they still
 }
 ```
 
-### Error — `CONFIG_ERROR` (`lxm plan --format json` on a manifest whose mount source does not exist)
+### Error — `CONFIG_ERROR` (`lxm plan --format json` on a manifest whose mount source does not exist **on a provably-local placement**)
 
 ```json
 {

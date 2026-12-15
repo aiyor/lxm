@@ -116,7 +116,9 @@ Usage:
 * `--rename-to` is only allowed on single-file targets; on a directory it exits `2`.
 * **Mount sources (issue #53).** Like `plan`, `apply` validates mount sources locally only when
   placement is provably this machine; otherwise it warns that the path was not checked and the
-  provider enforces it at create. A local missing source is exit `3`.
+  provider enforces it at create. Failed applies print the deferred warnings before the error, and a
+  create/update/recreate failure on a step carrying host mounts adds the member-relative source
+  paths and a hint to the error. A local missing source is exit `3`.
 * `apply` does **not** print the plan headline; it prints a single applied-changes line when it
   finishes (see below). Run `lxm plan` first when you want the full summary. Raw-OVS steps (`ovs:`)
   execute before the network/instance phases; network staging runs inside the daemon phase; host
@@ -207,10 +209,11 @@ selector matches nothing.
 
 * `plan` never mutates state. If LXD is unreachable it plans against an empty live state rather than failing, so you can preview what a fresh host would create.
 * **Mount sources are member-relative (issue #53).** lxm checks a mount source on the lxm machine only
-  when placement is provably local (local untargeted daemon); for a remote endpoint, a cluster
-  `target:`, or a scheduler-placed instance it prints an **unverified mount** warning and leaves
-  enforcement to the provider. A local missing source is exit `3`. See
-  [Mounting host directories](../howto/mount-host-dirs.md).
+  when placement is provably local — a standalone local untargeted daemon, or a targeted invocation
+  whose target the local daemon confirms is its own member (via an untargeted identity probe). For a
+  remote endpoint, a target on another member, or a scheduler-placed instance it prints an
+  **unverified mount** warning and leaves enforcement to the provider. A local missing source is
+  exit `3`. See [Mounting host directories](../howto/mount-host-dirs.md).
 * **Headline.** The summary line folds every executable plane — instance steps, network steps
   (`vswitches:`/`network_policy:`), raw-OVS steps (`ovs:`), and fleet host-route steps
   (`host_routes:` plus routes derived from member-homed vswitch segments) — into the same counters:

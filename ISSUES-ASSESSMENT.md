@@ -968,15 +968,13 @@ driver.
   a target on another member, a clustered scheduler-placed invocation, and offline plans skip the
   stat with an explicit warning. The placement probe runs only when a selected manifest actually has
   mounts.
-- `plan`/`apply`/`diff` validate selected instance manifests after provider resolution; `status:
-  absent` skips; other manifest-reading commands (`compile`, `verify`, `ovs`, `script`) are
-  structural-only. Apply failure paths print the deferred warnings before the error, and a create
-  failure on a step carrying `mount<N>` host mounts is annotated with the member-relative contract
-  and source paths.
 - `plan`/`apply`/`diff` validate the **selected** instance manifests after provider resolution and
-  add unverified-mount warnings to plan/report/envelope warnings. `status: absent` instances skip
-  the check (deletion must work from anywhere); `lxm compile` performs structural validation only.
-  A local missing source remains `CONFIG_ERROR` exit 3 with the message
+  add unverified-mount warnings to plan/report/envelope warnings; apply failure paths print the
+  deferred warnings before the error, and create/update/recreate failures on a step carrying
+  `mount<N>` host mounts are annotated with the member-relative contract and source paths.
+  `status: absent` instances skip the check (deletion must work from anywhere); `lxm compile`,
+  `verify` and `ovs` perform structural validation only. A local missing source remains
+  `CONFIG_ERROR` exit 3 with the message
   `mount N: source path ... does not exist on the placement host`.
 - Tilde (`~`) expansion is unchanged at load time (documented), but a `SourceTilde` marker turns the
   remote-placement warning into a specific "expanded on the machine running lxm; use a
@@ -988,7 +986,8 @@ driver.
 - New `provider.InstanceAddress` (`family`, `address`, `prefix?`, `interface?`, `scope?`);
   `common.ExtractAddresses` flattens daemon network state deterministically (interface, family,
   global-before-link scope, address), filters loopback and derives the prefix from the reported
-  netmask. `common.PrimaryIPv4` is the single-value text helper; `ExtractIPv4` delegates to it.
+  netmask. `common.PrimaryIPv4` is the single-value text helper used by status (global first,
+  then any IPv4); `ExtractIPv4` keeps its historical global-only contract for SSH/run targets.
 - `fleet.InstanceStatus` carries the structured list and derives the legacy `IPs` from it;
   `list`/`status` map it to the additive `results[].addresses[]` field (`lxm/result/v1`, no schema
   bump). The list `IP` column remains IPv4-only; the status `IP Address:` line is the primary IPv4

@@ -638,9 +638,10 @@ endpoint, a target on another member, or a scheduler-placed instance it cannot s
 filesystem, so it warns and leaves the provider to enforce the path; the apply error adds a
 member-relative hint (issue #53). `status: absent` skips the check.
 
-**Fix.** Create the source directory on the member that runs the instance (or add the correct
-transport/target and re-run). For remote deployments use a member-absolute path rather than `~/...`,
-which is expanded against the machine running lxm.
+**Fix.** Create the source directory on the member that runs the instance (the provider rejects a
+missing source at create), then re-run. For remote deployments use a member-absolute path rather
+than `~/...`, which is expanded against the machine running lxm. There is no remote mount preflight:
+lxm only validates locally when it can prove the placement is this machine.
 
 ### `hosts: "<member>" is declared local`, but lxm runs elsewhere (issue #51)
 

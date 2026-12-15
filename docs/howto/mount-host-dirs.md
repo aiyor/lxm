@@ -127,7 +127,7 @@ instance), the controller's filesystem says nothing about the source. In that ca
 continue and print an **unverified mount** warning such as:
 
 ```text
-Warning: mount source "/srv/lab-harness/workspace" of instance "agent-a" was not validated: the placement host is unknown because no provider is available (offline plan); ensure the path exists on the host that runs the instance
+Warning: mount source "/srv/lab-harness/workspace" of instance "agent-a" was not validated: lxm is connected to a remote provider endpoint, so the placement host is not this machine; ensure the path exists on the host that runs the instance
 ```
 
 A targeted invocation is validated when the target is this machine (lxm asks the local daemon for
