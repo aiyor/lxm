@@ -28,12 +28,13 @@ var (
 var logLevelVar = new(slog.LevelVar)
 
 var (
-	lastComputedPlan   *plan.Plan
-	lastPlanDetails    *plan.SummaryDetails
-	lastApplyReport    *apply.ApplyReport
-	lastCommandResults []output.ResultItem
-	lastImageResults   []output.ImageInfo
-	lastOvsResults     []output.OVSResult
+	lastComputedPlan    *plan.Plan
+	lastPlanDetails     *plan.SummaryDetails
+	lastCommandWarnings []string
+	lastApplyReport     *apply.ApplyReport
+	lastCommandResults  []output.ResultItem
+	lastImageResults    []output.ImageInfo
+	lastOvsResults      []output.OVSResult
 )
 
 type exitError struct {
@@ -65,6 +66,7 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 
 	lastComputedPlan = nil
 	lastPlanDetails = nil
+	lastCommandWarnings = nil
 	lastApplyReport = nil
 	lastCommandResults = nil
 	lastImageResults = nil
@@ -246,6 +248,9 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 		}
 		if lastApplyReport != nil && len(lastApplyReport.Warnings) > 0 {
 			env.Warnings = append(env.Warnings, lastApplyReport.Warnings...)
+		}
+		if len(lastCommandWarnings) > 0 {
+			env.Warnings = append(env.Warnings, lastCommandWarnings...)
 		}
 
 		if exitCode != 0 {

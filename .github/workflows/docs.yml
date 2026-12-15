@@ -117,8 +117,10 @@ jobs:
 
       - name: Verify example manifests plan cleanly
         run: |
-          # dev-station.yaml declares a mount whose host source must exist
-          # for plan/apply validation (exit 3 otherwise).
+          # dev-station.yaml declares a mount. When a local daemon is available
+          # this gate exercises local placement validation (issue #53); without
+          # one the plan is offline and the mount is reported as unverified.
+          # Either way the gate only requires exit 0 after creating the dir.
           mkdir -p /tmp/projects
           ./lxm plan docs/examples/dev-station.yaml
           # Feature example: must stay plan-clean offline (no daemon required).

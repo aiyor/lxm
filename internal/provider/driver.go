@@ -23,6 +23,11 @@ type InstanceService interface {
 	CreateInstanceFile(ctx context.Context, name string, path string, content io.Reader, mode int, uid, gid int64) error
 	DeleteInstanceFile(ctx context.Context, name string, path string) error
 	GetIP(ctx context.Context, name string) (string, error)
+	// GetInstanceAddresses returns the instance's current network addresses,
+	// including interface name, family, prefix length and scope (issue #54).
+	// 'lxm list' reads this from the bulk inventory; 'lxm status' uses this
+	// method to describe one instance without a full fleet listing.
+	GetInstanceAddresses(ctx context.Context, name string) ([]InstanceAddress, error)
 
 	// Snapshot Operations
 	CreateInstanceSnapshot(ctx context.Context, name string, snapName string, stateful bool) error
@@ -97,6 +102,12 @@ type Driver interface {
 	ProjectService
 
 	// Scope and Targeting
+	//
+	// UseTarget returns a driver scoped to one cluster member ("" clears the
+	// target). A decorator implementing Driver MUST forward UseTarget and
+	// LocalMemberName faithfully: the mount-placement validator resolves "this
+	// machine's member" through UseTarget("").LocalMemberName, and a target
+	// leak would make a remote member look local (issues #46/#51/#53).
 	UseProject(project string) Driver
 	UseTarget(targetNode string) Driver
 

@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/aiyor/lxm/internal/ports"
+	"github.com/aiyor/lxm/internal/provider"
 	"github.com/aiyor/lxm/internal/sockets"
 )
 
@@ -53,6 +54,10 @@ type ResultItem struct {
 	DurationMS       int64                     `json:"duration_ms,omitzero"`
 	PublishedPorts   []ports.PublishedPort     `json:"published_ports,omitempty"`
 	PublishedSockets []sockets.PublishedSocket `json:"published_sockets,omitempty"`
+	// Addresses is the instance's current network address set for list/status
+	// results (issue #54). Additive: omitted when the instance has no state or
+	// no non-loopback address; the JSON contract is documented in SPEC_RESULT.
+	Addresses []provider.InstanceAddress `json:"addresses,omitempty"`
 	// RecipesRun / RecipesSkipped expose recipe execution counts for apply
 	// results (issue #48 R2). Additive: omitted when no recipe work happened.
 	RecipesRun     []string `json:"recipes_run,omitempty"`

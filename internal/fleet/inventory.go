@@ -8,25 +8,30 @@ import (
 	"github.com/aiyor/lxm/internal/config"
 	"github.com/aiyor/lxm/internal/ports"
 	"github.com/aiyor/lxm/internal/provider"
+	"github.com/aiyor/lxm/internal/provider/common"
 	"github.com/aiyor/lxm/internal/sockets"
 )
 
 // InstanceStatus contains high-level information about a container or virtual-machine instance.
 type InstanceStatus struct {
-	Name             string                    `json:"name"`
-	Type             string                    `json:"type"`
-	Status           string                    `json:"status"`
-	StatusCode       int                       `json:"status_code"`
-	Architecture     string                    `json:"architecture"`
-	Managed          bool                      `json:"managed"`
-	Groups           []string                  `json:"groups,omitempty"`
-	Image            string                    `json:"image"`
-	IPs              []string                  `json:"ips,omitempty"`
-	RecipeHashes     map[string]string         `json:"recipe_hashes,omitempty"`
-	Snapshots        []string                  `json:"snapshots,omitempty"`
-	Config           map[string]string         `json:"config,omitempty"`
-	PublishedPorts   []ports.PublishedPort     `json:"published_ports,omitempty"`
-	PublishedSockets []sockets.PublishedSocket `json:"published_sockets,omitempty"`
+	Name         string   `json:"name"`
+	Type         string   `json:"type"`
+	Status       string   `json:"status"`
+	StatusCode   int      `json:"status_code"`
+	Architecture string   `json:"architecture"`
+	Managed      bool     `json:"managed"`
+	Groups       []string `json:"groups,omitempty"`
+	Image        string   `json:"image"`
+	IPs          []string `json:"ips,omitempty"`
+	// Addresses is the structured address set behind IPs (issue #54): family,
+	// address, prefix, interface and scope. IPs stays for existing text/JSON
+	// consumers and is derived from this list.
+	Addresses        []provider.InstanceAddress `json:"addresses,omitempty"`
+	RecipeHashes     map[string]string          `json:"recipe_hashes,omitempty"`
+	Snapshots        []string                   `json:"snapshots,omitempty"`
+	Config           map[string]string          `json:"config,omitempty"`
+	PublishedPorts   []ports.PublishedPort      `json:"published_ports,omitempty"`
+	PublishedSockets []sockets.PublishedSocket  `json:"published_sockets,omitempty"`
 }
 
 // FleetInventory holds full inventory information about the fleet.
@@ -116,13 +121,14 @@ func GetInventory(ctx context.Context, svc provider.Driver) (*FleetInventory, er
 			}
 		}
 
-		// Extract IPs from full.State if available
+		// Extract addresses from full.State if available. The structured list
+		// preserves interface/scope/prefix/IPv6 for the result envelope
+		// (issue #54); IPs is the legacy flat IPv4 view used by the text table.
 		if full.State != nil && full.State.Network != nil {
-			for _, net := range full.State.Network {
-				for _, addr := range net.Addresses {
-					if addr.Family == "inet" && addr.Address != "127.0.0.1" {
-						status.IPs = append(status.IPs, addr.Address)
-					}
+			status.Addresses = common.ExtractAddresses(full.State.Network)
+			for _, addr := range status.Addresses {
+				if addr.Family == "inet" {
+					status.IPs = append(status.IPs, addr.Address)
 				}
 			}
 		}

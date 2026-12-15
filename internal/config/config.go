@@ -322,6 +322,12 @@ type Mount struct {
 	Recursive bool   `yaml:"recursive,omitempty"`
 	Readonly  bool   `yaml:"readonly,omitempty"`
 	Shift     *bool  `yaml:"shift,omitempty"`
+	// SourceTilde reports that the manifest authored the source as `~` or
+	// `~/...` and it was expanded against the home directory of the machine
+	// running lxm during load. The expanded path is member-relative when the
+	// instance is placed on another member, so the placement-aware validation
+	// warns about it (issue #53).
+	SourceTilde bool `yaml:"-" json:"-"`
 }
 
 // UnmarshalYAML implements custom unmarshaling for Mount to support compact string shorthand.
@@ -733,6 +739,7 @@ func (conf *Config) validateCommon(configBaseDir string) error {
 		if strings.HasPrefix(m.Source, "~/") || m.Source == "~" {
 			home, err := os.UserHomeDir()
 			if err == nil {
+				m.SourceTilde = true
 				if rest, ok := strings.CutPrefix(m.Source, "~/"); ok {
 					m.Source = filepath.Join(home, rest)
 				} else {
@@ -746,9 +753,6 @@ func (conf *Config) validateCommon(configBaseDir string) error {
 			return fmt.Errorf("mount %d: invalid instance destination path %q", i, m.Path)
 		}
 
-		if _, err := os.Stat(m.Source); err != nil {
-			return fmt.Errorf("mount %d: source path %q does not exist on host: %w", i, m.Source, err)
-		}
 		if !filepath.IsAbs(m.Source) {
 			return fmt.Errorf("mount %d: source path %q must be absolute", i, m.Source)
 		}
@@ -816,6 +820,28 @@ func (conf *Config) validateCommon(configBaseDir string) error {
 		return err
 	}
 
+	return nil
+}
+
+// ValidateMountSources checks that every filesystem mount source exists on the
+// machine that will host the instance. The caller supplies check because the
+// placement host is not necessarily the machine running lxm (issue #53):
+// cluster members can carry the source while the controller does not. Callers
+// must only invoke this when the placement host is known to be local; the
+// placement decision and the "not validated" warning live in cmd/lxm.
+func (conf *Config) ValidateMountSources(check func(source string) error) error {
+	if conf == nil || check == nil {
+		return nil
+	}
+	for i := range conf.Mounts {
+		source := conf.Mounts[i].Source
+		if source == "" {
+			continue // structural validation reports the missing field
+		}
+		if err := check(source); err != nil {
+			return fmt.Errorf("mount %d: source path %q does not exist on the placement host: %w", i, source, err)
+		}
+	}
 	return nil
 }
 
@@ -2160,6 +2186,7 @@ func loadConfigRecursive(configFile string, visited map[string]bool) (*Config, e
 		m := &raw.Mounts[i]
 		if strings.HasPrefix(m.Source, "~/") || m.Source == "~" {
 			if home, err := os.UserHomeDir(); err == nil {
+				m.SourceTilde = true
 				if rest, ok := strings.CutPrefix(m.Source, "~/"); ok {
 					m.Source = filepath.Join(home, rest)
 				} else {

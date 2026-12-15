@@ -105,7 +105,7 @@ func TestLXDDriverMockServer(t *testing.T) {
 	mux.HandleFunc("/1.0/instances", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Query().Get("recursion") == "2" {
-			fmt.Fprintf(w, `{"type":"sync","status":"Success","status_code":200,"metadata":[{"name":"c1","type":"container","status":"Running","status_code":103,"state":{"status":"Running","status_code":103,"network":{"eth0":{"addresses":[{"family":"inet","address":"10.0.0.5","scope":"global"}]}}}}]}`)
+			fmt.Fprintf(w, `{"type":"sync","status":"Success","status_code":200,"metadata":[{"name":"c1","type":"container","status":"Running","status_code":103,"state":{"status":"Running","status_code":103,"network":{"eth0":{"addresses":[{"family":"inet","address":"10.0.0.5","netmask":"24","scope":"global"}]}}}}]}`)
 		} else {
 			fmt.Fprintf(w, `{"type":"sync","status":"Success","status_code":200,"metadata":["/1.0/instances/c1"]}`)
 		}
@@ -119,7 +119,7 @@ func TestLXDDriverMockServer(t *testing.T) {
 
 	mux.HandleFunc("/1.0/instances/c1/state", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"type":"sync","status":"Success","status_code":200,"metadata":{"status":"Running","status_code":103,"network":{"eth0":{"addresses":[{"family":"inet","address":"10.0.0.5","scope":"global"}]}}}}`)
+		fmt.Fprintf(w, `{"type":"sync","status":"Success","status_code":200,"metadata":{"status":"Running","status_code":103,"network":{"eth0":{"addresses":[{"family":"inet","address":"10.0.0.5","netmask":"24","scope":"global"}]}}}}`)
 	})
 
 	mux.HandleFunc("/1.0/networks", func(w http.ResponseWriter, r *http.Request) {
@@ -205,6 +205,15 @@ func TestLXDDriverMockServer(t *testing.T) {
 	ip, err := d.GetIP(ctx, "c1")
 	if err != nil || ip != "10.0.0.5" {
 		t.Errorf("unexpected IP for c1: %s (err=%v)", ip, err)
+	}
+	addresses, err := d.GetInstanceAddresses(ctx, "c1")
+	if err != nil {
+		t.Fatalf("GetInstanceAddresses: %v", err)
+	}
+	if len(addresses) != 1 || addresses[0].Address != "10.0.0.5" ||
+		addresses[0].Interface != "eth0" || addresses[0].Family != "inet" ||
+		addresses[0].Scope != "global" || addresses[0].Prefix != 24 {
+		t.Errorf("unexpected addresses for c1: %+v", addresses)
 	}
 
 	networks, err := d.GetNetworks(ctx)

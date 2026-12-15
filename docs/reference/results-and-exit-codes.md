@@ -33,7 +33,7 @@ Pass `--format json` to any command (except the interactive `shell` and `ssh` ca
 | `ok` | bool | `true` if and only if `exit_code` is `0`. |
 | `target` | string | The first positional argument passed to the command, when any. |
 | `plan` | object | `summary` (per-action counts across every executable plane), additive `summary_details`, `steps`, `network_steps`, `ovs_steps`, `route_steps`, and `checks` for `plan`/`apply`; otherwise an empty `summary`. |
-| `results` | array | Per-instance operation results (`container`, additive `type`, `action`, `changed`, `ok`, `duration_ms`, additive `recipes_run`/`recipes_skipped`); `list`/`status` add the additive `published_ports` and `published_sockets` arrays |
+| `results` | array | Per-instance operation results (`container`, additive `type`, `action`, `changed`, `ok`, `duration_ms`, additive `recipes_run`/`recipes_skipped`, additive `addresses`); `list`/`status` add the additive `published_ports` and `published_sockets` arrays |
 | `ovs_results` | array | Per-step raw-OVS execution outcomes from `apply` (`kind`, `bridge`, `host`, `changed`, `ok`, `error`). Present only when the manifests declare `ovs:`. |
 | `route_results` | array | Per-step host-route execution outcomes from `apply` (`kind`, `member`, `destination`, `changed`, `ok`, `duration_ms`, `error`). Present only when the plan contains host-route steps. |
 | `images` | array | Provider-local image inventory from `lxm image list` (`fingerprint`, `type`, `architecture`, `aliases`, `os`, `release`). |
@@ -174,6 +174,40 @@ Final state-machine notes:
 says "instance"; `results[].type` (`container` / `virtual-machine`, emitted by `list`/`status`) is
 the additive field to read when the type matters.
 
+### Instance address fields (issue #54)
+
+`lxm list` and `lxm status` add `results[].addresses[]` (omitted when the instance has no state or
+no non-loopback address). Each entry is `{family, address, prefix?, interface?, scope?}`:
+`family` is `inet`/`inet6`, `address` is the literal address, `prefix` is the prefix length reported by
+the daemon's netmask field — Incus/LXD send a decimal CIDR length such as `24`; dotted/coloned mask
+forms are accepted as a fallback for older/mock daemons — and is omitted when unknown/out of range,
+including `/0`, `interface` is the instance NIC name,
+and `scope` is the daemon scope (`global`, `link`, `host`, …). Loopback interfaces/addresses are
+excluded; IPv6 link-local entries are included with `scope: "link"` so consumers can filter. Order is
+deterministic (interface, family, scope, address).
+
+```json
+"addresses": [
+  {"family": "inet",  "address": "10.171.13.47", "prefix": 24, "interface": "eth0", "scope": "global"},
+  {"family": "inet6", "address": "fe80::1",      "prefix": 64, "interface": "eth1", "scope": "link"}
+]
+```
+
+The text list `IP` column keeps its IPv4-only rendering; the text `status` `IP Address:` line prints
+the primary IPv4 from the same list (`global` first, then any IPv4). Addresses are additive to
+`lxm/result/v1`: no schema bump and no key changes. A status address read failure is reported in
+`warnings` and leaves the array empty rather than hiding the rest of the status data.
+
+Useful jq:
+
+```bash
+# all globally reachable instance addresses
+jq -r '.results[] | "\(.container): " + ([.addresses[]? | select(.scope=="global") | .address] | join(", "))' result.json
+
+# instances with no IPv6 address (broken dual-stack)
+jq -e '[.results[] | select(([.addresses[]? | select(.family=="inet6")] | length) == 0)] | length == 0' result.json
+```
+
 ## Route plane fields
 
 Fleets that declare [`host_routes:`](manifest.md#host-routes-host_routes) — or member-homed vswitch
@@ -302,7 +336,7 @@ The interactive commands reject `--format json` with exit code 2, but they still
 }
 ```
 
-### Error — `CONFIG_ERROR` (`lxm plan --format json` on a manifest whose mount source does not exist)
+### Error — `CONFIG_ERROR` (`lxm plan --format json` on a manifest whose mount source does not exist **on a provably-local placement**)
 
 ```json
 {
@@ -318,7 +352,7 @@ The interactive commands reject `--format json` with exit code 2, but they still
   "errors": [
     {
       "code": "CONFIG_ERROR",
-      "message": "config validation \"docs/examples/dev-station.yaml\": mount 0: source path \"/tmp/projects\" does not exist on host: stat /tmp/projects: no such file or directory",
+      "message": "config validation \"docs/examples/dev-station.yaml\": mount 0: source path \"/tmp/projects\" does not exist on the placement host: stat /tmp/projects: no such file or directory",
       "retryable": false
     }
   ],

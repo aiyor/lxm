@@ -2,6 +2,7 @@ package apply_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1355,5 +1356,39 @@ func TestRecipeApply_DryRunRecreateStoppedTargetPredictsSkip(t *testing.T) {
 	// cleared so the next plan retries the recipe (P1-2 rationale).
 	if _, ok := instanceConfig(t, driver, "box")[key]; ok {
 		t.Errorf("skipped recreate kept the old digest")
+	}
+}
+
+// TestMountSourceHint_OnCreateFailure covers issue #53's error-context contract:
+// when a mutation carrying host mounts fails, the provider error is annotated
+// with the member-relative contract and the source paths.
+func TestMountSourceHint_OnCreateFailure(t *testing.T) {
+	ctx := t.Context()
+	driver := fake.New()
+	driver.CreateInstanceFunc = func(req provider.InstanceCreateRequest) error {
+		return errors.New("Failed to start device mount0: source path unavailable")
+	}
+	exec := apply.NewExecutor(driver)
+	p := &plan.Plan{Steps: []plan.Step{{
+		Container: "box",
+		Action:    "create",
+		Changed:   true,
+		InstancesPost: &provider.InstanceCreateRequest{
+			Name: "box",
+			Devices: map[string]map[string]string{
+				"mount0": {"type": "disk", "source": "/srv/workspace", "path": "/work"},
+			},
+		},
+	}}}
+	rep, err := exec.Apply(ctx, p, apply.ApplyOpts{})
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if rep.ExitCode == 0 || len(rep.Errors) == 0 {
+		t.Fatalf("expected a failure, got %+v", rep)
+	}
+	msg := rep.Errors[0].Message
+	if !strings.Contains(msg, "/srv/workspace") || !strings.Contains(msg, "member that runs the instance") {
+		t.Errorf("create failure lacks the mount context hint: %s", msg)
 	}
 }

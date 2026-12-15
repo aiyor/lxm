@@ -111,16 +111,32 @@ mounts:
 
 ## 4. Validate and apply
 
-The mount source must exist on the host at `plan`/`apply` time, or lxm refuses with `exit 3`:
+The mount source is a path on the **member that runs the instance**. When that member is the
+machine running lxm (a local, untargeted daemon), lxm checks it before planning and refuses with
+`exit 3`:
 
 ```text
 $ lxm plan config/dev.yaml
-Error: config validation "config/dev.yaml": mount 0: source path "/tmp/opencode/mntdemo/nonexistent" does not exist on host: stat /tmp/opencode/mntdemo/nonexistent: no such file or directory
+Error: config validation "config/dev.yaml": mount 0: source path "/tmp/opencode/mntdemo/nonexistent" does not exist on the placement host: stat /tmp/opencode/mntdemo/nonexistent: no such file or directory
 $ echo $?
 3
 ```
 
-Create the directory (or fix the path), then plan and apply:
+When lxm drives a remote daemon or a cluster member (`target:`, `--target`, or a scheduler-placed
+instance), the controller's filesystem says nothing about the source. In that case `plan`/`apply`
+continue and print an **unverified mount** warning such as:
+
+```text
+Warning: mount source "/srv/lab-harness/workspace" of instance "agent-a" was not validated: lxm is connected to a remote provider endpoint, so the placement host is not this machine; ensure the path exists on the host that runs the instance
+```
+
+A targeted invocation is validated when the target is this machine (lxm asks the local daemon for
+its own member identity through an untargeted probe); a target on another member is treated as
+remote and warns. Create the directory **on the member** (or fix the path), then plan and apply.
+`status: absent` instances are skipped, and only the instance-lifecycle commands (`plan`, `apply`,
+`diff`) validate placement — `lxm compile`, `verify`, `ovs` and `script` never stat host paths.
+Tilde sources are expanded against the lxm machine's home; use absolute member paths for remote
+placements.
 
 ```text
 $ lxm plan config/dev.yaml
@@ -146,7 +162,8 @@ $ lxc config show mount-demo
 |---|---|---|
 | `mount N: source and path are required` | A mount object missing `source` or `path` | Fill in both fields. |
 | `invalid container destination path "/proc"` | A mount destination in `/`, `/proc`, `/sys`, or `/dev` | Use a different container path. |
-| `mount N: source path "..." does not exist on host` | Host directory missing or typo'd | Create the directory or fix the path. |
+| `mount N: source path "..." does not exist on the placement host` | Local placement: the directory is missing on this machine | Create the directory or fix the path. |
+| Warning: `mount source "..." ... was not validated` | Remote/cluster placement: lxm cannot stat the member's filesystem | Create the path on the member; the provider rejects a missing source at create. |
 | `mount N: source path "..." must be absolute` | Relative host path in resolved form | Use an absolute path or a `~`/`{{ .Vars }}` template. |
 | `duplicate mount path "/x"` | Two mounts with the same container path after merge | Deduplicate in the base or the leaf. |
 | `cannot unmarshal !!map into []config.Mount` | Should not happen on current builds; the map form is supported | Upgrade the binary. |

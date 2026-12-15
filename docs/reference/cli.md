@@ -114,6 +114,11 @@ Usage:
 
 * `--prune` is only allowed on directory targets; on a single file it exits `2`. See [Prune scope](#prune-scope-rules).
 * `--rename-to` is only allowed on single-file targets; on a directory it exits `2`.
+* **Mount sources (issue #53).** Like `plan`, `apply` validates mount sources locally only when
+  placement is provably this machine; otherwise it warns that the path was not checked and the
+  provider enforces it at create. Failed applies print the deferred warnings before the error, and a
+  create/update/recreate failure on a step carrying host mounts adds the member-relative source
+  paths and a hint to the error. A local missing source is exit `3`.
 * `apply` does **not** print the plan headline; it prints a single applied-changes line when it
   finishes (see below). Run `lxm plan` first when you want the full summary. Raw-OVS steps (`ovs:`)
   execute before the network/instance phases; network staging runs inside the daemon phase; host
@@ -203,6 +208,12 @@ selector matches nothing.
 **Notes:**
 
 * `plan` never mutates state. If LXD is unreachable it plans against an empty live state rather than failing, so you can preview what a fresh host would create.
+* **Mount sources are member-relative (issue #53).** lxm checks a mount source on the lxm machine only
+  when placement is provably local — a standalone local untargeted daemon, or a targeted invocation
+  whose target the local daemon confirms is its own member (via an untargeted identity probe). For a
+  remote endpoint, a target on another member, or a scheduler-placed instance it prints an
+  **unverified mount** warning and leaves enforcement to the provider. A local missing source is
+  exit `3`. See [Mounting host directories](../howto/mount-host-dirs.md).
 * **Headline.** The summary line folds every executable plane — instance steps, network steps
   (`vswitches:`/`network_policy:`), raw-OVS steps (`ovs:`), and fleet host-route steps
   (`host_routes:` plus routes derived from member-homed vswitch segments) — into the same counters:
@@ -299,7 +310,9 @@ Usage:
 differences for that instance's first step as
 `Diff for instance <name> (action: <action>, changed: <bool>):`. It also prints the same `Recipes:`
 section as `plan` — even when the instance action is `noop`, because recipe drift is deliberately
-invisible in the instance action. Port diffs use `ports[<name>]` and
+invisible in the instance action. Mount sources are placement-aware as in `plan`/`apply`: diff
+validates them locally only when placement is provably this machine and prints the unverified-mount
+warning otherwise (issue #53). Port diffs use `ports[<name>]` and
 `ports[<name>].listen|connect|proto|nat` field names; socket diffs use `sockets[<name>]` and
 `sockets[<name>].listen|connect|bind|uid|gid|mode`.
 
@@ -351,7 +364,18 @@ Usage:
 
 **Notes:** `--name` is a regex pattern. `--group` and `--exclude-group` also apply. The `TYPE`
 column is the live instance type; `--format json` adds the additive `type` field to each result
-(the `container` key keeps the instance name for compatibility).
+(the `container` key keeps the instance name for compatibility) and the additive `addresses[]`
+array when the instance has a non-loopback address. Each address is
+`{family, address, prefix?, interface?, scope?}` — IPv4 and IPv6, with the interface name and
+scope so consumers can filter (for example `scope == "global"`); loopback is omitted and ordering is
+deterministic. The text `IP` column remains the IPv4-only presentation of the same data.
+
+```json
+"addresses": [
+  {"family": "inet",  "address": "10.171.13.47", "prefix": 24, "interface": "eth0", "scope": "global"},
+  {"family": "inet6", "address": "fe80::1",      "prefix": 64, "interface": "eth1", "scope": "link"}
+]
+```
 
 Example (text):
 
@@ -405,7 +429,10 @@ trail lists the stored idempotency digests lxm uses to decide whether a recipe n
 local + profile proxy devices with ownership and NAT markers; the `Unix Sockets:` block lists the
 effective Unix-socket proxies with `bind=` and any declared `uid`/`gid`/`mode` plus ownership (or
 `(none)` when there are none). `--format json` carries the same data as
-`results[0].published_ports` and `results[0].published_sockets`, plus the additive `type` field.
+`results[0].published_ports` and `results[0].published_sockets`, plus the additive `type` field and
+`addresses[]` array. `IP Address:` prints the primary IPv4 (first global, else first IPv4) from the
+same address list; if the state read fails, lxm keeps the rest of the status output and reports a
+warning instead of failing the command.
 
 Example (text):
 

@@ -793,3 +793,213 @@ plans, and the exact issue-#51 CLI scenario (`cmd/lxm/hosts_local_identity_test.
 `docs/reference/manifest.md`, the host-routes how-to/troubleshooting and the l3-segments example
 were updated. Verified with `go test ./...`, `go test -race ./...` and the full lint/vet/docs gates;
 live-cluster verification remains the reporter's manual gate.
+
+---
+
+## P. Open-issue assessment — #53, #54 (2026-12-15)
+
+**Status: implemented in branch `fix/open-issues-53-54` (PR pending). The assessment below is the
+record that drove the implementation; see §P.6 for the shipped decisions and deviations.**
+**Scope:** the full tracker at v1.10.0 (`8d70f07`): 29 issues total, **two open** (`#53`, `#54`),
+everything else closed. `#50` was re-checked: the reporter closed it after live verification that
+1.10.0 now completes create and override host-route work in a single apply. No other open issue
+needs triage.
+
+### P.1 Cross-cutting finding
+
+Both open issues are the same class: **a surface assumes the lxm process is co-located with the
+substrate member.** 1.10.0 removed that assumption for host routes only (general `hosts:` transport
+registry + verified `local` identity, #46/#51). Mount-source validation (#53) and the result
+envelope's missing addresses (#54) are the next two instances. A useful design principle for the
+next batch — and a line worth adding to ARCHITECTURE/README — is:
+
+> Anything that depends on a member host must be resolved through the provider, through a declared
+> `hosts:` transport, or explicitly marked *unverified* in plan output; it must never be silently
+> validated against the machine running lxm.
+
+### P.2 #53 — mount source is validated on the host running lxm
+
+**Verdict: confirmed, real, high priority (P1).** Reproduced at 1.10.0 with a manifest that declares
+`target: lab` and a mount source that exists on member `lab` but not locally: `plan` exits 3 with
+`mount 0: source path ... does not exist on host` before any provider call. This matches the
+reporter's experience from a non-member controller.
+
+**Root cause.** `Config.Validate` performs `os.Stat` on every mount source
+(`internal/config/config.go:723`, existence check at `:739-751`), and every command calls it at
+manifest-load time — i.e. *before* `resolveFleetService` decides which daemon/member the invocation
+targets (`cmd/lxm/commands.go:88` apply, `:366` plan, `:580` diff, `:919` script; also
+`ovs.go:285`, `verify.go:66`). The check therefore tests the lxm machine, not the member whose
+filesystem the mount source is on.
+
+**Why it matters.** `target:` (and `--target`) is an invocation-wide provider/member selector, not
+per-instance placement (`SPEC_MANIFEST.md` §3.5; `docs/reference/cli.md#fleet-targeting-is-one-target-per-invocation`),
+so a mount `source:` is member-relative for that invocation. A central controller/CI driver is never
+co-located with the substrate; today any mount-bearing manifest is unusable there. The workaround
+(run lxm on the member that holds the source) defeats cluster-wide orchestration and breaks when the
+source is on another member. The documentation currently says only "the host"
+(`docs/reference/manifest.md:406`, `docs/howto/mount-host-dirs.md:114-119`), which hides the
+ambiguity. It also matters for lxm running on one member with `target:` set to another: the local
+path check may pass against the wrong machine.
+
+**Options and assessment.**
+
+| Option | What it does | Assessment |
+| :-- | :-- | :-- |
+| **A. Placement-aware validation (recommended first step)** | Move host-path existence out of `Config.Validate` into a post-provider-resolution validation pass. Validate locally only when placement is *provably* local: provider endpoint is a host-local Unix socket, and the invocation is untargeted or its target equals `LocalMemberName()`. Otherwise skip the stat and emit a plan warning naming the member/placement and the unverified mount. Structural rules (absolute path, clean destination, duplicate paths) stay in `Config.Validate`; `lxm compile` remains structural/offline. | Unblocks every remote/cluster user immediately, keeps strict checks for local deployments, no new required configuration. Medium change, low risk. Needs careful command-by-command behavior (plan/apply/diff/script; offline vs online) and test updates. |
+| **B. Optional member-side preflight over `hosts:`** | When the target member is explicit and a transport exists (`hosts[target]` or `ovs.hosts` fallback), run `test -e`/`stat` through `internal/hostexec` before planning, like the route plane runs `ip route`; otherwise fall back to A's warning. | Makes remote errors precise for clusters that already declare transports, and reuses proven machinery. Medium effort; adds an external command to plan, requires key auth and perms; must remain **optional** (mounts must not start requiring `hosts:`). Better as a follow-up, not the unblocking fix. |
+| **C. Member-qualified source syntax** (`source: lab:/path`, `mounts[].member`) | Encodes the member in the mount declaration. | Rejected/deferred: conflicts with the invocation-wide target model, does not help scheduler-chosen placement (see below), and is schema churn for a problem the provider/transport already knows how to answer. |
+| **D. Message-only fix** | Keep the local stat, explain in the error that it is checked on the lxm machine. | Insufficient: the reporter is still blocked; only acceptable as a stopgap alongside A. |
+
+**Critical edge case to decide in A.** On a clustered provider with **no target** (`target:` omitted
+and no `--target`), placement is chosen by the Incus scheduler at create time; lxm cannot know the
+member in advance. The only honest behavior is to skip the local existence check and warn that the
+path cannot be pre-validated for a scheduler-placed instance (the provider still validates on create
+and lxm must surface that error). This is also why option C does not solve the general case.
+
+Other details the implementation must settle:
+
+* `~` expansion currently expands against the **lxm host's** home (`validateCommon`); for a
+  member-relative source this is wrong off-member. Either expand against the member (requires B) or
+  reject `~`/warn when placement is not provably local; document the rule.
+* Keep the same check for local deployments: a local daemon, untargeted invocation must still fail
+  early for a missing path (this is a useful safety property and protects existing users).
+* Offline `plan` (no provider) cannot know placement: skip with a warning; `apply` always has a
+  provider and must verify.
+* If validation is skipped and the provider later rejects the mount, the create error should name
+  the mount, source path and target member (wrap/annotate the provider error) — otherwise the
+  operator gets a raw daemon message, which is the failure the issue is about.
+* `Config.Validate` is used by tests and internal callers that expect the existence error; those
+  tests must move to the new validation phase. `lxm compile` should not require source paths from
+  the current machine (it is a manifest-format tool).
+
+**Acceptance criteria for #53.** From a non-member host with a remote provider and `target: lab`,
+`plan` succeeds for a manifest whose mount source exists on `lab` (and prints an "unverified mount"
+warning only when it cannot be checked); from a local untargeted daemon the strict early failure is
+preserved; `~` semantics are documented and consistent; docs/spec (`SPEC_MANIFEST` §4,
+`docs/reference/manifest.md`, the mount how-to) state exactly which machine is checked.
+
+**Effort/risk:** A ≈ ½–1 day with tests; B ≈ +½–1 day. Main risk is weakening local validation or
+misclassifying placement; the provider identity methods (`IsLocalEndpoint`, `TargetNode`,
+`LocalMemberName`, `internal/provider/driver.go:75-110`) now make the classification reliable.
+
+### P.3 #54 — addresses are missing from the list/describe result envelope
+
+**Verdict: confirmed; valid, small, additive feature (P2).** Reproduced at 1.10.0: the text
+`lxm list` shows an `IP` column (`10.208.0.10`, multiple addresses comma-joined), while
+`lxm list --format json` result objects carry only `container/type/action/changed/ok` (+
+ports/sockets when present). `lxm status --format json` also lacks addresses; its text output uses a
+single `GetIP` value.
+
+**Root cause.** The inventory already has the data and throws most of it away: `GetInventory` reads
+`full.State.Network` from `ListInstances` (full recursion) but flattens each address to an IPv4
+string in `fleet.InstanceStatus.IPs`, discarding the interface (the map key), netmask, scope and all
+IPv6 entries (`internal/fleet/inventory.go:119-127`). The result-envelope `ResultItem` has no address
+field (`internal/output/envelope.go`), and the list/status commands never copy addresses into it
+(`cmd/lxm/commands.go:684-691`, `:758-766`). `status` cannot reuse the inventory: `GetInstance`
+does not fetch runtime state (`incus/driver.go:136-142`); its text path calls `GetIP`, which returns
+the first global IPv4 in **map-iteration order** (`common.ExtractIPv4`), so even the single address
+is nondeterministic with multiple NICs.
+
+**Design assessment.** The proposal is right and cheap. Recommended shape:
+
+* Add an additive `addresses` array to `ResultItem` (`lxm/result/v1`; no schema bump),
+  element `{family, address, prefix, interface, scope}` (optionally `netmask` raw; not needed — the
+  API contract can expose `prefix` only). Keep field names stable and document them in
+  `SPEC_RESULT.md`.
+* Populate for **list** from `InstanceStatus` (extend `InstanceStatus` with a structured address
+  list; derive the existing text IP column from it so text/JSON cannot disagree).
+* Populate for **status** either by adding a provider `GetInstanceAddresses(ctx, name)` that uses
+  `GetInstanceState` (cleanest; small interface extension, fake updated) or by a one-off
+  `ListInstances` lookup (wasteful, avoid). This also gives `status --format json` parity.
+* Include non-loopback `inet` and `inet6` addresses with their scope; keep link-local entries but
+  mark `scope: link` so consumers can filter (the issue's example does this). Omit loopback
+  (`lo`, `127.0.0.0/8`, `::1`). Preserve empty/omitted when an instance is stopped or has no state.
+* Deterministic ordering: interface, family (`inet` before `inet6`), scope rank (global before
+  site/link/host), then address. This also fixes the current nondeterministic status IP.
+* Text behavior: derive the existing `IP` column/first address from the same list. Prefer global
+  IPv4 for the single-value `status` line (the current `GetIP` intent); list keeps showing the
+  IPv4 set, with IPv6 available in JSON. Document the text filter so "same source" does not imply the
+  text must print every address.
+* Scope: list + status only (the issue's create → address → act path); do not add addresses to
+  apply results in this change (they may be stale, and other consumers do not need it).
+
+**Acceptance criteria.** `lxm list --format json` and `lxm status <name> --format json` contain the
+array; a multi-NIC instance exposes interface/scope/family/prefix correctly; IPv6 and link-local are
+represented and filterable; text list/status keep working and derive from the same data; empty state
+omits the field; deterministic output; `go test ./...`, CLI JSON tests and docs/spec gates pass.
+
+**Effort/risk:** small (≈ ½ day with tests). Risk is limited to the provider-interface extension
+(status) and prefix conversion from the daemon's netmask strings; both are testable with the fake
+driver.
+
+### P.4 Prioritisation and suggested sequencing
+
+1. **#53 first** — it is a functional blocker for the normal control-plane deployment shape
+   (P1); option A is the unblocking fix, option B a valuable enhancement.
+2. **#54 second** — small, additive, unblocks the `describe`/`exec` consumer path (P2); independent
+   of #53 but naturally batched with it as "remote-control-plane" ergonomics.
+3. Both need spec/doc updates (`SPEC_MANIFEST` §4 mounts; `SPEC_RESULT`/CLI list-status; mount
+   how-to; results reference) and regression tests. Neither requires a config schema break; both are
+   additive/behavioural fixes suitable for a 1.11.0 release (feat/fix mix).
+
+### P.5 Open questions to lock before implementing
+
+* For untargeted clustered placements, is a plan warning/skip acceptable, or should lxm fail with
+  "cannot verify mount source; add target: or run locally"? (Recommend warning + provider error
+  propagation; failing would preserve old co-location assumption.)
+* Should mount-source verification use the general `hosts:` transport (B) by default when declared,
+  or only opt-in? (Recommend automatic when the target is explicit and a transport exists, with a
+  warning fallback; never require it.)
+* `~` semantics for member-relative mounts (expand on member vs reject off-member).
+* Address output: include IPv6 link-local by default (filterable by scope) — yes; include
+  `netmask` raw in addition to `prefix` — no; include loopback — no.
+* Whether to add `addresses` to `apply` results later (deferred).
+
+### P.6 Implementation record (branch `fix/open-issues-53-54`)
+
+**#53 — placement-aware mount validation.**
+- `Config.Validate` no longer stats mount sources; it keeps the structural rules (absolute source,
+  clean destination, required fields). A new `Config.ValidateMountSources(check)` applies the
+  existence check only to a caller-chosen placement host.
+- `cmd/lxm/mount_validation.go` decides placement once per invocation: validate locally for a
+  host-local daemon that is standalone/untargeted, or for a **targeted** invocation whose target
+  equals the local daemon's own member identity (asked through an untargeted `UseTarget("")` probe
+  — never from the targeted connection's member name, the #46/#51 provenance trap). Remote endpoints,
+  a target on another member, a clustered scheduler-placed invocation, and offline plans skip the
+  stat with an explicit warning. The placement probe runs only when a selected manifest actually has
+  mounts.
+- `plan`/`apply`/`diff` validate the **selected** instance manifests after provider resolution and
+  add unverified-mount warnings to plan/report/envelope warnings; apply failure paths print the
+  deferred warnings before the error, and create/update/recreate failures on a step carrying
+  `mount<N>` host mounts are annotated with the member-relative contract and source paths.
+  `status: absent` instances skip the check (deletion must work from anywhere); `lxm compile`,
+  `verify` and `ovs` perform structural validation only. A local missing source remains
+  `CONFIG_ERROR` exit 3 with the message
+  `mount N: source path ... does not exist on the placement host`.
+- Tilde (`~`) expansion is unchanged at load time (documented), but a `SourceTilde` marker turns the
+  remote-placement warning into a specific "expanded on the machine running lxm; use a
+  member-absolute path" hint.
+
+**#54 — structured addresses in the result envelope.**
+- `provider.InstanceService` gains `GetInstanceAddresses(ctx, name)`; Incus/LXD implement it from
+  `GetInstanceState` and the fake driver from its enriched state.
+- New `provider.InstanceAddress` (`family`, `address`, `prefix?`, `interface?`, `scope?`);
+  `common.ExtractAddresses` flattens daemon network state deterministically (interface, family,
+  global-before-link scope, address), filters loopback and derives the prefix from the reported
+  netmask. `common.PrimaryIPv4` is the single-value text helper used by status (global first,
+  then any IPv4); `ExtractIPv4` keeps its historical global-only contract for SSH/run targets.
+- `fleet.InstanceStatus` carries the structured list and derives the legacy `IPs` from it;
+  `list`/`status` map it to the additive `results[].addresses[]` field (`lxm/result/v1`, no schema
+  bump). The list `IP` column remains IPv4-only; the status `IP Address:` line is the primary IPv4
+  from the same list. A status state-read failure is a warning and leaves the array empty instead of
+  failing the whole status command.
+- Specs/docs updated: `SPEC_MANIFEST` §4.2, `SPEC_RESULT`, `SPEC_CLI`, `docs/reference/manifest.md`,
+  `cli.md`, `results-and-exit-codes.md`, the mount how-to, and troubleshooting.
+
+**Independent review.** Both changes were reviewed by fresh, independent adversarial reviewers over
+three rounds (initial review, fix verification, final verification). Round-1 P0/P1 findings were
+fixed with regression tests: the Incus/LXD netmask field is a decimal CIDR prefix (not a dotted
+mask), status address-read failures must not fabricate a plan, `ExtractIPv4`'s global-only contract,
+targeted-driver identity provenance, deferred warnings on apply failure, and error annotations for
+provider-rejected mounts. Final round: **both reviewers returned SHIP/consensus with no remaining
+P0/P1/P2** (only cosmetic P3s, fixed). Evidence: `.scratch/review-53-54/{mount,address}-review.md`.

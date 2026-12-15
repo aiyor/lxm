@@ -219,3 +219,41 @@ func TestFakeDriver_TransportIdentity(t *testing.T) {
 		t.Errorf("TargetNode = %q, want node2", targeted.TargetNode())
 	}
 }
+
+func TestFakeDriver_GetInstanceAddresses(t *testing.T) {
+	ctx := t.Context()
+	driver := fake.New()
+	driver.Instances["multi"] = &provider.Instance{
+		Name:   "multi",
+		Status: "Running",
+		State: &provider.InstanceState{
+			Network: map[string]provider.InstanceStateNetwork{
+				"lo": {Addresses: []provider.InstanceStateNetworkAddress{
+					{Family: "inet", Address: "127.0.0.1", Scope: "host"},
+				}},
+				"eth0": {Addresses: []provider.InstanceStateNetworkAddress{
+					{Family: "inet", Address: "10.0.0.5", Netmask: "24", Scope: "global"},
+				}},
+				"eth1": {Addresses: []provider.InstanceStateNetworkAddress{
+					{Family: "inet6", Address: "fe80::1", Netmask: "64", Scope: "link"},
+				}},
+			},
+		},
+	}
+	addresses, err := driver.GetInstanceAddresses(ctx, "multi")
+	if err != nil {
+		t.Fatalf("GetInstanceAddresses: %v", err)
+	}
+	if len(addresses) != 2 {
+		t.Fatalf("addresses = %+v, want 2 non-loopback", addresses)
+	}
+	if addresses[0].Interface != "eth0" || addresses[0].Address != "10.0.0.5" || addresses[0].Prefix != 24 {
+		t.Errorf("eth0 address = %+v", addresses[0])
+	}
+	if addresses[1].Interface != "eth1" || addresses[1].Address != "fe80::1" || addresses[1].Scope != "link" || addresses[1].Prefix != 64 {
+		t.Errorf("eth1 address = %+v", addresses[1])
+	}
+	if _, err := driver.GetInstanceAddresses(ctx, "missing"); err == nil {
+		t.Fatal("expected an error for a missing instance")
+	}
+}
