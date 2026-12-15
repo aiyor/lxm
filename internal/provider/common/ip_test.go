@@ -80,6 +80,7 @@ func TestPrefixLength(t *testing.T) {
 		want    int
 	}{
 		{"inet", "24", 24}, // live Incus/LXD form (decimal CIDR)
+		{"inet", "0", 0},   // valid /0; JSON omits the zero prefix
 		{"inet", "32", 32},
 		{"inet6", "64", 64},
 		{"inet6", "128", 128},

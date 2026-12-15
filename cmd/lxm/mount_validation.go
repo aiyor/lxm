@@ -77,8 +77,12 @@ func resolveMountPlacement(ctx context.Context, svc provider.Driver, opts *cmdOp
 		probe := svc.UseTarget("")
 		localMember, err := probe.LocalMemberName(ctx)
 		if err != nil || localMember == "" {
+			detail := "the local daemon did not report a member name"
+			if err != nil {
+				detail = err.Error()
+			}
 			return mountPlacement{reason: fmt.Sprintf(
-				"this invocation targets cluster member %q, but this machine's member identity could not be verified (%v); validate on the member itself or omit target: on a local deployment", target, err)}
+				"this invocation targets cluster member %q, but this machine's member identity could not be verified (%s); validate on the member itself or omit target: on a local deployment", target, detail)}
 		}
 		if target != localMember {
 			return mountPlacement{reason: fmt.Sprintf(

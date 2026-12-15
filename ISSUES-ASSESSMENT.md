@@ -995,3 +995,11 @@ driver.
   failing the whole status command.
 - Specs/docs updated: `SPEC_MANIFEST` §4.2, `SPEC_RESULT`, `SPEC_CLI`, `docs/reference/manifest.md`,
   `cli.md`, `results-and-exit-codes.md`, the mount how-to, and troubleshooting.
+
+**Independent review.** Both changes were reviewed by fresh, independent adversarial reviewers over
+three rounds (initial review, fix verification, final verification). Round-1 P0/P1 findings were
+fixed with regression tests: the Incus/LXD netmask field is a decimal CIDR prefix (not a dotted
+mask), status address-read failures must not fabricate a plan, `ExtractIPv4`'s global-only contract,
+targeted-driver identity provenance, deferred warnings on apply failure, and error annotations for
+provider-rejected mounts. Final round: **both reviewers returned SHIP/consensus with no remaining
+P0/P1/P2** (only cosmetic P3s, fixed). Evidence: `.scratch/review-53-54/{mount,address}-review.md`.
