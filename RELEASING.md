@@ -77,7 +77,9 @@ Release-As: 1.6.1
 ```
 
 Use this sparingly; the normal path is to choose the correct conventional-commit type when
-squash-merging. You control **what** is released (release PR contents) and **when** (it is only
+squash-merging. If a squash-merge title under-reports the change (for example an additive API
+shipped under a `fix:` title), land the correction promptly — a small commit carrying the footer
+is enough — so release-please recomputes the pending release PR before it is merged. You control **what** is released (release PR contents) and **when** (it is only
 tagged when you merge the release PR).
 
 ## Private-key rotation
