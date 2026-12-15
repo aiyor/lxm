@@ -70,10 +70,21 @@ func resolveMountPlacement(ctx context.Context, svc provider.Driver, opts *cmdOp
 	if target != "" {
 		// A targeted driver's LocalMemberName is the daemon's target, not "the
 		// machine lxm runs on" (the same provenance trap the host-route
-		// resolver guards against in #46/#51). Do not trust it for local
-		// validation, even when it happens to equal the target name.
-		return mountPlacement{reason: fmt.Sprintf(
-			"this invocation is targeted at cluster member %q, so the provider cannot identify the machine running lxm; validate on the member itself or omit target: on a local deployment", target)}
+		// resolver guards against in #46/#51). Probe identity through an
+		// untargeted clone instead: on a local Unix socket that asks the local
+		// daemon for its own member name, which is authoritative for "this
+		// machine".
+		probe := svc.UseTarget("")
+		localMember, err := probe.LocalMemberName(ctx)
+		if err != nil || localMember == "" {
+			return mountPlacement{reason: fmt.Sprintf(
+				"this invocation targets cluster member %q, but this machine's member identity could not be verified (the local daemon did not report it); validate on the member itself or omit target: on a local deployment", target)}
+		}
+		if target != localMember {
+			return mountPlacement{reason: fmt.Sprintf(
+				"this invocation targets cluster member %q, but this machine is cluster member %q", target, localMember)}
+		}
+		return mountPlacement{validateLocally: true}
 	}
 
 	clustered, clusterErr := svc.IsClustered(ctx)
@@ -85,6 +96,18 @@ func resolveMountPlacement(ctx context.Context, svc provider.Driver, opts *cmdOp
 	}
 	// Standalone local daemon: the instance runs on this machine.
 	return mountPlacement{validateLocally: true}
+}
+
+// fleetHasMountSources reports whether any selected instance manifest declares
+// mounts. The placement probe and validation are skipped entirely otherwise, so
+// plans without mounts do not pay for provider identity calls.
+func fleetHasMountSources(configs []*config.Config) bool {
+	for _, conf := range configs {
+		if conf != nil && conf.Status != "absent" && len(conf.Mounts) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // validateFleetMountSources validates mount sources for the selected instance

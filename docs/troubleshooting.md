@@ -632,9 +632,11 @@ failed and lxm rolled the changes back best-effort; the step's `error` (and
 placement host`, or prints `mount source "..." ... was not validated` but continues.
 
 **Cause.** A mount source is a path on the member that runs the instance. lxm validates it locally
-only when placement is provably this machine (local untargeted daemon). For a remote endpoint, a
-cluster `target:`, or a scheduler-placed instance it cannot see the member's filesystem, so it warns
-and leaves the provider to enforce the path (issue #53). `status: absent` skips the check.
+only when placement is provably this machine (a standalone local untargeted daemon, or a target
+that the local daemon confirms is its own member via an untargeted identity probe). For a remote
+endpoint, a target on another member, or a scheduler-placed instance it cannot see the member's
+filesystem, so it warns and leaves the provider to enforce the path; the apply error adds a
+member-relative hint (issue #53). `status: absent` skips the check.
 
 **Fix.** Create the source directory on the member that runs the instance (or add the correct
 transport/target and re-run). For remote deployments use a member-absolute path rather than `~/...`,

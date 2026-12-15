@@ -130,9 +130,13 @@ continue and print an **unverified mount** warning such as:
 Warning: mount source "/srv/lab-harness/workspace" of instance "agent-a" was not validated: the placement host is unknown because no provider is available (offline plan); ensure the path exists on the host that runs the instance
 ```
 
-Create the directory **on the member** (or fix the path), then plan and apply. `status: absent`
-instances and `lxm compile` do not check host paths. Tilde sources are expanded against the lxm
-machine's home; use absolute member paths for remote placements.
+A targeted invocation is validated when the target is this machine (lxm asks the local daemon for
+its own member identity through an untargeted probe); a target on another member is treated as
+remote and warns. Create the directory **on the member** (or fix the path), then plan and apply.
+`status: absent` instances are skipped, and only the instance-lifecycle commands (`plan`, `apply`,
+`diff`) validate placement — `lxm compile`, `verify`, `ovs` and `script` never stat host paths.
+Tilde sources are expanded against the lxm machine's home; use absolute member paths for remote
+placements.
 
 ```text
 $ lxm plan config/dev.yaml

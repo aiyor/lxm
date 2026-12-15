@@ -111,7 +111,7 @@ func TestGetInventory_FallbacksAndIPs(t *testing.T) {
 			Network: map[string]provider.InstanceStateNetwork{
 				"eth0": {
 					Addresses: []provider.InstanceStateNetworkAddress{
-						{Family: "inet", Address: "10.0.0.15", Scope: "global"},
+						{Family: "inet", Address: "10.0.0.15", Netmask: "24", Scope: "global"},
 					},
 				},
 			},
@@ -159,7 +159,7 @@ func TestGetInventory_FallbacksAndIPs(t *testing.T) {
 		t.Fatalf("expected 1 structured address, got %+v", c3.Addresses)
 	}
 	addr := c3.Addresses[0]
-	if addr.Family != "inet" || addr.Address != "10.0.0.15" || addr.Interface != "eth0" || addr.Scope != "global" {
+	if addr.Family != "inet" || addr.Address != "10.0.0.15" || addr.Interface != "eth0" || addr.Scope != "global" || addr.Prefix != 24 {
 		t.Errorf("structured address = %+v", addr)
 	}
 	if len(c3.Snapshots) != 1 || c3.Snapshots[0] != "c3/snap1" {

@@ -136,10 +136,15 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 			// Mount sources live on the member that runs the instance, not
 			// necessarily on this machine (issue #53). Validate locally only
 			// when placement is provably local; otherwise warn and let the
-			// provider enforce it.
-			mountWarnings, mountErr := validateFleetMountSources(selectedConfigs, resolveMountPlacement(ctx, svc, opts, selectedConfigs))
-			if mountErr != nil {
-				return mountErr
+			// provider enforce it. Skip the provider identity probes entirely
+			// when no selected manifest mounts anything.
+			var mountWarnings []string
+			if fleetHasMountSources(selectedConfigs) {
+				var mountErr error
+				mountWarnings, mountErr = validateFleetMountSources(selectedConfigs, resolveMountPlacement(ctx, svc, opts, selectedConfigs))
+				if mountErr != nil {
+					return mountErr
+				}
 			}
 
 			if err := checkDiskExtensions(svc, selectedConfigs); err != nil {
@@ -295,10 +300,20 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 			lastApplyReport = report
 
 			if applyErr != nil {
+				if opts.format == "text" {
+					printWarnings(stderr, combinedPlan.Warnings, opts.quietWarnings)
+					if report != nil {
+						printWarnings(stderr, report.Warnings, opts.quietWarnings)
+					}
+				}
 				return &exitError{code: 1, err: applyErr}
 			}
 
 			if report != nil && report.ExitCode != 0 {
+				if opts.format == "text" {
+					printWarnings(stderr, combinedPlan.Warnings, opts.quietWarnings)
+					printWarnings(stderr, report.Warnings, opts.quietWarnings)
+				}
 				errMsg := "apply failed"
 				if len(report.Errors) > 0 {
 					errMsg = report.Errors[0].Message
@@ -437,10 +452,15 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 
 			// Mount sources are member-relative (issue #53): validate locally
 			// only when placement is provably this machine, otherwise warn and
-			// leave enforcement to the provider.
-			mountWarnings, mountErr := validateFleetMountSources(selectedConfigs, resolveMountPlacement(ctx, svc, opts, selectedConfigs))
-			if mountErr != nil {
-				return mountErr
+			// leave enforcement to the provider. Skip the provider identity
+			// probes entirely when no selected manifest mounts anything.
+			var mountWarnings []string
+			if fleetHasMountSources(selectedConfigs) {
+				var mountErr error
+				mountWarnings, mountErr = validateFleetMountSources(selectedConfigs, resolveMountPlacement(ctx, svc, opts, selectedConfigs))
+				if mountErr != nil {
+					return mountErr
+				}
 			}
 
 			provType := resolveProviderType(opts, svc, loaded)
@@ -629,9 +649,13 @@ func newDiffCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 			// Mount sources are member-relative (issue #53): validate locally
 			// only when placement is provably this machine, otherwise warn and
 			// leave enforcement to the provider.
-			mountWarnings, mountErr := validateFleetMountSources([]*config.Config{conf}, resolveMountPlacement(ctx, svc, opts, []*config.Config{conf}))
-			if mountErr != nil {
-				return mountErr
+			var mountWarnings []string
+			if fleetHasMountSources([]*config.Config{conf}) {
+				var mountErr error
+				mountWarnings, mountErr = validateFleetMountSources([]*config.Config{conf}, resolveMountPlacement(ctx, svc, opts, []*config.Config{conf}))
+				if mountErr != nil {
+					return mountErr
+				}
 			}
 
 			provType := resolveProviderType(opts, svc, []*config.Config{conf})
@@ -780,7 +804,7 @@ func newStatusCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 				// ports). Report it as a warning, like other advisory status
 				// detail.
 				warning := fmt.Sprintf("could not read instance addresses on %q: %v", name, addressErr)
-				lastComputedPlan = &plan.Plan{Schema: "lxm/plan/v1", Warnings: []string{warning}}
+				lastCommandWarnings = []string{warning}
 				if opts.format == "text" {
 					printWarnings(stderr, []string{warning}, opts.quietWarnings)
 				}

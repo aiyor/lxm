@@ -843,10 +843,18 @@ func (e *defaultExecutor) executeStep(ctx context.Context, step plan.Step, opts 
 		}
 		code, retryable := common.ClassifyError(opErr, "update")
 		errCodeStr := exitToErrorCode(code)
+		message := opErr.Error()
+		// Mount sources are resolved on the member that runs the instance, not
+		// on the machine running lxm (issue #53). When an instance mutation
+		// fails and the request carries host mounts, point at that contract so
+		// a remote provider's raw "source not found" is actionable.
+		if hint := mountSourceHint(step); hint != "" {
+			message += "; " + hint
+		}
 		return res, &ErrorInfo{
 			Code:      errCodeStr,
 			Container: step.Container,
-			Message:   opErr.Error(),
+			Message:   message,
 			Retryable: retryable,
 		}, nil
 	}
@@ -1884,6 +1892,37 @@ func (r *recipeExecution) needsStateWrite(completed []bool) bool {
 		}
 	}
 	return false
+}
+
+// mountSourceHint returns an actionable hint for a failed instance mutation
+// when the request carries host mounts (issue #53). Mount device names use the
+// plan's "mount<N>" convention; managed-volume disks use other names and are
+// not host paths, so they are ignored.
+func mountSourceHint(step plan.Step) string {
+	var devices map[string]map[string]string
+	if step.InstancesPost != nil && len(step.InstancesPost.Devices) > 0 {
+		devices = step.InstancesPost.Devices
+	} else if step.InstancePut != nil && len(step.InstancePut.Devices) > 0 {
+		devices = step.InstancePut.Devices
+	}
+	if len(devices) == 0 {
+		return ""
+	}
+	var sources []string
+	for name, props := range devices {
+		if !strings.HasPrefix(name, "mount") || props["type"] != "disk" {
+			continue
+		}
+		if source := props["source"]; strings.HasPrefix(source, "/") {
+			sources = append(sources, source)
+		}
+	}
+	if len(sources) == 0 {
+		return ""
+	}
+	slices.Sort(sources)
+	return fmt.Sprintf("mount source(s) %s are resolved on the member that runs the instance, not on the machine running lxm; verify they exist there",
+		strings.Join(sources, ", "))
 }
 
 func instanceRunning(inst *provider.Instance) bool {

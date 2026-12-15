@@ -961,11 +961,18 @@ driver.
 - `Config.Validate` no longer stats mount sources; it keeps the structural rules (absolute source,
   clean destination, required fields). A new `Config.ValidateMountSources(check)` applies the
   existence check only to a caller-chosen placement host.
-- `cmd/lxm/mount_validation.go` decides placement once per invocation: validate locally only for a
-  host-local, **untargeted** daemon that is either standalone or provably the placement member; skip
-  with an explicit warning for remote endpoints, a targeted driver, a clustered scheduler-placed
-  invocation, or an offline plan. A targeted driver's `LocalMemberName` is never trusted (same
-  provenance trap as #46/#51), so `target:`/`--target` runs warn rather than checking the controller.
+- `cmd/lxm/mount_validation.go` decides placement once per invocation: validate locally for a
+  host-local daemon that is standalone/untargeted, or for a **targeted** invocation whose target
+  equals the local daemon's own member identity (asked through an untargeted `UseTarget("")` probe
+  — never from the targeted connection's member name, the #46/#51 provenance trap). Remote endpoints,
+  a target on another member, a clustered scheduler-placed invocation, and offline plans skip the
+  stat with an explicit warning. The placement probe runs only when a selected manifest actually has
+  mounts.
+- `plan`/`apply`/`diff` validate selected instance manifests after provider resolution; `status:
+  absent` skips; other manifest-reading commands (`compile`, `verify`, `ovs`, `script`) are
+  structural-only. Apply failure paths print the deferred warnings before the error, and a create
+  failure on a step carrying `mount<N>` host mounts is annotated with the member-relative contract
+  and source paths.
 - `plan`/`apply`/`diff` validate the **selected** instance manifests after provider resolution and
   add unverified-mount warnings to plan/report/envelope warnings. `status: absent` instances skip
   the check (deletion must work from anywhere); `lxm compile` performs structural validation only.

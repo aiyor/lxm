@@ -232,10 +232,10 @@ func TestFakeDriver_GetInstanceAddresses(t *testing.T) {
 					{Family: "inet", Address: "127.0.0.1", Scope: "host"},
 				}},
 				"eth0": {Addresses: []provider.InstanceStateNetworkAddress{
-					{Family: "inet", Address: "10.0.0.5", Netmask: "255.255.255.0", Scope: "global"},
+					{Family: "inet", Address: "10.0.0.5", Netmask: "24", Scope: "global"},
 				}},
 				"eth1": {Addresses: []provider.InstanceStateNetworkAddress{
-					{Family: "inet6", Address: "fe80::1", Netmask: "ffff:ffff:ffff:ffff::", Scope: "link"},
+					{Family: "inet6", Address: "fe80::1", Netmask: "64", Scope: "link"},
 				}},
 			},
 		},

@@ -150,8 +150,10 @@ the instance has no state or no non-loopback address.
   `{family, address, prefix?, interface?, scope?}`.
   * `family` (`string`): `"inet"` or `"inet6"` as reported by the daemon.
   * `address` (`string`): the literal address (IPv4 or IPv6, no CIDR suffix).
-  * `prefix` (`int`, `omitempty`): prefix length derived from the daemon's netmask. Omitted when the
-    netmask is absent/malformed/non-contiguous (including a `/0`).
+  * `prefix` (`int`, `omitempty`): prefix length reported by the daemon's netmask field
+    (Incus/LXD report a decimal CIDR length such as `24`; the dotted/coloned mask form is accepted
+    for older/mock daemons). Omitted when absent/out of range/malformed/non-contiguous (including a
+    `/0`).
   * `interface` (`string`, `omitempty`): the instance interface the address belongs to (for example
     `eth0`).
   * `scope` (`string`, `omitempty`): daemon scope (`global`, `link`, `host`, `site`, …). Consumers

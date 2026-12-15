@@ -920,14 +920,18 @@ mounts:
 ### 4.2 Security Constraints (`#CleanMountPath`)
 * **Absolute Source Paths**: Mount `source` paths must be absolute (`source: =~"^/"`).
 * **Placement-aware existence (issue #53)**: A mount source is a path on the **member that runs the
-  instance**, which is not necessarily the machine running lxm. lxm checks existence locally only
-  when placement is provably this machine (host-local daemon and standalone/untargeted, or an
-  invocation explicitly running on the placement member without a targeted driver). For a remote
-  provider endpoint, a cluster `target:`, or a scheduler-placed instance (clustered provider without
-  `target:`), `plan`/`apply` skip the local `stat` and emit an **unverified mount** warning naming the
-  source and the placement reason; the provider remains the final authority and rejects a missing
-  path at instance create. `status: absent` instances skip the check (their mounts are not used).
-  `lxm compile` performs structural validation only and never stats host paths.
+  instance**, which is not necessarily the machine running lxm. `plan`/`apply`/`diff` check
+  existence locally only when placement is provably this machine: a host-local daemon that is
+  standalone/untargeted, or a targeted invocation whose target equals the local daemon's own member
+  identity (verified through an **untargeted identity probe**, never from a targeted connection's
+  member name). For a remote provider endpoint, a target on another member, or a scheduler-placed
+  instance (clustered provider without `target:`), they skip the local `stat` and emit an
+  **unverified mount** warning naming the source and the placement reason; the provider remains the
+  final authority and rejects a missing path at instance create, with lxm annotating the optimistic
+  apply error with the member-relative mount paths. `status: absent` instances skip the check (their
+  mounts are not used). Only the instance-lifecycle commands validate placement; `lxm compile`,
+  `verify`, `ovs`, `script` and other manifest-reading commands perform structural validation only
+  and never stat host paths.
 * **Tilde (`~`)**: `~/...` mount sources are expanded against the lxm process's home directory
   during load (authoring behavior, unchanged). When the placement is remote/unknown this expansion
   is reported in the unverified-mount warning; use a member-absolute path for remote deployments.

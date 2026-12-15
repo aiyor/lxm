@@ -34,12 +34,12 @@ func multiAddressFake(t *testing.T) *fake.FakeDriver {
 				},
 				"eth0": {
 					Addresses: []provider.InstanceStateNetworkAddress{
-						{Family: "inet", Address: "10.0.0.5", Netmask: "255.255.255.0", Scope: "global"},
+						{Family: "inet", Address: "10.0.0.5", Netmask: "24", Scope: "global"},
 					},
 				},
 				"eth1": {
 					Addresses: []provider.InstanceStateNetworkAddress{
-						{Family: "inet6", Address: "fe80::1", Netmask: "ffff:ffff:ffff:ffff::", Scope: "link"},
+						{Family: "inet6", Address: "fe80::1", Netmask: "64", Scope: "link"},
 					},
 				},
 			},
@@ -171,5 +171,8 @@ func TestRun_Status_AddressReadFailureWarns(t *testing.T) {
 	result := findResult(t, env, "multi")
 	if len(result.Addresses) != 0 {
 		t.Errorf("addresses should be empty after a state read failure: %+v", result.Addresses)
+	}
+	if strings.Contains(stdout.String(), `"steps": null`) {
+		t.Errorf("status warning must not fabricate a plan with null steps:\n%s", stdout.String())
 	}
 }

@@ -360,6 +360,10 @@ snapshots (`rebuild: WARNING — all instance snapshots will be permanently dest
   a later apply.
 
 ### 4.4 `lxm diff`
+**Mount sources (issue #53).** `diff` uses the same placement-aware mount validation as `plan`:
+it stats the source only when placement is provably this machine and emits an unverified-mount
+warning otherwise. Local missing sources remain `CONFIG_ERROR` (exit 3).
+
 Previews the reconciliation plan for a single target instance against a specific manifest file.
 
 ```bash

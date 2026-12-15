@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/aiyor/lxm/internal/provider"
@@ -54,12 +55,16 @@ func ExtractAddresses(networks map[string]provider.InstanceStateNetwork) []provi
 	return out
 }
 
-// ExtractIPv4 extracts the primary non-loopback IPv4 address from instance
-// network state. It is the single-address convenience used by GetIP and the
-// text status line; the result is deterministic (see PrimaryIPv4).
+// ExtractIPv4 extracts the first global, non-loopback IPv4 address from
+// instance network state. It is the single-address convenience used by GetIP
+// (SSH/run targets) and keeps its historical contract: a link-local or
+// otherwise non-global IPv4 is not a usable target. The deterministic order
+// comes from ExtractAddresses.
 func ExtractIPv4(networks map[string]provider.InstanceStateNetwork) (string, error) {
-	if ip := PrimaryIPv4(ExtractAddresses(networks)); ip != "" {
-		return ip, nil
+	for _, addr := range ExtractAddresses(networks) {
+		if addr.Family == "inet" && addr.Scope == "global" {
+			return addr.Address, nil
+		}
 	}
 	return "", fmt.Errorf("no global IPv4 address found")
 }
@@ -81,13 +86,26 @@ func PrimaryIPv4(addresses []provider.InstanceAddress) string {
 	return ""
 }
 
-// PrefixLength converts a daemon netmask string ("255.255.255.0",
-// "ffff:ffff:ffff:ffff::") into a prefix length. It returns 0 when the mask is
-// empty, malformed or non-contiguous (the JSON field is omitted then).
+// PrefixLength converts the daemon netmask field into a prefix length. Incus
+// and LXD report a decimal CIDR length in this field ("24", "64" — see
+// shared/api/network.go: "IP netmask (CIDR)"); accept that form and keep the
+// dotted/coloned-mask form as a fallback for older/mock daemons. It returns 0
+// when the value is empty, out of range for the family, malformed or
+// non-contiguous (the JSON field is omitted then).
 func PrefixLength(family, netmask string) int {
 	netmask = strings.TrimSpace(netmask)
 	if netmask == "" {
 		return 0
+	}
+	maxBits := 32
+	if family == "inet6" {
+		maxBits = 128
+	}
+	if prefix, err := strconv.Atoi(netmask); err == nil {
+		if prefix < 0 || prefix > maxBits {
+			return 0
+		}
+		return prefix
 	}
 	parsed := net.ParseIP(netmask)
 	if parsed == nil {

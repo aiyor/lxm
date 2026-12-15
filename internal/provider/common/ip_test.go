@@ -79,7 +79,13 @@ func TestPrefixLength(t *testing.T) {
 		netmask string
 		want    int
 	}{
-		{"inet", "255.255.255.0", 24},
+		{"inet", "24", 24}, // live Incus/LXD form (decimal CIDR)
+		{"inet", "32", 32},
+		{"inet6", "64", 64},
+		{"inet6", "128", 128},
+		{"inet", "33", 0}, // out of range for the family
+		{"inet6", "129", 0},
+		{"inet", "255.255.255.0", 24}, // legacy/mock mask form
 		{"inet", "255.255.255.255", 32},
 		{"inet6", "ffff:ffff:ffff:ffff::", 64},
 		{"inet6", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 128},
@@ -123,5 +129,13 @@ func TestExtractIPv4_KeepsLegacyContract(t *testing.T) {
 	}
 	if _, err := ExtractIPv4(nil); err == nil {
 		t.Fatal("expected an error when no IPv4 address exists")
+	}
+	linkLocal := map[string]provider.InstanceStateNetwork{
+		"eth0": {Addresses: []provider.InstanceStateNetworkAddress{
+			{Family: "inet", Address: "169.254.1.5", Scope: "link"},
+		}},
+	}
+	if ip, err := ExtractIPv4(linkLocal); err == nil || ip != "" {
+		t.Fatalf("ExtractIPv4 must keep the global-only contract, got %q, %v", ip, err)
 	}
 }

@@ -307,7 +307,9 @@ Usage:
 differences for that instance's first step as
 `Diff for instance <name> (action: <action>, changed: <bool>):`. It also prints the same `Recipes:`
 section as `plan` — even when the instance action is `noop`, because recipe drift is deliberately
-invisible in the instance action. Port diffs use `ports[<name>]` and
+invisible in the instance action. Mount sources are placement-aware as in `plan`/`apply`: diff
+validates them locally only when placement is provably this machine and prints the unverified-mount
+warning otherwise (issue #53). Port diffs use `ports[<name>]` and
 `ports[<name>].listen|connect|proto|nat` field names; socket diffs use `sockets[<name>]` and
 `sockets[<name>].listen|connect|bind|uid|gid|mode`.
 

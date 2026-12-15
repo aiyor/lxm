@@ -3,9 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/aiyor/lxm/internal/output"
 
 	"github.com/aiyor/lxm/internal/config"
 	"github.com/aiyor/lxm/internal/provider"
@@ -65,13 +70,13 @@ func TestResolveMountPlacement(t *testing.T) {
 			wantReason: "remote provider endpoint",
 		},
 		{
-			name: "targeted local endpoint is not trusted for identity",
+			name: "local endpoint targeted at this member validates (untargeted identity probe)",
 			driver: func() provider.Driver {
 				d := localFake()
 				d.LocalMemberNameValue = "lab"
 				return d.UseTarget("lab")
 			}(),
-			wantReason: "targeted at cluster member \"lab\"",
+			wantLocal: true,
 		},
 		{
 			name: "local endpoint targeted at another member skips",
@@ -80,7 +85,7 @@ func TestResolveMountPlacement(t *testing.T) {
 				d.LocalMemberNameValue = "lab"
 				return d.UseTarget("node2")
 			}(),
-			wantReason: "targeted at cluster member \"node2\"",
+			wantReason: `targets cluster member "node2", but this machine is cluster member "lab"`,
 		},
 		{
 			name: "clustered untargeted placement is scheduler-chosen",
@@ -109,6 +114,26 @@ func TestResolveMountPlacement(t *testing.T) {
 
 	if got := resolveMountPlacement(ctx, nil, opts, placementConfigs(t)); got.validateLocally {
 		t.Errorf("offline plan must not validate local mount sources: %+v", got)
+	}
+
+	// Manifest target: no --target flag, but the configuration carries the
+	// effective target. The local identity probe decides.
+	confTarget := []*config.Config{{Name: "dev-box", Status: "present", Target: "lab"}}
+	localLab := localFake()
+	localLab.LocalMemberNameValue = "lab"
+	if got := resolveMountPlacement(ctx, localLab, opts, confTarget); !got.validateLocally {
+		t.Errorf("manifest target equal to the local member must validate: %+v", got)
+	}
+	localNode2 := localFake()
+	localNode2.LocalMemberNameValue = "node2"
+	if got := resolveMountPlacement(ctx, localNode2, opts, confTarget); got.validateLocally {
+		t.Errorf("manifest target on another member must not validate: %+v", got)
+	}
+
+	// CLI --target is equivalent.
+	optsTarget := &cmdOptions{target: "lab"}
+	if got := resolveMountPlacement(ctx, localLab, optsTarget, placementConfigs(t)); !got.validateLocally {
+		t.Errorf("--target equal to the local member must validate: %+v", got)
 	}
 }
 
@@ -193,5 +218,102 @@ func TestRun_Apply_MountRemotePlacement_DoesNotReject(t *testing.T) {
 	}
 	if _, _, err := driver.GetInstance(t.Context(), "dev-box"); err != nil {
 		t.Errorf("expected fake provider to create the instance: %v", err)
+	}
+}
+
+// TestRun_Apply_MountRemoteProviderFailure_WarnsAndHints proves that a skipped
+// placement validation is still visible when the provider rejects the mount at
+// create time (issue #53 review P1-2).
+func TestRun_Apply_MountRemoteProviderFailure_WarnsAndHints(t *testing.T) {
+	dir := mountManifest(t, "/srv/lab-harness/workspace")
+	driver := remoteFake()
+	driver.CreateInstanceFunc = func(req provider.InstanceCreateRequest) error {
+		return errors.New("Failed to start device mount0: source path unavailable")
+	}
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"apply", dir}, &stdout, &stderr, driver)
+	if code == 0 {
+		t.Fatalf("apply returned 0, want failure. stderr: %s", stderr.String())
+	}
+	for _, want := range []string{
+		"was not validated",
+		"/srv/lab-harness/workspace",
+		"member that runs the instance",
+	} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("apply failure output missing %q:\n%s", want, stderr.String())
+		}
+	}
+}
+
+func TestRun_Plan_MountRemotePlacement_WarningInJSON(t *testing.T) {
+	dir := mountManifest(t, "/srv/lab-harness/workspace")
+	driver := remoteFake()
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"plan", dir, "--format", "json"}, &stdout, &stderr, driver); code != 0 {
+		t.Fatalf("plan returned %d: %s", code, stderr.String())
+	}
+	var env output.Envelope
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	found := false
+	for _, warning := range env.Warnings {
+		if strings.Contains(warning, "was not validated") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("JSON warnings must include the unverified mount warning: %v", env.Warnings)
+	}
+}
+
+func TestRun_Plan_MountRemotePlacement_QuietWarnings(t *testing.T) {
+	dir := mountManifest(t, "/srv/lab-harness/workspace")
+	driver := remoteFake()
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"plan", dir, "--quiet-warnings"}, &stdout, &stderr, driver); code != 0 {
+		t.Fatalf("plan returned %d: %s", code, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "was not validated") {
+		t.Errorf("--quiet-warnings must suppress the text warning: %s", stderr.String())
+	}
+}
+
+func TestRun_Diff_MountRemotePlacement_Warns(t *testing.T) {
+	dir := mountManifest(t, "/srv/lab-harness/workspace")
+	// The diff command needs a manifest and an instance name; the fake provider
+	// plans a create because no live instance exists.
+	driver := remoteFake()
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"diff", dir + "/dev.yaml", "dev-box"}, &stdout, &stderr, driver)
+	if code != 0 {
+		t.Fatalf("diff returned %d: %s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "was not validated") {
+		t.Errorf("diff must print the unverified mount warning: %s", stderr.String())
+	}
+}
+
+func TestRun_Plan_AbsentMountSourceSkipsValidation(t *testing.T) {
+	dir := mountManifest(t, "/definitely/not/a/local/mount")
+	// Rewrite the manifest as a deletion: no instance will use the mount.
+	writeFleetFile(t, dir, "dev.yaml", `schema: lxm/config/v2
+name: dev-box
+status: absent
+mounts:
+  - source: "/definitely/not/a/local/mount"
+    path: /work
+`)
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"plan", dir}, &stdout, &stderr, localFake()); code != 0 {
+		t.Fatalf("plan returned %d for status: absent: %s", code, stderr.String())
+	}
+}
+
+func writeFleetFile(t *testing.T, dir, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+		t.Fatalf("writing %s: %v", name, err)
 	}
 }

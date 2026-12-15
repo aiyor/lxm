@@ -178,8 +178,10 @@ the additive field to read when the type matters.
 
 `lxm list` and `lxm status` add `results[].addresses[]` (omitted when the instance has no state or
 no non-loopback address). Each entry is `{family, address, prefix?, interface?, scope?}`:
-`family` is `inet`/`inet6`, `address` is the literal address, `prefix` is the mask length derived
-from the daemon netmask (omitted when unknown, including `/0`), `interface` is the instance NIC name,
+`family` is `inet`/`inet6`, `address` is the literal address, `prefix` is the prefix length reported by
+the daemon's netmask field — Incus/LXD send a decimal CIDR length such as `24`; dotted/coloned mask
+forms are accepted as a fallback for older/mock daemons — and is omitted when unknown/out of range,
+including `/0`, `interface` is the instance NIC name,
 and `scope` is the daemon scope (`global`, `link`, `host`, …). Loopback interfaces/addresses are
 excluded; IPv6 link-local entries are included with `scope: "link"` so consumers can filter. Order is
 deterministic (interface, family, scope, address).
@@ -350,7 +352,7 @@ The interactive commands reject `--format json` with exit code 2, but they still
   "errors": [
     {
       "code": "CONFIG_ERROR",
-      "message": "config validation \"docs/examples/dev-station.yaml\": mount 0: source path \"/tmp/projects\" does not exist on host: stat /tmp/projects: no such file or directory",
+      "message": "config validation \"docs/examples/dev-station.yaml\": mount 0: source path \"/tmp/projects\" does not exist on the placement host: stat /tmp/projects: no such file or directory",
       "retryable": false
     }
   ],
