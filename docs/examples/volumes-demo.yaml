@@ -1,0 +1,13 @@
+schema: lxm/config/v2
+name: volumes-demo
+image: ubuntu:24.04
+groups: [demo]
+include:
+  - _volumes-base.yaml
+mounts:
+  - volume: demo-secrets
+    path: /run/secrets
+  - volume: demo-work
+    path: /work
+sudo: false
+inject_ssh_keys: false

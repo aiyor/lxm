@@ -1,0 +1,13 @@
+schema: lxm/config/v2
+name: device-demo
+image: ubuntu:24.04
+devices:
+  - name: kvm
+    type: unix-char
+    path: /dev/kvm
+  - name: fuse
+    type: unix-block
+    path: /dev/fuse
+    mode: "0660"
+sudo: false
+inject_ssh_keys: false

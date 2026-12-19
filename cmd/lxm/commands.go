@@ -96,6 +96,9 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 				loaded = append(loaded, conf)
 			}
 
+			if err := config.ValidateFleetVolumes(loaded); err != nil {
+				return &exitError{code: 3, err: err}
+			}
 			portWarnings, err := config.ValidateFleetPorts(loaded)
 			if err != nil {
 				return &exitError{code: 3, err: err}
@@ -117,6 +120,9 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 			selectedConfigs, err := sel.FilterConfigs(loaded)
 			if err != nil {
 				return &exitError{code: 5, err: err}
+			}
+			if err := config.ValidateFleetMountScopes(selectedConfigs, loaded); err != nil {
+				return &exitError{code: 3, err: err}
 			}
 
 			if opts.renameTo != "" && !info.IsDir() {
@@ -146,6 +152,7 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 					return mountErr
 				}
 			}
+			mountWarnings = append(mountWarnings, config.SharedWritableMountWarnings(selectedConfigs)...)
 
 			if err := checkDiskExtensions(svc, selectedConfigs); err != nil {
 				return err
@@ -395,6 +402,9 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 				loaded = append(loaded, conf)
 			}
 
+			if err := config.ValidateFleetVolumes(loaded); err != nil {
+				return &exitError{code: 3, err: err}
+			}
 			portWarnings, err := config.ValidateFleetPorts(loaded)
 			if err != nil {
 				return &exitError{code: 3, err: err}
@@ -416,6 +426,9 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 			selectedConfigs, err := sel.FilterConfigs(loaded)
 			if err != nil {
 				return &exitError{code: 5, err: err}
+			}
+			if err := config.ValidateFleetMountScopes(selectedConfigs, loaded); err != nil {
+				return &exitError{code: 3, err: err}
 			}
 
 			liveSnapshots := make(map[string]*plan.InstanceSnapshot)
@@ -462,6 +475,7 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 					return mountErr
 				}
 			}
+			mountWarnings = append(mountWarnings, config.SharedWritableMountWarnings(selectedConfigs)...)
 
 			provType := resolveProviderType(opts, svc, loaded)
 			reconciler := plan.NewReconcilerWithProvider(provType)

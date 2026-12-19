@@ -236,10 +236,11 @@ normalized rules within one manifest ⇒ exit 3, identical rules across fleet ma
 replaces the base object, so keep `allow`/`ingress_allow` together in the same layer.
 
 ### 3.8 List Directives (`remove` and `replace`)
-List fields (`mounts`, `networks`, `recipes`, `disks`, `ports`, `sockets`) concatenate by default;
-`ports`, `sockets` and `disks` use name-identity merging (a same-named overlay entry replaces the
-base entry wholesale), while the other lists concatenate. Inheritance behavior can be modified
-using directives:
+List fields (`mounts`, `networks`, `recipes`, `disks`, `ports`, `sockets`, `devices`) concatenate
+by default; `ports`, `sockets`, `disks` and `devices` use name-identity merging (a same-named
+overlay entry replaces the base entry wholesale), while the other lists concatenate. Fleet-scoped
+maps (`volumes`, `image_remotes`, `hosts`) merge key-wise (overlay wins). Inheritance behavior can
+be modified using directives:
 
 ```yaml
 remove:
@@ -248,6 +249,8 @@ remove:
   disks: ["data"]
   ports: ["dns"]
   sockets: ["agent"]
+  devices: ["kvm"]
+  volumes: ["old-shared"]
 replace:
   networks:
     - name: eth0
@@ -261,6 +264,8 @@ replace:
     - {name: web, listen: 127.0.0.1:8080, connect: 127.0.0.1:80}
   sockets:
     - {name: broker, listen: "unix:/run/broker.sock", connect: "unix:/run/host-broker.sock", bind: instance}
+  devices:
+    - {name: kvm, type: unix-char, path: /dev/kvm}
 ```
 
 * **`remove` Matching**: `remove.mounts` matches by normalized destination path (`filepath.Clean`),
@@ -268,8 +273,9 @@ replace:
   (the path as written in `scripts:`/the shorthand, compared with `filepath.Clean`; matching a
   recipe's metadata `name` is **not** implemented — remove by the referenced path instead),
   `remove.disks` matches by
-  disk `name`, `remove.ports` matches by port `name`, and `remove.sockets` matches by socket
-  `name`. Non-matching `remove` directives fail compilation with **exit code 3**.
+  disk `name`, `remove.ports` matches by port `name`, `remove.sockets` matches by socket
+  `name`, and `remove.devices`/`remove.volumes` match by manifest name. Non-matching `remove`
+  directives fail compilation with **exit code 3**.
 * **`replace` Directive**: Completely replaces inherited list items with the newly declared items.
 * **`ports` merge**: same-named entries replace wholesale (omitted fields reset to defaults; `nat`
   does not leak from the base); duplicate names within one source layer are rejected before
@@ -280,6 +286,11 @@ replace:
   resets to `host`, an omitted `uid`/`gid`/`mode` resets to the daemon default, `remove.sockets`
   drops by name, an empty `replace.sockets: []` is a no-op, and duplicate names within one source
   layer are rejected before merging.
+* **`devices` merge**: name-identity whole-entry replacement like `ports`/`sockets`; duplicate
+  names within one layer are rejected, `remove.devices` drops by name, and a non-empty
+  `replace.devices` wins over the same manifest's local list.
+* **`volumes` merge**: key-wise overlay-wins within an include chain, like `image_remotes`;
+  `remove.volumes` deletes by name (a missing name is exit 3).
 
 ### 3.9 Data Disks (`disks` / VM-only)
 
@@ -890,9 +901,158 @@ host_routes:
 
 ---
 
+### 3.18 Mount Volumes & Tenant Scope (`volumes:` / fleet-scoped, issue #60)
+
+`volumes:` is a fleet-scoped registry of mount sources with attached policy and an optional tenant
+scope. It is normally declared once in an included base manifest. Instances reference an entry by
+name; an instance may only use a scoped volume when its `groups:` contains the volume's `scope`.
+
+```yaml
+volumes:
+  acme-secrets:
+    source: /srv/clients/acme/secrets    # absolute member path (required)
+    readonly: true
+    scope: acme                          # group name; empty/omitted = shared
+  acme-work:
+    source: /srv/clients/acme/work
+    shift: true
+    recursive: true
+    scope: acme
+```
+
+```yaml
+mounts:
+  - {volume: acme-secrets, path: /run/secrets}
+  - {volume: acme-work,    path: /work}
+```
+
+| Field | Type | Default | Rules |
+| :-- | :-- | :-- | :-- |
+| *(map key)* | string | — required | `=~"^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$"` (1–31 chars, starts with a lowercase letter, ends alphanumeric); stable reference. Duplicate name across loaded manifest trees with a different definition ⇒ exit 3 (`ValidateFleetVolumes`); identical base-include duplicates are allowed. |
+| `source` | string | — required | Absolute member path after tilde/template expansion; follows the #53 placement-aware validation rules. |
+| `readonly` | bool | `false` | Attached to every mount that references the volume. Literal mounts inherit nothing. |
+| `recursive` | bool | `false` | Same. |
+| `shift` | bool | `true` | Same; explicit `false` disables idmapping. |
+| `scope` | string | — (shared) | Group name. An instance referencing this volume must list `scope` in its `groups:` or configuration fails with exit 3. |
+
+* **Resolution.** A volume mount object is `{volume, path}` only. The loader resolves
+  source/readonly/recursive/shift from the registry; `volume` and `source` are mutually exclusive and
+  a volume mount cannot override policy. The resolved plan/diff/apply surface is an ordinary mount
+  (`mount<N>` disk device), so provider reconciliation is unchanged. `lxm compile` preserves the
+  registry and references; the next load resolves them.
+* **Scope enforcement.** Missing volume, scope mismatch, or a volume reference carrying
+  source/policy fields is a config error (exit 3), e.g.
+  `instance "acme-mobile" (groups: [acme]) mounts volume "beta-secrets" declared for scope "beta"`.
+* **Literal-mount guard.** A literal `source:` equal to or under a registered **scoped** volume's
+  source is checked against the instance's groups too, both in the manifest's own include tree and
+  across the loaded fleet's scoped roots (`plan`/`apply`; `diff` sees one manifest). This closes a
+  cross-tenant copy-paste even before every manifest adopts `volume:`. Literal mounts outside all
+  registered scoped volume roots remain allowed. If the fleet declares **no** scoped volumes,
+  lxm has no tenant-root information and literal mounts are unconstrained — that is the documented
+  boundary-requires-registry rule, not a silent enforcement success; declare a scoped volume for
+  each tenant root. `_`-prefixed bases are discovered by the directory loader only through
+  `include:` (or a top-level base path) rather than as fleet instances, so the leaf must include the
+  registry base for the local check to see it; the loaded-fleet union covers non-`_` manifests in
+  the invocation. Ambiguous registrations (same source with different scopes) are exit 3.
+* **Deletion / trust boundary.** `status: absent` manifests skip volume/scope resolution entirely, like #53's
+  placement check, so a stale or currently-forbidden mount cannot block deletion. Volume definitions
+  are trust anchors: a leaf can declare a differently named volume pointing at any absolute member
+  path (fleet conflict detection is by name/source ambiguity, not an ownership proof). Review volume
+  registries and do not let untrusted tenants author manifests; `scope` is an admission constraint,
+  not a filesystem sandbox.
+* **Shared-writable warning.** Across the selected instance manifests, two or more distinct
+  instances mounting the same source read-write emit a deterministic plan/apply warning
+  (`instances a, b mount "…" read-write; concurrent writes are not coordinated by the filesystem`).
+  It is advisory only; read-only sharing is not warned. `status: absent` instances are ignored.
+* **Inheritance.** `volumes:` merges key-wise within an include chain (overlay wins) and supports
+  `remove.volumes`. Mounts keep their existing concat/`remove.mounts`/`replace.mounts` semantics
+  (a volume mount is matched in `remove` by its container `path`). The registry is policy metadata:
+  lxm never creates or deletes the host directory, and scope is an admission constraint, not
+  filesystem isolation.
+
+### 3.19 Device Passthrough (`devices:` / instance-scoped, issue #59)
+
+`devices:` exposes the provider's `unix-char` and `unix-block` devices to a container so a host
+device node can be passed through with the daemon's ownership shift (the case a bind-mounted
+`/dev/kvm` cannot express). The provider key is `device-<name>`; that prefix is reserved for lxm.
+
+```yaml
+devices:
+  - name: kvm
+    type: unix-char
+    path: /dev/kvm
+    source: /dev/kvm        # optional; defaults to path
+    mode: "0660"            # optional provider mode string
+    uid: 0                  # optional
+    gid: 0                  # optional
+    required: true           # optional
+```
+
+| Field | Type | Default | Rules |
+| :-- | :-- | :-- | :-- |
+| `name` | string | — required | `=~"^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$"`; identity within the manifest. Provider device key is `device-<name>`. |
+| `type` | string | — required | `unix-char` \| `unix-block`. Other provider device types are rejected by the closed schema (future additive types). |
+| `path` | string | — required | Absolute container device path, not `/`. |
+| `source` | string | `path` | Optional absolute host path; existence/type/permissions are **member state** and are validated by the provider, not locally (#53 rule). |
+| `mode` | string | provider default | Optional provider mode string (e.g. `"0660"`); passed through. |
+| `uid` / `gid` | int | provider default | Optional non-negative ids; passed through. |
+| `required` | bool | `true` (Incus/LXD `IsTrueOrEmpty`) | Optional provider `required` flag; absent and `true` canonicalise identically, so a matching device plans `noop`. |
+
+* **Lifecycle.** Devices are rebuilt from the manifest into every create and update payload.
+  Adding/updating/removing a device is a normal in-place PUT, never a recreate; a retired
+  `device-<name>` is omitted from the desired device map and therefore deleted by the daemon.
+  Foreign devices (keys outside `device-*`) are preserved where their existing reconciler does
+  (NICs, mounts and data disks are rebuilt by their own blocks; other foreign keys pass through).
+* **Idempotence.** Plan compares the managed fields (type/path/source/mode/uid/gid/required) and
+  ignores provider-computed keys (`major`, `minor`, …); a matching device plans `noop`. Removing
+  the manifest entry plans `update` with `devices[<name>]` removed.
+* **Inheritance.** Name-identity merge within an include chain (whole-entry replacement); supports
+  `remove.devices` and `replace.devices`.
+* **Validation split.** Local checks are structural only (name, type enum, absolute non-root paths,
+  uid/gid range). The provider remains the authority for host-node existence/type and capability;
+  no `os.Stat` happens on the lxm machine. Raw provider device types (`gpu`, `pci`, `usb`,
+  `unix-hotplug`) are out of scope in this increment.
+
+---
+
+### 3.20 Provider Instance Config Passthrough (`config:` / issue #59 enabler)
+
+`config:` is an explicit, closed map of provider instance-config keys lxm does not model with typed
+fields. It exists because the #59 motivating workload also needs `security.nesting: "true"`, which
+the v2 schema previously could not express. Values are provider vocabulary and are passed through
+verbatim; lxm validates structure and ownership only.
+
+```yaml
+config:
+  security.nesting: "true"     # quote booleans/numbers: the map is map[string]string
+  raw.lxc: |
+    lxc.cgroup2.devices.allow = c 10:232 rwm
+```
+
+* **Ownership.** lxm records the declared keys in the instance config marker
+  `user.lxm.config.keys` (sorted, comma-separated). Plan/apply set declared keys and, when a key is
+  removed from the manifest, delete only keys listed in that marker. Adopted/live keys not in the
+  marker are never touched. The marker is internal state, not an authoring key.
+* **Reserved keys (exit 3).** A manifest may not set keys lxm manages or the provider owns:
+  `limits.cpu`, `limits.memory`, `limits.disk`, `limits.memory.hugepages`, `boot.mode`, `raw.qemu`,
+  `user.user-data`, `user.network-config`, the `user.lxm.*` namespace (including the marker),
+  `volatile.*`, `image.*`, and the VM boot keys `security.secureboot`/`security.csm` (use
+  `vm.boot_mode`). Use the typed fields (`limits:`, `vm:`, `cloud-init:`, `network-config:`) for
+  those. Empty values are rejected: remove the key instead. A declared key that already matches an
+  adopted live value triggers an ownership-only update (`config[<key>].owned`) so a later removal
+  can retire it.
+* **Reconciliation.** `config[<key>]` diffs are plan-visible; a declared/removed/changed key plans an
+  in-place `update`, never a recreate. Plan re-runs are idempotent; unknown provider keys are
+  rejected by the daemon at create/update (the provider remains the authority, matching #53/#59).
+* **Security.** This is an escape hatch: it can grant provider privileges (nesting, raw LXC snippets,
+  device cgroups). Use it deliberately, prefer least privilege, and keep the fleet manifests under
+  review; it is not a tenant boundary (see `volumes:` for mount-scope admission).
+
+---
+
 ## 4. Mount Authoring & Security Rules
 
-`lxm` supports four mount authoring styles, all of which normalize into canonical `#MountObjResolved` representations:
+`lxm` supports four **literal** mount authoring styles plus the volume-reference object; all normalize into the canonical resolved mount representation used by plan/apply:
 
 ### 4.1 Authoring Styles
 ```yaml

@@ -156,6 +156,33 @@ $ lxc config show mount-demo
     type: disk
 ```
 
+## Tenant-scoped volumes (issue #60)
+
+For multi-client fleets, declare host directories once in a fleet-scoped `volumes:` registry and
+reference them by name. A scoped volume may only be referenced by instances whose `groups:`
+contains its `scope`, and a literal mount under another tenant's registered scoped root is rejected
+at `plan`/`apply` time (exit 3):
+
+```yaml
+# _base.yaml
+volumes:
+  acme-secrets:
+    source: /srv/clients/acme/secrets
+    readonly: true
+    scope: acme
+
+# acme-mobile.yaml
+groups: [acme]
+mounts:
+  - {volume: acme-secrets, path: /run/secrets}
+```
+
+Two selected instances mounting the same source read-write produce an advisory plan/apply warning
+(shared writes are valid but uncoordinated). The registry is the enforcement mechanism: a fleet that
+declares no scoped volumes has no tenant-root information, so declare one scoped volume per tenant
+root. See [Manifest reference — Volumes](../reference/manifest.md#volumes-tenant-scoped-mount-sources)
+and the [volumes example](../examples/volumes-demo.yaml).
+
 ## When things go wrong
 
 | Error | Cause | Fix |

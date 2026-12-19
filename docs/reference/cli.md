@@ -119,6 +119,11 @@ Usage:
   provider enforces it at create. Failed applies print the deferred warnings before the error, and a
   create/update/recreate failure on a step carrying host mounts adds the member-relative source
   paths and a hint to the error. A local missing source is exit `3`.
+* **Volumes, devices, and provider config (issues #60, #59).** Scope violations are config errors
+  (exit `3`) before any mutation. Device add/change/remove is an in-place update; a provider
+  rejection of the host device is surfaced in the apply error/result. Explicit `config:` keys are
+  reconciled in place through the `user.lxm.config.keys` marker (reserved keys exit `3`). Shared
+  read-write sources print the same warning as `plan`.
 * `apply` does **not** print the plan headline; it prints a single applied-changes line when it
   finishes (see below). Run `lxm plan` first when you want the full summary. Raw-OVS steps (`ovs:`)
   execute before the network/instance phases; network staging runs inside the daemon phase; host
@@ -214,6 +219,18 @@ selector matches nothing.
   remote endpoint, a target on another member, or a scheduler-placed instance it prints an
   **unverified mount** warning and leaves enforcement to the provider. A local missing source is
   exit `3`. See [Mounting host directories](../howto/mount-host-dirs.md).
+* **Volume scopes and shared-writable sources (issue #60).** `volumes:` references are resolved
+  during load; using a volume whose `scope:` is not in the instance's `groups:` is exit `3`, as is a
+  literal mount equal to/under another tenant's registered scoped root. Two or more selected
+  instances mounting the same source read-write add a deterministic warning to the plan. See
+  [Manifest reference — Volumes](manifest.md#volumes-tenant-scoped-mount-sources).
+* **Device passthrough (issue #59).** `devices:` changes appear as `devices[<name>]` diffs and plan
+  an in-place `update` (never a recreate). The provider, not lxm, checks that the host device exists
+  and is usable on the member. See [Manifest reference — Device passthrough](manifest.md#device-passthrough-devices).
+* **Provider config passthrough (issue #59 enabler).** Explicit `config:` keys (for example
+  `security.nesting`) appear as `config[<key>]` diffs and are reconciled in place via the internal
+  `user.lxm.config.keys` ownership marker; lxm-managed/reserved keys are exit `3`. See
+  [Manifest reference — Provider config](manifest.md#provider-config-passthrough-config).
 * **Headline.** The summary line folds every executable plane — instance steps, network steps
   (`vswitches:`/`network_policy:`), raw-OVS steps (`ovs:`), and fleet host-route steps
   (`host_routes:` plus routes derived from member-homed vswitch segments) — into the same counters:
@@ -312,7 +329,8 @@ differences for that instance's first step as
 section as `plan` — even when the instance action is `noop`, because recipe drift is deliberately
 invisible in the instance action. Mount sources are placement-aware as in `plan`/`apply`: diff
 validates them locally only when placement is provably this machine and prints the unverified-mount
-warning otherwise (issue #53). Port diffs use `ports[<name>]` and
+warning otherwise (issue #53). Volume scope violations are exit `3`; device changes appear as
+`devices[<name>]` diffs (issues #60, #59). Port diffs use `ports[<name>]` and
 `ports[<name>].listen|connect|proto|nat` field names; socket diffs use `sockets[<name>]` and
 `sockets[<name>].listen|connect|bind|uid|gid|mode`.
 

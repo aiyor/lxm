@@ -1,0 +1,14 @@
+schema: lxm/config/v2
+base: true
+volumes:
+  demo-secrets:
+    source: /srv/demo/secrets
+    readonly: true
+    scope: demo
+  demo-work:
+    source: /srv/demo/work
+    shift: true
+    recursive: true
+    scope: demo
+sudo: false
+inject_ssh_keys: false

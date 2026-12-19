@@ -1003,3 +1003,221 @@ mask), status address-read failures must not fabricate a plan, `ExtractIPv4`'s g
 targeted-driver identity provenance, deferred warnings on apply failure, and error annotations for
 provider-rejected mounts. Final round: **both reviewers returned SHIP/consensus with no remaining
 P0/P1/P2** (only cosmetic P3s, fixed). Evidence: `.scratch/review-53-54/{mount,address}-review.md`.
+
+---
+
+## Q. Open-issue assessment — #59, #60 (2026-12-20)
+
+Both issues are feature requests from the same operator and are verified against **1.11.0**
+(`7c538a2`). They are independent but share the mount/device surface: #59 asks for a manifest
+surface lxm lacks, #60 asks lxm to use the surface it has as a security boundary.
+
+**#59 — device passthrough (`unix-char`).** Reproduced by inspection: `Config` has `config:`,
+`mounts:`, `limits:`, `networks:`, `disks:`, `ports:`, `sockets:` but no `devices:`; the v2 CUE
+authoring schema rejects `devices:` as an unknown key. `config.raw.lxc` is not a workaround because
+a bind-mounted device node carries host-root ownership and is unusable in an unprivileged
+container; only the provider's `unix-char` device performs the ownership shift. `/dev/kvm` is the
+motivating case (Android build unit); `/dev/fuse` and serial devices are the same shape.
+
+**#60 — mount scope.** Reproduced on 1.11.0: `groups: [acme]` plus
+`mounts: [{source: /srv/clients/beta/secrets, ...}]` plans cleanly; the only warning is #53's
+unrelated "source not validated" notice. Two instances mounting the same source read-write also
+plan silently. lxm sees the whole mount graph but does not use it as an admission boundary.
+
+### Q.1 #59 — design options
+
+| Option | Assessment |
+| :-- | :-- |
+| A. Fully generic `devices:` map pass-through (any provider type, arbitrary config map) | Maximum future coverage, but lxm would own an open-ended provider vocabulary, be unable to offer a closed schema, and make plan diff/ownership rules type-agnostic and under-specified. |
+| B. Typed `devices:` list for the two Unix device types (`unix-char`, `unix-block`) with the provider's documented fields | **Recommended.** Covers the actual gap (`/dev/kvm`, `/dev/fuse`, serial); closed schema; common shape; the same machinery can grow `gpu`/`pci`/`usb` later under explicit types. |
+| C. Document `raw.lxc` only | Rejected by the issue's evidence (ownership/permission failure); not a fix. |
+| D. A host-device registry with scopes | Over-engineered for this issue; no provider object to reconcile beyond the instance device map. |
+
+**Shipped design (B).**
+
+```yaml
+devices:
+  - name: kvm                 # required, stable identity, max 31 [a-z0-9-]
+    type: unix-char           # unix-char | unix-block
+    path: /dev/kvm            # required container path
+    source: /dev/kvm          # optional host path; defaults to path
+    mode: "0666"              # optional provider mode string
+    uid: 0                    # optional
+    gid: 0                    # optional
+    required: true            # optional
+```
+
+* **Ownership.** Provider device keys are `device-<name>`. The prefix is reserved for lxm (the
+  same discipline as `mount*`, `disk-*`, `proxy-*`, `socket-*`), so remove/retire is safe and
+  idempotent; a foreign device using the reserved prefix is documented as unsupported. Desired
+  devices are rebuilt from the manifest on create and update; foreign non-`device-` devices are
+  preserved verbatim.
+* **Lifecycle.** Devices diff in place (`devices[<name>]`) and an update is a normal PUT, never a
+  recreate. Removing a device from the manifest removes the `device-<name>` key from the PUT,
+  which is how Incus/LXD deletes it. A test pins the update-not-recreate behaviour.
+* **Validation split.** Local checks are structural only (name, type enum, absolute non-root
+  `path`/`source`, mode/uid/gid shape). Whether the host node exists, is the right kind, and can be
+  passed through is provider/member state; the provider rejects it at create/update, matching
+  #53's placement rule. No `os.Stat` is performed.
+* **Inheritance.** Name-identity merge within an include chain (including `replace.devices` and
+  `remove.devices`), mirroring `disks:`/`ports:`/`sockets:`.
+* **Out of scope (documented).** `gpu`, `pci`, `usb`, `unix-hotplug`, `proxy`, and `disk` as raw
+  device types; `proxy`/port publishing already has `ports:`, data disks have `disks:`. Future
+  types require a schema addition rather than an escape hatch.
+
+### Q.2 #60 — design options
+
+| Option | Assessment |
+| :-- | :-- |
+| A. Fleet-scoped `volumes:` registry with `scope:` and instance `mounts: [{volume: ..., path: ...}]` | **Recommended.** Implements the issue's main proposal; removes copy-paste, attaches policy once, and gives a natural place for future owner/mode constraints. |
+| B. `mount_root:` prefix only | Simpler, but a single root cannot express several tenants; it also breaks existing absolute-source manifests unless declared, and does not name the policy. Could be a follow-up convenience, not the primary fix. |
+| C. Hard-code `/srv/clients/<group>` | Too opinionated for a general tool; rejected. |
+| D. Require every mount to use a volume reference | Breaks all existing manifests and the literal-source examples; not required to close the leak for registered tenant roots. |
+
+**Shipped design (A), with the literal-source guard and shared-writable warning.**
+
+```yaml
+volumes:                         # fleet-scoped (typically in an included _base.yaml)
+  acme-secrets:
+    source: /srv/clients/acme/secrets
+    readonly: true
+    scope: acme                  # optional; empty = shared/unrestricted
+  acme-work:
+    source: /srv/clients/acme/workspace
+    shift: true
+    scope: acme
+
+# instance
+groups: [acme]
+mounts:
+  - {volume: acme-secrets, path: /run/secrets}
+  - {volume: acme-work,    path: /work}
+```
+
+* **Resolution.** A volume mount object is `{volume, path}` only; source/readonly/recursive/shift
+  come from the registry (policy attaches once). The loader resolves it into the ordinary resolved
+  `Mount` after merge, so the rest of plan/apply/diff/standalone behavior is unchanged. `volume:`
+  and `source:` are mutually exclusive.
+* **Scope rule.** An instance may use a scoped volume only when its `groups:` contains the
+  volume's `scope`; otherwise config validation fails (exit 3) with an error naming the instance,
+  its groups, the volume and the scope. Unscoped volumes are shared. Scope does not imply OS
+  isolation — it is an admission constraint on lxm's mount graph.
+* **Literal-mount guard.** For registered scoped volumes, a literal `source:` equal to or under a
+  scoped volume's source is also checked against the instance's groups. This closes the exact
+  cross-tenant typo in the report even if an operator keeps a literal mount, instead of requiring
+  a flag day. Literal mounts outside all registered scoped roots remain allowed (backward
+  compatible, documented limitation).
+* **Inheritance.** Volumes merge key-wise within an include chain (overlay wins) and support
+  `remove.volumes`; mounts keep their existing concat/replace/remove semantics. Fleet-wide
+  duplicate definitions with the same name but different policy are rejected (`ValidateFleetVolumes`).
+* **Shared writable source warning.** Across the selected instance manifests, a source mounted
+  read-write by two or more distinct instances produces a deterministic plan/apply warning
+  (`instances a, b mount "…" read-write; concurrent writes are not coordinated by the
+  filesystem`). Read-only sharing is deliberately not warned. This is advisory, never an error.
+* **Out of scope.** Filesystem-level isolation/quota, ownership (`uid/gid`) policy, per-volume
+  `mode`, and dynamic volume creation. The registry is policy metadata only; lxm still treats the
+  source as a member-local host path (#53 rules apply).
+
+### Q.3 Implementation file map and acceptance criteria
+
+| Area | Change |
+| :-- | :-- |
+| Schema | `internal/config/schemas/v2.cue`: authoring/resolved `devices`, `volumes`, `config`, volume-mount union, `remove`/`replace` entries, device/volume grammar. |
+| Config | `internal/config/config.go`: `Config.Devices`/`Volumes`/`Config` (passthrough), `Mount.Volume`, merge/remove/replace, validation/resolution; new `internal/config/{devices,volumes,instance_config}.go`; `ValidatePostMerge` volume resolution + scope; `validateCommon` device/volume/config structural checks; tilde expansion for volume sources; `SourceTilde` propagation. |
+| Plan | `internal/plan/devices.go` + `internal/plan/instance_config.go`: desired device/config build, live scan, ownership prefix/marker, equality/diff; hook into `buildInstancesPost`/`buildInstancePut`/`computeDiffs`. |
+| Commands | plan/apply append `SharedWritableMountWarnings(selectedConfigs)` and fleet volume conflict validation; selector/filter semantics respected. |
+| Docs/specs | `SPEC_MANIFEST.md` §3.18/§3.19/§3.20, `docs/reference/manifest.md`, `SPEC_CLI.md` + `docs/reference/cli.md` plan/apply/diff, mount how-to, troubleshooting, new docs examples, `README`, `TESTING.md`; assessment implementation record. |
+| Tests | Device create/update/retire/in-place/idempotence/foreign preservation/prefix collision/inheritance/schema; volume resolution/scope pass+fail/unknown/mutual-exclusion/literal-root guard/shared-writable warning/readonly no-warning/inheritance/compile; CLI plan/apply JSON+text warnings and exit codes; docs CI gates. |
+
+Acceptance criteria:
+1. The #59 manifest (`devices: [{name: kvm, type: unix-char, path: /dev/kvm}]`) creates the device
+   on create, updates it in place on change, and removes it when deleted; re-plan is idempotent;
+   a second apply makes no change; existing foreign devices survive.
+2. The #60 repro fails at config validation when `groups: [acme]` mounts a source under a
+   volume scoped to `beta`; a matching `acme` volume resolves and applies; unknown volume names,
+   scope mismatches, both source+volume, and shared writable sources behave as specified.
+3. No `/dev/kvm` or host-path stat happens on the lxm machine (#53 rule); provider remains the
+   authority for device existence/type.
+4. Docs describe exactly what is and is not enforced (including literal mounts outside registered
+   scoped roots), with examples and exit codes.
+5. All local gates pass: gofmt, vet, golangci-lint, `go test ./...`, `go test -race ./...`, docs
+   usage/compile/plan/doctor, `mkdocs --strict`, link check.
+6. Independent adversarial reviewers reach consensus after the fix loop; implementation record in
+   §Q.5.
+
+### Q.4 Open questions resolved before implementation
+
+* **Premise correction:** the issue's `config: {security.nesting: "true"}` line is *not* actually
+  expressible in the v2 schema today (CUE rejects the unknown `config` key). Because the motivating
+  Android/KVM workload depends on it, this batch also ships a minimal, ownership-marked `config:`
+  provider-config passthrough: declared keys are diffed as `config[<key>]`, tracked in
+  `user.lxm.config.keys`, and lxm-managed/reserved keys (`user.lxm.*`, `volatile.*`, `image.*`,
+  limits/boot/cloud-init keys) are rejected exit 3. This also corrects the issue's environment
+  claim without broadening to arbitrary provider device types.
+* Device name prefix: `device-<name>` (reserved); manifest `name` is logical identity.
+* Device types in scope: `unix-char`, `unix-block`; anything else is a schema error.
+* Volume `scope:` is a single group name; multiple groups on the instance are allowed and any match
+  satisfies it. Empty scope = shared.
+* Volume mount objects may not override `readonly`/`shift`/`recursive`; policy attaches once.
+  (Future additive fields can relax this deliberately.)
+* Volume registry is resolved within the manifest's include tree (the established fleet-scoped
+  inheritance pattern); a volume declared in an unrelated sibling file is not visible. Docs show
+  the base-include idiom.
+* Shared-writable warning uses the **selected** manifests (respects `--name`/group filters);
+  fleet-wide volume conflicts use the full loaded set, like ports/sockets.
+* `lxm compile` keeps structural CUE validation and may preserve volume references/includes; the
+  loader resolves them on the next load (documented, same as include behavior).
+
+### Q.5 Implementation and review record (branch `feat/issues-59-60`)
+
+**Shipped surface.**
+
+* `devices:` (`unix-char`/`unix-block`) with name/type/path/source/mode/uid/gid/required,
+  `device-<name>` provider keys, in-place create/update/remove, `remove.devices`,
+  `replace.devices`, name-identity include merging, plan `devices[<name>]` diffs, and
+  idempotence on the provider's `required` default (true). VM instances and duplicate
+  device paths / device-vs-mount destination collisions are rejected locally; host-node
+  existence/type stays provider/member state.
+* `config:` explicit provider-config passthrough (the #59 enabler): ownership marker
+  `user.lxm.config.keys`, `config[<key>]` diffs, adoption claim (`config[<key>].owned`),
+  reserved lxm/provider keys (including VM boot keys) and empty values rejected, safe
+  removal only of marker-listed keys, and a non-v2 fail-closed migration hint.
+* `volumes:` fleet-scoped registry (source/readonly/recursive/shift/scope), volume-reference
+  mounts `{volume, path}`, scope-vs-`groups:` admission with exit 3, literal-source guard
+  (include tree + loaded-fleet scoped roots), ambiguous same-source/different-scope rejection,
+  fleet-name conflict detection, deterministic shared read-write warning, key-wise inheritance
+  + `remove.volumes`, and `status: absent` deletion bypass (like #53).
+* Specs/docs/examples/tests: `SPEC_MANIFEST` §3.8/§3.18/§3.19/§3.20, `SPEC_CLI`, reference
+  manifest/CLI pages, troubleshooting, README, TESTING matrix, new examples
+  (`devices-demo.yaml`, `_volumes-base.yaml`/`volumes-demo.yaml`) and the docs CI base-compile
+  gate.
+
+**Review loop.**
+
+* Round 1 (two independent reviewers): P1s — `required` default was false; include-time volume
+  scope enforcement broke base/leaf inheritance; volume resolution was non-idempotent; v1
+  manifests silently dropped `volumes:`/`devices:`/`config:`; literal guard was include-tree-only.
+  Also P2s around empty config values, VM boot keys, config adoption, text/JSON device diffs,
+  VM/device-path validation, root-path containment, and deterministic ordering.
+* Round 2: all P1s closed and independently re-probed; remaining P2s (pointer/JSON rendering,
+  device/mount path collision, ambiguous source scopes, `status: absent` blocked by scope)
+  fixed with regression tests; docs updated for registry visibility, trust boundary and deletion.
+* Round 3: both reviewers confirm the fixes; final verdict **SHIP/CONSENSUS, no remaining
+  P0/P1**. Reviewer evidence includes a live LXD 5.21.11 run of the exact #59 manifest:
+  create with `/dev/kvm` and ownership shift, `required` toggles, config adoption, in-place
+  add/change/remove with a constant PID, and no-drift re-plans; throwaway instance deleted.
+* Local gates: `gofmt`, `go vet`, golangci-lint v2.13.2, `go test ./...`, `go test -race ./...`,
+  docs CLI-usage/compile/plan/doctor gates, `mkdocs --strict`, markdown link check.
+
+**Known limitations / follow-ups.**
+
+* Scope enforcement requires a declared scoped `volumes:` registry. A fleet with no scoped
+  volume has no tenant-root information; literal mounts outside registered roots remain allowed
+  (documented, not silent). `_`-prefixed bases are visible to a leaf only through `include:`;
+  the loaded-fleet union covers non-`_` manifests. Registry definitions are trust anchors: a
+  leaf can declare a differently named volume for an arbitrary member path, so manifest
+  authorship must be trusted.
+* No live Incus guest or VM `/dev/kvm` gate and no committed device E2E script in this
+  environment; unit/fake plan/apply plus the reviewer's live LXD container run cover the
+  create/update/remove semantics. `lxm compile` preserves volume references/includes; the
+  loader resolves them on the next load.

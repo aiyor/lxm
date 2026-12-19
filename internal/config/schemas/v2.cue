@@ -114,6 +114,65 @@ import (
 	shift?:     bool | *true
 })
 
+// Fleet-scoped mount volume registry (issue #60). The name is a stable
+// reference; Scope is a group name and an empty Scope means shared.
+#VolumeName: =~"^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$"
+#VolumeObjAuthoring: close({
+	source:     string
+	readonly?:  bool | *false
+	recursive?: bool | *false
+	shift?:     bool | *true
+	scope?:     string & strings.MinRunes(1)
+})
+#VolumeObjResolved: close({
+	source:     string & =~"^/"
+	readonly?:  bool | *false
+	recursive?: bool | *false
+	shift?:     bool | *true
+	scope?:     string & strings.MinRunes(1)
+})
+
+// Mount object that references a registered volume (issue #60). Policy comes
+// from the volume; only the container path is instance-specific.
+#MountVolumeObjAuthoring: close({
+	volume: #VolumeName
+	path:   #CleanMountPath
+})
+#MountVolumeObjResolved: close({
+	volume: #VolumeName
+	path:   #CleanMountPath
+})
+
+// Provider device passthrough (issue #59): first increment covers the Unix
+// device types. The provider validates whether the host node exists and is
+// usable on the member that runs the instance.
+#DeviceType: "unix-char" | "unix-block"
+#CleanDevicePath: string & {
+	=~"^/"
+	strings.MinRunes(2)
+	!~"^/$"
+}
+#DeviceObjAuthoring: close({
+	name:      string & =~"^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$"
+	type:      #DeviceType
+	path:      #CleanDevicePath
+	source?:   string & =~"^/"
+	mode?:     string
+	uid?:      int & >=0
+	gid?:      int & >=0
+	required?: bool
+})
+#DeviceObjResolved: close({
+	name:      string & =~"^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$"
+	type:      #DeviceType
+	path:      #CleanDevicePath
+	source?:   string & =~"^/"
+	mode?:     string
+	uid?:      int & >=0
+	gid?:      int & >=0
+	required?: bool
+})
+
 // Authoring disk object (VM-only data disk, STORAGE-SPEC §3). Two orthogonal
 // axes: mode (filesystem vs block, by `path`) and ownership (managed vs
 // external, by `source`). `path` and `source` are NOT mutually exclusive
@@ -538,11 +597,21 @@ import (
 	limits?: #LimitsAuthoring
 	vm?:     #VMConfigAuthoring
 
+	// Explicit provider instance-config passthrough (security.nesting, raw.lxc,
+	// ...). lxm-managed keys are rejected Go-side.
+	config?: {[string]: string}
+
 	// Local template variables for host path reuse (file-local scope)
 	vars?: {[#EnvKey]: string}
 
 	// Mounts: accepts compact strings, closed map form, object form, or mixed list
-	mounts?: [...(#MountStr | #MountObjAuthoring)] | close({[#CleanMountPath]: (string | #MountMapObjAuthoring)})
+	mounts?: [...(#MountStr | #MountObjAuthoring | #MountVolumeObjAuthoring)] | close({[#CleanMountPath]: (string | #MountMapObjAuthoring)})
+
+	// Fleet-scoped mount volume registry with optional tenant scope (issue #60)
+	volumes?: {[#VolumeName]: #VolumeObjAuthoring}
+
+	// Provider device passthrough (issue #59)
+	devices?: [...#DeviceObjAuthoring]
 
 	// Networks: list of network interfaces
 	networks?: [...close({
@@ -631,14 +700,17 @@ import (
 		disks?:    [...string]
 		ports?:    [...string]
 		sockets?:  [...string]
+		devices?:  [...string]
+		volumes?:  [...#VolumeName]
 	})
 	replace?: close({
-		mounts?:   [...(#MountStr | #MountObjAuthoring)]
+		mounts?:   [...(#MountStr | #MountObjAuthoring | #MountVolumeObjAuthoring)]
 		networks?: [...]
 		recipes?:  [...]
 		disks?:    [...#DiskObjAuthoring]
 		ports?:    [...#PortObjAuthoring]
 		sockets?:  [...#SocketObjAuthoring]
+		devices?:  [...#DeviceObjAuthoring]
 	})
 
 	groups?: [...string]
@@ -674,9 +746,20 @@ import (
 	limits?: #LimitsResolved
 	vm?:     #VMConfigResolved
 
-	// Normalized mount objects ONLY (no strings, no maps)
-	// Authoritative Security Gate: source and path MUST be absolute
-	mounts: [...#MountObjResolved]
+	// Explicit provider instance-config passthrough; lxm-managed keys rejected
+	// Go-side.
+	config?: {[string]: string}
+
+	// Normalized mount objects ONLY (no strings, no maps). Volume references
+	// remain references and are resolved by the loader (issue #60).
+	// Authoritative Security Gate: literal sources MUST be absolute.
+	mounts: [...(#MountObjResolved | #MountVolumeObjResolved)]
+
+	// Fleet-scoped mount volume registry (issue #60)
+	volumes?: {[#VolumeName]: #VolumeObjResolved}
+
+	// Provider device passthrough, resolved shape (issue #59)
+	devices?: [...#DeviceObjResolved]
 
 	networks: [...close({
 		name:   string

@@ -122,6 +122,9 @@ jobs:
           # one the plan is offline and the mount is reported as unverified.
           # Either way the gate only requires exit 0 after creating the dir.
           mkdir -p /tmp/projects
+          # `_`-prefixed base files are skipped by directory discovery; compile
+          # the new volume-registry example explicitly so its schema is gated.
+          ./lxm compile docs/examples/_volumes-base.yaml
           ./lxm plan docs/examples/dev-station.yaml
           # Feature example: must stay plan-clean offline (no daemon required).
           ./lxm plan docs/examples/sockets-demo.yaml

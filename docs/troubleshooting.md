@@ -643,6 +643,63 @@ missing source at create), then re-run. For remote deployments use a member-abso
 than `~/...`, which is expanded against the machine running lxm. There is no remote mount preflight:
 lxm only validates locally when it can prove the placement is this machine.
 
+### Cross-tenant mount rejected (`volumes:` scope) — issue #60
+
+**Symptoms.** Config validation exits `3` with
+`instance "acme-mobile" (groups: [acme]) mounts volume "beta-secrets" declared for scope "beta"` or
+`mount N: source "..." is under volume "beta-secrets" declared for scope "beta"`.
+
+**Cause.** A scoped `volumes:` entry may only be referenced by instances whose `groups:` contains
+the volume's `scope`; a literal mount source equal to or under a registered scoped volume's source is
+checked the same way. This is the intended tenant boundary, not a provider or placement problem.
+
+**Fix.** Use the volume for the instance's own tenant, add the correct group to the instance, or
+change the volume's `scope`. An unscoped volume is shared. Literal mounts outside every registered
+scoped volume root remain allowed (documented limitation; declare a scoped volume for the root if
+you want the boundary enforced). See
+[Manifest reference — Volumes](reference/manifest.md#volumes-tenant-scoped-mount-sources).
+
+### Shared read-write mount warning — issue #60
+
+**Symptoms.** `plan`/`apply` warn
+`instances a, b mount "/srv/shared" read-write; concurrent writes are not coordinated by the filesystem`.
+
+**Cause.** Two or more selected instances mount the same source without `readonly: true`.
+
+**Fix.** This is advisory: shared writable mounts are valid. If the workload needs a single writer,
+set `readonly: true` on the volume (policy attaches to every reference) or on the literal mounts, or
+change the shared source design. The warning does not change the exit code.
+
+### Device passthrough rejected by the provider — issue #59
+
+**Symptoms.** `plan` succeeds but `apply` fails on a manifest with `devices:` (for example
+`Error: failed to start device "device-kvm": ...`), or a live device differs from the manifest.
+
+**Cause.** lxm validates device structure only (name/type/absolute path); the provider validates
+the host node on the member that runs the instance — existence, type (`unix-char`/`unix-block`) and
+permissions. A missing `/dev/kvm` or unusable node is member state and is intentionally not stat'ed
+by the controller.
+
+**Fix.** Create/repair the device node on the placement member (for a cluster, target the member
+that runs the instance), confirm the daemon can see it, then re-run `apply`. `devices[...]` diffs in
+`plan` show the exact type/path/source/mode/uid/gid/required values lxm will PUT. Managed provider
+keys are `device-<name>`; keys outside that prefix are preserved as foreign. See
+[Manifest reference — Device passthrough](reference/manifest.md#device-passthrough-devices).
+
+### `config:` key is reserved or ignored — issue #59 enabler
+
+**Symptoms.** Config validation exits `3` with
+`config: key "limits.cpu" is managed by lxm and cannot be set through config:` (or `user.lxm.*`,
+`volatile.*`, `image.*`, `boot.mode`, cloud-init/network-config keys).
+
+**Cause.** `config:` is an explicit provider passthrough, but lxm owns a fixed set of instance-config
+keys derived from typed fields. Letting both write the same key would make plan/apply fight itself.
+
+**Fix.** Use the typed field (`limits.cpu`, `vm.boot_mode`, `cloud-init:`, `network-config:`), or
+choose a provider key lxm does not manage (for example `security.nesting` or `raw.lxc`). Declared
+keys are tracked in the internal `user.lxm.config.keys` marker; removing one from the manifest
+removes only marker-listed keys, so adopted values are preserved.
+
 ### `hosts: "<member>" is declared local`, but lxm runs elsewhere (issue #51)
 
 **Symptoms.** `plan`/`apply` exits `3` with `hosts: "lab" is declared local, but this machine is

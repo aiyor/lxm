@@ -189,6 +189,18 @@ warning set. A local missing source stays `CONFIG_ERROR` (exit 3). `status: abse
 the check; only instance-lifecycle commands validate placement (`lxm compile`, `verify`, `ovs` are
 structural-only).
 
+**Mount volumes and shared-writable warning (issues #60, #59).** `volumes:` entries are resolved
+into ordinary mounts during load; a volume whose `scope:` is not in the instance's `groups:` is a
+`CONFIG_ERROR` (exit 3), as is an unknown volume or a literal mount under another tenant's
+registered scoped volume root. Across the selected instances, two or more read-write mounts of the
+same source add a deterministic aggregate warning (`instances a, b mount "…" read-write; concurrent
+writes are not coordinated by the filesystem`); read-only sharing is silent. Provider `devices:`
+(issue #59) appear as `devices[<name>]` diffs and are in-place updates, never re-creates; a device
+add/change/removal contributes an `update` step. The provider still validates host-device existence
+and type on the member. Explicit provider `config:` keys (the `security.nesting` enabler) appear as
+`config[<key>]` diffs and are reconciled in place through the `user.lxm.config.keys` ownership
+marker; lxm-managed/reserved keys are rejected with exit 3.
+
 **Text section order.** The plan body is deterministic: headline, `Recipes:`, `Network:`, inline raw
 OVS steps, inline `Host routes:`, then the aggregate `Warning:` block (stderr) and `Checks:`. Each
 section is omitted when its plane is empty. Inline step warnings are printed under their owning
@@ -308,6 +320,11 @@ create/update/recreate failure on a step carrying `mount<N>` host mounts is anno
 member-relative source paths. A local missing source is `CONFIG_ERROR` (exit 3). See
 `SPEC_MANIFEST.md` §4.2.
 
+**Volumes/devices (issues #60, #59).** Volume references are resolved during load and apply the
+registry policy; scope violations are `CONFIG_ERROR` (exit 3) before any mutation. Device
+add/change/remove is a normal in-place update (no restart/recreate planned); the provider validates
+host-device existence/type on the member and its error is surfaced in the apply result.
+
 **Apply headline.** After the executor finishes (or predicts, in a dry run), `apply` prints exactly
 one summary line. It counts *instance step outcomes* — not plan steps, not manifests — so a plan
 that is partly noop reports both numbers:
@@ -369,7 +386,10 @@ snapshots (`rebuild: WARNING — all instance snapshots will be permanently dest
 ### 4.4 `lxm diff`
 **Mount sources (issue #53).** `diff` uses the same placement-aware mount validation as `plan`:
 it stats the source only when placement is provably this machine and emits an unverified-mount
-warning otherwise. Local missing sources remain `CONFIG_ERROR` (exit 3).
+warning otherwise. Local missing sources remain `CONFIG_ERROR` (exit 3). Volume references are
+resolved during load and scope violations are exit 3; device changes appear as `devices[<name>]`
+diffs. The fleet-wide shared-writable warning needs more than one instance, so `diff` does not
+emit it.
 
 Previews the reconciliation plan for a single target instance against a specific manifest file.
 
@@ -380,7 +400,10 @@ lxm diff <config-file> <instance> [flags]
 * **Text output**: `Diff for instance <name> (action: <action>, changed: <bool>):` followed by one
   `  - <field>: old=<old> -> new=<new>` line per field diff, then the same `Recipes:` section as
   `plan` — printed even when the instance action is `noop`, because recipe drift is deliberately
-  invisible in `Step.Action` (issue #48).
+  invisible in `Step.Action` (issue #48). Device diffs render `devices[<name>]` with the provider
+  view (`unix-char kvm path=/dev/kvm source=/dev/kvm uid=0 required=false`), never Go pointer
+  addresses; JSON diff values use lowercase device fields. Explicit config diffs render
+  `config[<key>]` (and the internal ownership claim as `config[<key>].owned`).
 * **Published ports**: port diffs use the same `ports[...]` field names; add/remove values render
   as `tcp 127.0.0.1:8080 -> 127.0.0.1:80 (nat)`.
 * **Unix sockets**: diffs use `sockets[...]` field names; add/remove values render via

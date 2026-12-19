@@ -173,6 +173,8 @@ type RemoveDirective struct {
 	Disks    []string `yaml:"disks,omitempty"`
 	Ports    []string `yaml:"ports,omitempty"`
 	Sockets  []string `yaml:"sockets,omitempty"`
+	Devices  []string `yaml:"devices,omitempty"`
+	Volumes  []string `yaml:"volumes,omitempty"`
 }
 
 // ReplaceDirective defines wholesale replacements for inherited lists.
@@ -183,6 +185,7 @@ type ReplaceDirective struct {
 	Disks    []DiskConfig    `yaml:"disks,omitempty"`
 	Ports    []PortConfig    `yaml:"ports,omitempty"`
 	Sockets  []SocketConfig  `yaml:"sockets,omitempty"`
+	Devices  []DeviceConfig  `yaml:"devices,omitempty"`
 }
 
 // RemoteConfig models remote daemon connection metadata declared in a manifest.
@@ -198,16 +201,19 @@ type RemoteConfig struct {
 
 // Config defines the desired state for an instance.
 type Config struct {
-	Schema           string                  `yaml:"schema,omitempty"`
-	Name             string                  `yaml:"name,omitempty"`
-	Type             string                  `yaml:"type,omitempty"` // container | virtual-machine
-	Status           string                  `yaml:"status,omitempty"`
-	State            string                  `yaml:"state,omitempty"` // running | stopped (F2)
-	Provider         string                  `yaml:"provider,omitempty"`
-	Remote           string                  `yaml:"remote,omitempty"`
-	Target           string                  `yaml:"target,omitempty"`
-	Project          string                  `yaml:"project,omitempty"`
-	Remotes          map[string]RemoteConfig `yaml:"remotes,omitempty"`
+	Schema   string                  `yaml:"schema,omitempty"`
+	Name     string                  `yaml:"name,omitempty"`
+	Type     string                  `yaml:"type,omitempty"` // container | virtual-machine
+	Status   string                  `yaml:"status,omitempty"`
+	State    string                  `yaml:"state,omitempty"` // running | stopped (F2)
+	Provider string                  `yaml:"provider,omitempty"`
+	Remote   string                  `yaml:"remote,omitempty"`
+	Target   string                  `yaml:"target,omitempty"`
+	Project  string                  `yaml:"project,omitempty"`
+	Remotes  map[string]RemoteConfig `yaml:"remotes,omitempty"`
+	// Config is an explicit provider instance-config passthrough (security.nesting,
+	// raw.lxc, ...). Keys managed by lxm are rejected; see validateProviderConfig.
+	Config           map[string]string       `yaml:"config,omitempty"`
 	Limits           *LimitsConfig           `yaml:"limits,omitempty"`
 	VM               *VMConfig               `yaml:"vm,omitempty"`
 	WaitPolicy       WaitConfig              `yaml:"wait"`
@@ -215,6 +221,8 @@ type Config struct {
 	Image            string                  `yaml:"image,omitempty"`
 	User             string                  `yaml:"user,omitempty"`
 	Mounts           Mounts                  `yaml:"mounts,omitempty"`
+	Volumes          map[string]VolumeConfig `yaml:"volumes,omitempty"`
+	Devices          []DeviceConfig          `yaml:"devices,omitempty"`
 	Networks         []NetworkConfig         `yaml:"networks,omitempty"`
 	Disks            []DiskConfig            `yaml:"disks,omitempty"`
 	Ports            []PortConfig            `yaml:"ports,omitempty"`
@@ -317,16 +325,80 @@ func (ms *Mounts) UnmarshalYAML(value *yaml.Node) error {
 
 // Mount defines a host-to-container directory mapping.
 type Mount struct {
-	Source    string `yaml:"source"`
+	Source    string `yaml:"source,omitempty"`
 	Path      string `yaml:"path"`
 	Recursive bool   `yaml:"recursive,omitempty"`
 	Readonly  bool   `yaml:"readonly,omitempty"`
 	Shift     *bool  `yaml:"shift,omitempty"`
+	// Volume references a fleet-scoped volumes: entry (issue #60). The loader
+	// resolves it into Source/policy before plan/apply; volume mounts carry no
+	// source/readonly/shift of their own.
+	Volume string `yaml:"volume,omitempty"`
+	// FromVolume marks an already-resolved volume mount. It keeps resolution
+	// idempotent (a resolved mount must not be re-checked as a literal mount)
+	// and is not authoring state.
+	FromVolume bool `yaml:"-" json:"-"`
 	// SourceTilde reports that the manifest authored the source as `~` or
 	// `~/...` and it was expanded against the home directory of the machine
 	// running lxm during load. The expanded path is member-relative when the
 	// instance is placed on another member, so the placement-aware validation
 	// warns about it (issue #53).
+	SourceTilde bool `yaml:"-" json:"-"`
+}
+
+// DeviceConfig models a provider device passthrough (issue #59). The first
+// increment intentionally supports the two Unix device types; the provider,
+// not lxm, validates whether the host node exists and is usable on the member.
+type DeviceConfig struct {
+	Name     string `yaml:"name" json:"name"`
+	Type     string `yaml:"type" json:"type"`
+	Path     string `yaml:"path,omitempty" json:"path,omitempty"`
+	Source   string `yaml:"source,omitempty" json:"source,omitempty"`
+	Mode     string `yaml:"mode,omitempty" json:"mode,omitempty"`
+	UID      *int   `yaml:"uid,omitempty" json:"uid,omitempty"`
+	GID      *int   `yaml:"gid,omitempty" json:"gid,omitempty"`
+	Required *bool  `yaml:"required,omitempty" json:"required,omitempty"`
+}
+
+// String renders a device for human-readable plan/diff output without pointer
+// addresses (uid/gid/required are pointers in the model).
+func (d DeviceConfig) String() string {
+	out := fmt.Sprintf("%s %s path=%s", d.Type, d.Name, d.Path)
+	if d.Source != "" {
+		out += " source=" + d.Source
+	}
+	if d.Mode != "" {
+		out += " mode=" + d.Mode
+	}
+	if d.UID != nil {
+		out += fmt.Sprintf(" uid=%d", *d.UID)
+	}
+	if d.GID != nil {
+		out += fmt.Sprintf(" gid=%d", *d.GID)
+	}
+	if d.Required != nil {
+		out += fmt.Sprintf(" required=%t", *d.Required)
+	}
+	return out
+}
+
+// DeviceNameRegexp constrains manifest device names to valid daemon device
+// names. The provider key is device-<name> (lxm-owned namespace).
+const DeviceNameRegexp = `^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$`
+
+// VolumeNameRegexp constrains fleet-scoped volume registry keys.
+const VolumeNameRegexp = DeviceNameRegexp
+
+// VolumeConfig is one fleet-scoped mount source with policy (issue #60). Scope
+// is a group name: instances may reference a scoped volume only when their
+// groups: contains it. An empty Scope marks a shared/unrestricted volume.
+type VolumeConfig struct {
+	Source    string `yaml:"source"`
+	Readonly  bool   `yaml:"readonly,omitempty"`
+	Recursive bool   `yaml:"recursive,omitempty"`
+	Shift     *bool  `yaml:"shift,omitempty"`
+	Scope     string `yaml:"scope,omitempty"`
+	// SourceTilde mirrors Mount.SourceTilde for the placement-aware warning.
 	SourceTilde bool `yaml:"-" json:"-"`
 }
 
@@ -674,6 +746,9 @@ func (conf *Config) Validate(configBaseDir string) error {
 	if configBaseDir == "" {
 		configBaseDir = conf.ConfigBaseDir
 	}
+	if err := ResolveVolumeMounts(conf); err != nil {
+		return err
+	}
 
 	if conf.Base {
 		if conf.Name != "" {
@@ -723,16 +798,41 @@ func (conf *Config) declaresFleetScopedState() bool {
 	}
 	return len(conf.VSwitches) > 0 || conf.NetworkPolicy != nil || conf.Ovs != nil ||
 		len(conf.Hosts) > 0 || conf.HostRoutes != nil ||
-		len(conf.Assertions) > 0 || conf.Routing != nil
+		len(conf.Assertions) > 0 || conf.Routing != nil || len(conf.Volumes) > 0
 }
 
 func (conf *Config) validateCommon(configBaseDir string) error {
 	if conf.User == "" {
 		conf.User = "ubuntu"
 	}
+	if err := validateVolumeRegistry(conf.Volumes); err != nil {
+		return err
+	}
+	if len(conf.Devices) > 0 && conf.Type == "virtual-machine" {
+		return fmt.Errorf("devices: unix-char/unix-block passthrough is only supported for containers (instance %q is a virtual machine)", conf.Name)
+	}
+	if err := validateDevices(conf.Devices); err != nil {
+		return err
+	}
+	mountPaths := make(map[string]string, len(conf.Mounts))
+	for i := range conf.Mounts {
+		mountPaths[filepath.Clean(conf.Mounts[i].Path)] = fmt.Sprintf("mount %d", i)
+	}
+	for i := range conf.Devices {
+		clean := filepath.Clean(conf.Devices[i].Path)
+		if owner, ok := mountPaths[clean]; ok {
+			return fmt.Errorf("device %q shares container path %q with %s", conf.Devices[i].Name, clean, owner)
+		}
+	}
+	if err := validateProviderConfig(conf.Config); err != nil {
+		return err
+	}
 
 	for i := range conf.Mounts {
 		m := &conf.Mounts[i]
+		if m.Source == "" && m.Volume != "" && conf.Status == "absent" {
+			continue // unresolvable deletion reference; not used (issue #60 review)
+		}
 		if m.Source == "" || m.Path == "" {
 			return fmt.Errorf("mount %d: source and path are required", i)
 		}
@@ -1490,6 +1590,27 @@ func MergeConfigs(base, overlay *Config) (*Config, error) {
 		res.Disks = mergeDisksByName(base.Disks, overlay.Disks)
 	}
 
+	// devices: name-identity merge within an include chain (whole-entry
+	// replacement, like disks/ports), issue #59.
+	if overlay.Replace != nil && len(overlay.Replace.Devices) > 0 {
+		if err := validateDeviceLayer(overlay.Devices); err != nil {
+			return nil, err
+		}
+		if err := validateDeviceLayer(overlay.Replace.Devices); err != nil {
+			return nil, err
+		}
+		res.Devices = make([]DeviceConfig, len(overlay.Replace.Devices))
+		for i := range overlay.Replace.Devices {
+			res.Devices[i] = cloneDevice(overlay.Replace.Devices[i])
+		}
+	} else {
+		merged, err := mergeDevicesByName(base.Devices, overlay.Devices)
+		if err != nil {
+			return nil, err
+		}
+		res.Devices = merged
+	}
+
 	// ports: name-identity merge within an include chain (whole-entry
 	// replacement, like disks). Duplicate names are rejected per source layer
 	// before merging; ValidatePostMerge alone cannot see them because the
@@ -1587,6 +1708,21 @@ func MergeConfigs(base, overlay *Config) (*Config, error) {
 	// assertions: fleet-scoped list concatenation within an include chain
 	// (like vswitches); the fleet union dedups by assertion name.
 	res.Assertions = append(append([]AssertionConfig(nil), base.Assertions...), overlay.Assertions...)
+
+	// config: key-wise instance-config passthrough merge within an include
+	// chain (overlay wins per key). lxm-managed keys are rejected later.
+	if len(base.Config) > 0 || len(overlay.Config) > 0 {
+		res.Config = maps.Clone(base.Config)
+		if res.Config == nil {
+			res.Config = make(map[string]string, len(overlay.Config))
+		}
+		maps.Copy(res.Config, overlay.Config)
+	}
+
+	// volumes: key-wise fleet-scoped registry merge within an include chain
+	// (issue #60); fleet-wide conflict detection happens in
+	// ValidateFleetVolumes, and references are resolved after the merge.
+	res.Volumes = mergeVolumes(base.Volumes, overlay.Volumes)
 
 	// image_remotes: key-wise merge within an include chain (IMAGE-SPEC §2.2)
 	// — a presence-wins merge per remote name, so an overlay redeclares only
@@ -1721,6 +1857,18 @@ func applyRemoveDirectives(res *Config, remove *RemoveDirective) error {
 			return fmt.Errorf("remove.sockets: name %q matched no socket", dropName)
 		}
 		res.Sockets = filtered
+	}
+
+	var err error
+	res.Devices, err = removeDevicesByName(res.Devices, remove.Devices)
+	if err != nil {
+		return err
+	}
+	for _, dropName := range remove.Volumes {
+		if _, ok := res.Volumes[dropName]; !ok {
+			return fmt.Errorf("remove.volumes: name %q matched no volume", dropName)
+		}
+		delete(res.Volumes, dropName)
 	}
 
 	return nil
@@ -1880,6 +2028,13 @@ func LoadConfig(configFile string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Volume references are resolved only after the full include tree has
+	// merged (groups, volumes and inherited mounts all available). Doing it in
+	// loadConfigRecursive would enforce scope on a partial base before the
+	// leaf's groups: arrive.
+	if err := ResolveVolumeMounts(conf); err != nil {
+		return nil, err
+	}
 
 	if conf.Status == "" && !isPresent(conf, "status", conf.Status) {
 		conf.Status = "present"
@@ -1932,10 +2087,12 @@ func LoadConfig(configFile string) (*Config, error) {
 		return nil, fmt.Errorf(`field "disks" is only supported for type: virtual-machine (instance %q)`, conf.Name)
 	}
 
-	for i := range conf.Mounts {
-		if conf.Mounts[i].Shift == nil {
-			t := true
-			conf.Mounts[i].Shift = &t
+	if conf.Status != "absent" {
+		for i := range conf.Mounts {
+			if conf.Mounts[i].Shift == nil {
+				t := true
+				conf.Mounts[i].Shift = &t
+			}
 		}
 	}
 
@@ -2196,6 +2353,22 @@ func loadConfigRecursive(configFile string, visited map[string]bool) (*Config, e
 		}
 	}
 
+	// Volume sources (issue #60) use the same authoring expansion and carry the
+	// same placement-aware tilde marker when mounted.
+	for name, v := range raw.Volumes {
+		if strings.HasPrefix(v.Source, "~/") || v.Source == "~" {
+			if home, err := os.UserHomeDir(); err == nil {
+				v.SourceTilde = true
+				if rest, ok := strings.CutPrefix(v.Source, "~/"); ok {
+					v.Source = filepath.Join(home, rest)
+				} else {
+					v.Source = home
+				}
+				raw.Volumes[name] = v
+			}
+		}
+	}
+
 	fileName := filepath.Base(absPath)
 	hasUnderscorePrefix := strings.HasPrefix(fileName, "_")
 	if hasUnderscorePrefix && !raw.Base {
@@ -2207,6 +2380,12 @@ func loadConfigRecursive(configFile string, visited map[string]bool) (*Config, e
 	// explicitly so nat/proto/proxy_protocol are never silently dropped.
 	if raw.Schema != "lxm/config/v2" {
 		if err := validateLegacySocketFields(&docNode); err != nil {
+			return nil, fmt.Errorf("config %q: %w", configFile, err)
+		}
+		// New security-relevant blocks (volumes/devices/config) must not be
+		// silently dropped by the v1 compat decoder: a typo'd volumes block
+		// would otherwise disable the #60 tenant gate (fail-open).
+		if err := validateLegacyNewFeatureFields(&docNode); err != nil {
 			return nil, fmt.Errorf("config %q: %w", configFile, err)
 		}
 	}
