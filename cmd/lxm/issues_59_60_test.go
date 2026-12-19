@@ -130,6 +130,14 @@ devices:
 	if step.InstancePut == nil || step.InstancePut.Devices["device-kvm"]["mode"] != "0660" {
 		t.Fatalf("update payload = %+v", step.InstancePut)
 	}
+	var textOut, textErr bytes.Buffer
+	if code := run([]string{"diff", filepath.Join(dir, "builder.yaml"), "android-builder"}, &textOut, &textErr, driver); code != 0 {
+		t.Fatalf("diff returned %d: %s", code, textErr.String())
+	}
+	if !strings.Contains(textOut.String(), "devices[kvm]") ||
+		strings.Contains(textOut.String(), "0xc0") || strings.Contains(textOut.String(), "0xc000") {
+		t.Errorf("text device diff missing/pointer-y:\n%s", textOut.String())
+	}
 
 	// Remove the device; apply must retire the managed key.
 	if err := os.WriteFile(path, []byte(`schema: lxm/config/v2
@@ -254,5 +262,38 @@ mounts:
 		if !strings.Contains(stderr.String(), `scope "beta"`) {
 			t.Errorf("%s: error lacks scope context: %s", name, stderr.String())
 		}
+	}
+}
+
+func TestIssue60_FleetWideScopedRootFromSibling(t *testing.T) {
+	dir := writeFleet(t, map[string]string{
+		// Non-underscore so directory discovery loads it; the fleet scope union
+		// sees its scoped root even though the leaf has no include chain.
+		"registry.yaml": `schema: lxm/config/v2
+name: beta-registry
+image: ubuntu:24.04
+groups: [beta]
+volumes:
+  beta-secrets:
+    source: /srv/clients/beta/secrets
+    scope: beta
+`,
+		// No include: the leaf does not see the registry through its own tree,
+		// but the loaded fleet does; the cross-tenant literal must still fail.
+		"leaf.yaml": `schema: lxm/config/v2
+name: acme-box
+image: ubuntu:24.04
+groups: [acme]
+mounts:
+  - {source: /srv/clients/beta/secrets/keys, path: /keys}
+`,
+	})
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"plan", dir}, &stdout, &stderr, fake.New())
+	if code != 3 {
+		t.Fatalf("plan returned %d, want 3: %s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "declared for scope") || !strings.Contains(stderr.String(), "acme-box") {
+		t.Errorf("fleet-wide scope error missing context: %s", stderr.String())
 	}
 }

@@ -196,3 +196,28 @@ remove:
 		t.Fatalf("missing remove.volumes error: %v", err)
 	}
 }
+
+func TestDeviceValidation_VMAndDuplicatePaths(t *testing.T) {
+	vm := &Config{Name: "vm1", Type: "virtual-machine", Status: "absent", Devices: []DeviceConfig{{Name: "kvm", Type: "unix-char", Path: "/dev/kvm"}}}
+	if err := vm.Validate(""); err == nil || !strings.Contains(err.Error(), "only supported for containers") {
+		t.Fatalf("VM device error = %v", err)
+	}
+	dup := []DeviceConfig{
+		{Name: "kvm", Type: "unix-char", Path: "/dev/kvm"},
+		{Name: "kvm2", Type: "unix-char", Path: "/dev/../dev/kvm"},
+	}
+	if err := validateDevices(dup); err == nil || !strings.Contains(err.Error(), "share path") {
+		t.Fatalf("duplicate device path error = %v", err)
+	}
+}
+
+func TestProviderConfigEmptyValueRejected(t *testing.T) {
+	if err := validateProviderConfig(map[string]string{"security.nesting": ""}); err == nil || !strings.Contains(err.Error(), "empty value") {
+		t.Fatalf("empty config value error = %v", err)
+	}
+	for _, key := range []string{"security.secureboot", "security.csm"} {
+		if err := validateProviderConfig(map[string]string{key: "true"}); err == nil {
+			t.Errorf("reserved VM boot key %q accepted", key)
+		}
+	}
+}

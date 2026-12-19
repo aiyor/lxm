@@ -475,9 +475,12 @@ mounts:
   a config error (exit 3), e.g.
   `instance "acme-mobile" (groups: [acme]) mounts volume "beta-secrets" declared for scope "beta"`.
 * **Literal-source guard.** A literal `source:` equal to or under a registered scoped volume's source
-  is also checked against the instance's groups. This catches the cross-tenant copy-paste even
-  before adopting `volume:`. Literal mounts outside all registered scoped volume roots remain
-  allowed (documented limitation).
+  is also checked against the instance's groups, both in the manifest's include tree and across the
+  loaded fleet's scoped roots (`plan`/`apply`). This catches the cross-tenant copy-paste even before
+  adopting `volume:`. Literal mounts outside all registered scoped volume roots remain allowed; a
+  fleet that declares **no** scoped volumes has no tenant-root information, so declare a scoped
+  volume for each tenant root. `_`-prefixed bases are only loaded via `include:`; the local check
+  then sees the registry, while the loaded-fleet union covers non-`_` manifests in the invocation.
 * **Shared-writable warning.** Two or more selected instances mounting the same source read-write
   produce a deterministic plan/apply warning (`instances a, b mount "…" read-write; concurrent
   writes are not coordinated by the filesystem`). Read-only sharing is silent.
@@ -516,12 +519,13 @@ devices:
 | `source` | string | `path` | Optional absolute host path. **Existence/type/permissions are provider/member state**; lxm does not stat it locally (#53 rule). |
 | `mode` | string | provider default | Provider mode string, passed through. |
 | `uid` / `gid` | int | provider default | Non-negative ids, passed through. |
-| `required` | bool | provider default | Provider `required` flag. |
+| `required` | bool | `true` (Incus/LXD `IsTrueOrEmpty`) | Provider `required` flag; absent and `true` are equivalent, so a matching device plans `noop`. |
 
 * **Lifecycle.** Devices are rebuilt from the manifest on create and update; adding, changing, or
   removing one is an in-place PUT, never a recreate. Retiring a manifest entry removes the
-  `device-<name>` key from the desired device map. Foreign devices (keys outside `device-*`) are
-  preserved.
+  `device-<name>` key from the desired device map. Foreign device keys outside `device-*` pass
+  through where their existing reconciler does (NICs/mounts/data disks are rebuilt by their own
+  blocks).
 * **Idempotence.** Plan compares type/path/source/mode/uid/gid/required and ignores provider-computed
   keys; a matching device plans `noop`. Removing it plans `update`.
 * **Inheritance.** Name-identity merge within an include chain; supports `remove.devices` and
@@ -553,8 +557,10 @@ config:
 * **Reserved keys (exit 3).** lxm-managed and provider-owned keys cannot be set here:
   `limits.cpu`, `limits.memory`, `limits.disk`, `limits.memory.hugepages`, `boot.mode`, `raw.qemu`,
   `user.user-data`, `user.network-config`, anything under `user.lxm.*` (including the marker),
-  `volatile.*`, or `image.*`. Use the typed fields (`limits:`, `vm:`, `cloud-init:`,
-  `network-config:`).
+  `volatile.*`, `image.*`, and `security.secureboot`/`security.csm` (use `vm.boot_mode`). Use the
+  typed fields (`limits:`, `vm:`, `cloud-init:`, `network-config:`). Empty values are rejected:
+  remove the key instead. An already-matching adopted value is claimed with an ownership-only
+  update (`config[<key>].owned`) so a later removal can retire it.
 * **Security.** This is an escape hatch for provider privileges (nesting, raw LXC, device cgroups).
   Use least privilege and keep manifests reviewed; it is not a tenant boundary — use `volumes:` for
   mount-scope admission.

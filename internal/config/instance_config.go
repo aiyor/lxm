@@ -16,6 +16,8 @@ var providerConfigManagedKeys = map[string]bool{
 	"limits.memory.hugepages": true,
 	"boot.mode":               true,
 	"raw.qemu":                true,
+	"security.secureboot":     true,
+	"security.csm":            true,
 	"user.user-data":          true,
 	"user.network-config":     true,
 	"user.lxm.managed":        true,
@@ -28,7 +30,13 @@ var providerConfigManagedKeys = map[string]bool{
 // validateProviderConfig rejects lxm-managed and provider-read-only keys, and
 // malformed empty keys. Values are provider vocabulary and stay opaque.
 func validateProviderConfig(cfg map[string]string) error {
+	keys := make([]string, 0, len(cfg))
 	for key := range cfg {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		value := cfg[key]
 		if strings.TrimSpace(key) == "" {
 			return fmt.Errorf("config: empty key is not allowed")
 		}
@@ -36,6 +44,9 @@ func validateProviderConfig(cfg map[string]string) error {
 		// unambiguous rather than relying on provider key naming luck.
 		if strings.ContainsAny(key, ",\n\r") {
 			return fmt.Errorf("config: key %q must not contain commas or newlines", key)
+		}
+		if value == "" {
+			return fmt.Errorf("config: key %q has an empty value; remove the key instead of setting it empty", key)
 		}
 		if providerConfigManagedKeys[key] {
 			return fmt.Errorf("config: key %q is managed by lxm and cannot be set through the config block", key)

@@ -36,8 +36,9 @@ func buildDeviceProps(d config.DeviceConfig) map[string]string {
 }
 
 // canonicalDevice normalizes a desired/live Unix device for comparison:
-// source defaults to path, required defaults to false, and only managed keys
-// participate (the provider may report computed keys such as major/minor).
+// source defaults to path, required defaults to TRUE (Incus/LXD use
+// IsTrueOrEmpty for this flag), and only managed keys participate (the
+// provider may report computed keys such as major/minor).
 func canonicalDevice(d config.DeviceConfig) config.DeviceConfig {
 	out := config.DeviceConfig{
 		Name: d.Name,
@@ -57,7 +58,7 @@ func canonicalDevice(d config.DeviceConfig) config.DeviceConfig {
 		v := *d.GID
 		out.GID = &v
 	}
-	required := false
+	required := true
 	if d.Required != nil {
 		required = *d.Required
 	}

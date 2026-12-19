@@ -164,3 +164,39 @@ func TestReconciler_Devices_ChangedFieldsDiff(t *testing.T) {
 		t.Errorf("mode missing from payload: %+v", p.Steps[0].InstancePut.Devices)
 	}
 }
+
+func TestReconciler_Devices_RequiredProviderDefaultTrue(t *testing.T) {
+	// Incus/LXD default `required` to true when unset; both sides must
+	// canonicalise nil to true or every plan is a spurious update.
+	conf := &config.Config{Name: "box", Image: "ubuntu:24.04", Status: "present", Devices: []config.DeviceConfig{
+		{Name: "kvm", Type: "unix-char", Path: "/dev/kvm"},
+	}}
+	live := map[string]*plan.InstanceSnapshot{"box": {
+		Name:   "box",
+		Status: "Running",
+		Type:   "container",
+		Devices: map[string]map[string]string{
+			"root":       {"type": "disk", "path": "/"},
+			"device-kvm": {"type": "unix-char", "path": "/dev/kvm"},
+		},
+		Config: map[string]string{"user.lxm.managed": "true", "user.lxm.user": "ubuntu", "user.lxm.image": "ubuntu:24.04"},
+	}}
+	p, err := plan.NewReconciler().Compute(conf, live, nil, nil, config.BuiltinImageRemotes(), false)
+	if err != nil {
+		t.Fatalf("Compute: %v", err)
+	}
+	if p.Steps[0].Action != "noop" {
+		t.Errorf("nil required must equal provider default true, got %q diff=%+v", p.Steps[0].Action, p.Steps[0].Diff)
+	}
+
+	// Explicit required:false is a real change against the true default.
+	f := false
+	conf.Devices[0].Required = &f
+	p, err = plan.NewReconciler().Compute(conf, live, nil, nil, config.BuiltinImageRemotes(), false)
+	if err != nil {
+		t.Fatalf("Compute required=false: %v", err)
+	}
+	if p.Steps[0].Action != "update" || p.Steps[0].InstancePut.Devices["device-kvm"]["required"] != "false" {
+		t.Errorf("required=false not applied: %+v", p.Steps[0])
+	}
+}

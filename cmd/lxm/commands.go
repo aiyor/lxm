@@ -121,6 +121,9 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 			if err != nil {
 				return &exitError{code: 5, err: err}
 			}
+			if err := config.ValidateFleetMountScopes(selectedConfigs, loaded); err != nil {
+				return &exitError{code: 3, err: err}
+			}
 
 			if opts.renameTo != "" && !info.IsDir() {
 				for _, conf := range selectedConfigs {
@@ -423,6 +426,9 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 			selectedConfigs, err := sel.FilterConfigs(loaded)
 			if err != nil {
 				return &exitError{code: 5, err: err}
+			}
+			if err := config.ValidateFleetMountScopes(selectedConfigs, loaded); err != nil {
+				return &exitError{code: 3, err: err}
 			}
 
 			liveSnapshots := make(map[string]*plan.InstanceSnapshot)

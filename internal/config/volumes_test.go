@@ -200,3 +200,121 @@ func TestValidateFleetVolumes(t *testing.T) {
 		t.Fatalf("conflict error = %v", err)
 	}
 }
+
+func TestResolveVolumeMounts_BaseAndIdempotent(t *testing.T) {
+	// A base may reference a scoped volume in an inherited mount: groups are
+	// supplied by the leaf, so the base itself must resolve without a scope
+	// error (issue #60 review P1-1).
+	base := &Config{
+		Base:    true,
+		Volumes: map[string]VolumeConfig{"acme": {Source: "/srv/acme", Scope: "acme"}},
+		Mounts:  Mounts{{Volume: "acme", Path: "/work"}},
+	}
+	if err := LoadConfigForTest(t, base); err != nil {
+		t.Fatalf("base resolution: %v", err)
+	}
+
+	// Resolved volume mounts must not be reinterpreted as literal mounts on a
+	// second validation (unscoped volume nested under a scoped root).
+	conf := &Config{
+		Name:   "acme-box",
+		Status: "absent",
+		Groups: []string{"acme"},
+		Volumes: map[string]VolumeConfig{
+			"umbrella": {Source: "/srv/clients", Scope: "beta"},
+			"shared":   {Source: "/srv/clients/shared"},
+		},
+		Mounts: Mounts{{Volume: "shared", Path: "/shared"}},
+	}
+	if err := ResolveVolumeMounts(conf); err != nil {
+		t.Fatalf("first resolution: %v", err)
+	}
+	if !conf.Mounts[0].FromVolume {
+		t.Fatal("volume resolution marker not set")
+	}
+	if err := ResolveVolumeMounts(conf); err != nil {
+		t.Fatalf("second resolution must be idempotent: %v", err)
+	}
+	if err := conf.Validate(""); err != nil {
+		t.Fatalf("Validate after LoadConfig-style resolution: %v", err)
+	}
+}
+
+// LoadConfigForTest runs the production resolver on a programmatic base config
+// (LoadConfig itself only reads files).
+func LoadConfigForTest(t *testing.T, conf *Config) error {
+	t.Helper()
+	return ResolveVolumeMounts(conf)
+}
+
+func TestPathWithinRoot(t *testing.T) {
+	if !pathWithin("/srv/x", "/") {
+		t.Error("absolute source must be within root /")
+	}
+	if !pathWithin("/srv/x/y", "/srv/x") {
+		t.Error("descendant not within root")
+	}
+	if pathWithin("/srv/xy", "/srv/x") {
+		t.Error("prefix without separator must not match")
+	}
+}
+
+func TestValidateFleetMountScopesSiblingRegistry(t *testing.T) {
+	// A leaf without the include chain still sees a sibling base's scoped root
+	// through the loaded-fleet union (issue #60 review P1-4).
+	base := &Config{Base: true, Volumes: map[string]VolumeConfig{
+		"beta-secrets": {Source: "/srv/clients/beta/secrets", Scope: "beta"},
+	}}
+	leaf := &Config{Name: "acme-box", Groups: []string{"acme"}, Mounts: Mounts{{Source: "/srv/clients/beta/secrets/keys", Path: "/keys"}}}
+	if err := ValidateFleetMountScopes([]*Config{leaf}, []*Config{base, leaf}); err == nil {
+		t.Fatal("expected fleet-wide scoped-root rejection")
+	}
+	sameGroup := &Config{Name: "beta-box", Groups: []string{"beta"}, Mounts: Mounts{{Source: "/srv/clients/beta/secrets", Path: "/keys"}}}
+	if err := ValidateFleetMountScopes([]*Config{sameGroup}, []*Config{base, sameGroup}); err != nil {
+		t.Fatalf("matching-group literal rejected: %v", err)
+	}
+}
+
+func TestVolumeMountInheritedFromBaseWithLeafGroups(t *testing.T) {
+	dir := t.TempDir()
+	writeVolumeFile(t, dir, "_base.yaml", `schema: lxm/config/v2
+base: true
+volumes:
+  acme:
+    source: /srv/acme
+    scope: acme
+mounts:
+  - {volume: acme, path: /work}
+`)
+	leaf := writeVolumeFile(t, dir, "leaf.yaml", `schema: lxm/config/v2
+name: acme-box
+image: ubuntu:24.04
+groups: [acme]
+include: [_base.yaml]
+`)
+	conf, err := LoadConfig(leaf)
+	if err != nil {
+		t.Fatalf("base-inherited volume mount rejected: %v", err)
+	}
+	if len(conf.Mounts) != 1 || conf.Mounts[0].Source != "/srv/acme" {
+		t.Fatalf("mounts = %+v", conf.Mounts)
+	}
+	if err := conf.Validate(dir); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+}
+
+func TestLegacyNewFeatureBlocksFailClosed(t *testing.T) {
+	for _, block := range []string{
+		"volumes:\n  acme:\n    source: /srv/acme\n    scope: acme",
+		"devices:\n  - {name: kvm, type: unix-char, path: /dev/kvm}",
+		"config:\n  security.nesting: \"true\"",
+	} {
+		dir := t.TempDir()
+		path := writeVolumeFile(t, dir, "legacy.yaml", "name: box\nimage: ubuntu:24.04\n"+block+"\n")
+		_, err := LoadConfig(path)
+		if err == nil || !strings.Contains(err.Error(), "requires schema: lxm/config/v2") {
+			t.Errorf("legacy block passed without v2 gate: %v", err)
+		}
+	}
+}

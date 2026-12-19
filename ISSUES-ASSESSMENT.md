@@ -1109,7 +1109,7 @@ mounts:
   compatible, documented limitation).
 * **Inheritance.** Volumes merge key-wise within an include chain (overlay wins) and support
   `remove.volumes`; mounts keep their existing concat/replace/remove semantics. Fleet-wide
-  duplicate definitions with the same name but different policy are rejected (`CollectVolumes`).
+  duplicate definitions with the same name but different policy are rejected (`ValidateFleetVolumes`).
 * **Shared writable source warning.** Across the selected instance manifests, a source mounted
   read-write by two or more distinct instances produces a deterministic plan/apply warning
   (`instances a, b mount "…" read-write; concurrent writes are not coordinated by the

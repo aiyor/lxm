@@ -334,6 +334,10 @@ type Mount struct {
 	// resolves it into Source/policy before plan/apply; volume mounts carry no
 	// source/readonly/shift of their own.
 	Volume string `yaml:"volume,omitempty"`
+	// FromVolume marks an already-resolved volume mount. It keeps resolution
+	// idempotent (a resolved mount must not be re-checked as a literal mount)
+	// and is not authoring state.
+	FromVolume bool `yaml:"-" json:"-"`
 	// SourceTilde reports that the manifest authored the source as `~` or
 	// `~/...` and it was expanded against the home directory of the machine
 	// running lxm during load. The expanded path is member-relative when the
@@ -782,6 +786,9 @@ func (conf *Config) validateCommon(configBaseDir string) error {
 	if err := validateVolumeRegistry(conf.Volumes); err != nil {
 		return err
 	}
+	if len(conf.Devices) > 0 && conf.Type == "virtual-machine" {
+		return fmt.Errorf("devices: unix-char/unix-block passthrough is only supported for containers (instance %q is a virtual machine)", conf.Name)
+	}
 	if err := validateDevices(conf.Devices); err != nil {
 		return err
 	}
@@ -905,9 +912,6 @@ func (conf *Config) ValidateMountSources(check func(source string) error) error 
 
 // ValidatePostMerge checks constraints that only make sense after config resolution.
 func ValidatePostMerge(conf *Config) error {
-	if err := ResolveVolumeMounts(conf); err != nil {
-		return err
-	}
 	// Union of mount and filesystem-disk destination paths must be unique
 	// (STORAGE-SPEC §7.2): LXD rejects duplicate device paths, and silently
 	// shadowing one with the other would be a correctness hazard.
@@ -1989,6 +1993,13 @@ func LoadConfig(configFile string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Volume references are resolved only after the full include tree has
+	// merged (groups, volumes and inherited mounts all available). Doing it in
+	// loadConfigRecursive would enforce scope on a partial base before the
+	// leaf's groups: arrive.
+	if err := ResolveVolumeMounts(conf); err != nil {
+		return nil, err
+	}
 
 	if conf.Status == "" && !isPresent(conf, "status", conf.Status) {
 		conf.Status = "present"
@@ -2332,6 +2343,12 @@ func loadConfigRecursive(configFile string, visited map[string]bool) (*Config, e
 	// explicitly so nat/proto/proxy_protocol are never silently dropped.
 	if raw.Schema != "lxm/config/v2" {
 		if err := validateLegacySocketFields(&docNode); err != nil {
+			return nil, fmt.Errorf("config %q: %w", configFile, err)
+		}
+		// New security-relevant blocks (volumes/devices/config) must not be
+		// silently dropped by the v1 compat decoder: a typo'd volumes block
+		// would otherwise disable the #60 tenant gate (fail-open).
+		if err := validateLegacyNewFeatureFields(&docNode); err != nil {
 			return nil, fmt.Errorf("config %q: %w", configFile, err)
 		}
 	}

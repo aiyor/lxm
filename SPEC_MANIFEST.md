@@ -928,7 +928,7 @@ mounts:
 
 | Field | Type | Default | Rules |
 | :-- | :-- | :-- | :-- |
-| *(map key)* | string | — required | `=~"^[a-z][a-z0-9-]{0,30}$"`; stable reference. Duplicate name across manifest trees with a different definition ⇒ exit 3 (`CollectVolumes`), identical base-include duplicates are allowed. |
+| *(map key)* | string | — required | `=~"^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$"` (1–31 chars, starts with a lowercase letter, ends alphanumeric); stable reference. Duplicate name across loaded manifest trees with a different definition ⇒ exit 3 (`ValidateFleetVolumes`); identical base-include duplicates are allowed. |
 | `source` | string | — required | Absolute member path after tilde/template expansion; follows the #53 placement-aware validation rules. |
 | `readonly` | bool | `false` | Attached to every mount that references the volume. Literal mounts inherit nothing. |
 | `recursive` | bool | `false` | Same. |
@@ -944,9 +944,15 @@ mounts:
   source/policy fields is a config error (exit 3), e.g.
   `instance "acme-mobile" (groups: [acme]) mounts volume "beta-secrets" declared for scope "beta"`.
 * **Literal-mount guard.** A literal `source:` equal to or under a registered **scoped** volume's
-  source is checked against the instance's groups too. This closes a cross-tenant copy-paste even
-  before every manifest adopts `volume:`. Literal mounts outside all registered scoped volume roots
-  remain allowed (backward compatible, documented limitation).
+  source is checked against the instance's groups too, both in the manifest's own include tree and
+  across the loaded fleet's scoped roots (`plan`/`apply`; `diff` sees one manifest). This closes a
+  cross-tenant copy-paste even before every manifest adopts `volume:`. Literal mounts outside all
+  registered scoped volume roots remain allowed. If the fleet declares **no** scoped volumes,
+  lxm has no tenant-root information and literal mounts are unconstrained — that is the documented
+  boundary-requires-registry rule, not a silent enforcement success; declare a scoped volume for
+  each tenant root. `_`-prefixed bases are only discovered through `include:` (or `--include-hidden`),
+  so the leaf must include the registry base for the local check to see it; the loaded-fleet union
+  covers non-`_` manifests in the invocation.
 * **Shared-writable warning.** Across the selected instance manifests, two or more distinct
   instances mounting the same source read-write emit a deterministic plan/apply warning
   (`instances a, b mount "…" read-write; concurrent writes are not coordinated by the filesystem`).
@@ -983,12 +989,13 @@ devices:
 | `source` | string | `path` | Optional absolute host path; existence/type/permissions are **member state** and are validated by the provider, not locally (#53 rule). |
 | `mode` | string | provider default | Optional provider mode string (e.g. `"0660"`); passed through. |
 | `uid` / `gid` | int | provider default | Optional non-negative ids; passed through. |
-| `required` | bool | provider default | Optional provider `required` flag. |
+| `required` | bool | `true` (Incus/LXD `IsTrueOrEmpty`) | Optional provider `required` flag; absent and `true` canonicalise identically, so a matching device plans `noop`. |
 
 * **Lifecycle.** Devices are rebuilt from the manifest into every create and update payload.
   Adding/updating/removing a device is a normal in-place PUT, never a recreate; a retired
   `device-<name>` is omitted from the desired device map and therefore deleted by the daemon.
-  Foreign devices (keys outside `device-*`) are preserved verbatim.
+  Foreign devices (keys outside `device-*`) are preserved where their existing reconciler does
+  (NICs, mounts and data disks are rebuilt by their own blocks; other foreign keys pass through).
 * **Idempotence.** Plan compares the managed fields (type/path/source/mode/uid/gid/required) and
   ignores provider-computed keys (`major`, `minor`, …); a matching device plans `noop`. Removing
   the manifest entry plans `update` with `devices[<name>]` removed.
@@ -1022,8 +1029,11 @@ config:
 * **Reserved keys (exit 3).** A manifest may not set keys lxm manages or the provider owns:
   `limits.cpu`, `limits.memory`, `limits.disk`, `limits.memory.hugepages`, `boot.mode`, `raw.qemu`,
   `user.user-data`, `user.network-config`, the `user.lxm.*` namespace (including the marker),
-  `volatile.*`, and `image.*`. Use the typed fields (`limits:`, `vm:`, `cloud-init:`, `network-config:`)
-  for those.
+  `volatile.*`, `image.*`, and the VM boot keys `security.secureboot`/`security.csm` (use
+  `vm.boot_mode`). Use the typed fields (`limits:`, `vm:`, `cloud-init:`, `network-config:`) for
+  those. Empty values are rejected: remove the key instead. A declared key that already matches an
+  adopted live value triggers an ownership-only update (`config[<key>].owned`) so a later removal
+  can retire it.
 * **Reconciliation.** `config[<key>]` diffs are plan-visible; a declared/removed/changed key plans an
   in-place `update`, never a recreate. Plan re-runs are idempotent; unknown provider keys are
   rejected by the daemon at create/update (the provider remains the authority, matching #53/#59).

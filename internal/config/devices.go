@@ -53,6 +53,14 @@ func validateDeviceLayer(devices []DeviceConfig) error {
 		}
 		seen[d.Name] = true
 	}
+	seenPaths := make(map[string]string, len(devices))
+	for _, d := range devices {
+		clean := filepath.Clean(d.Path)
+		if prev, ok := seenPaths[clean]; ok {
+			return fmt.Errorf("devices %q and %q share path %q", prev, d.Name, clean)
+		}
+		seenPaths[clean] = d.Name
+	}
 	return nil
 }
 
@@ -125,6 +133,14 @@ func validateDevices(devices []DeviceConfig) error {
 			return fmt.Errorf("duplicate device name %q", d.Name)
 		}
 		seen[d.Name] = true
+	}
+	seenPaths := make(map[string]string, len(devices))
+	for _, d := range devices {
+		clean := filepath.Clean(d.Path)
+		if prev, ok := seenPaths[clean]; ok {
+			return fmt.Errorf("devices %q and %q share path %q", prev, d.Name, clean)
+		}
+		seenPaths[clean] = d.Name
 	}
 	return nil
 }

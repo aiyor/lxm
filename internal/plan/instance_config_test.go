@@ -110,3 +110,44 @@ func TestReconciler_ProviderConfig_IdempotentAndRemoval(t *testing.T) {
 		t.Errorf("lxm-managed keys lost: %+v", step.InstancePut.Config)
 	}
 }
+
+func TestReconciler_ProviderConfig_AdoptionClaimsMatchingValue(t *testing.T) {
+	live := map[string]*plan.InstanceSnapshot{
+		"nest-box": {
+			Name:   "nest-box",
+			Status: "Running",
+			Type:   "container",
+			Config: map[string]string{
+				"user.lxm.managed": "true",
+				"user.lxm.user":    "ubuntu",
+				"user.lxm.image":   "ubuntu:24.04",
+				"security.nesting": "true",
+			},
+			Devices: map[string]map[string]string{"root": {"type": "disk", "path": "/"}},
+		},
+	}
+	conf := &config.Config{
+		Name: "nest-box", Image: "ubuntu:24.04", Status: "present",
+		Config: map[string]string{"security.nesting": "true"},
+	}
+	p, err := plan.NewReconciler().Compute(conf, live, nil, nil, config.BuiltinImageRemotes(), false)
+	if err != nil {
+		t.Fatalf("Compute: %v", err)
+	}
+	step := p.Steps[0]
+	if step.Action != "update" || step.InstancePut == nil {
+		t.Fatalf("equal unmarked config must be claimed via update: %+v", step)
+	}
+	if step.InstancePut.Config[config.ProviderConfigMarker] != "security.nesting" {
+		t.Errorf("marker not written: %+v", step.InstancePut.Config)
+	}
+	found := false
+	for _, diff := range step.Diff {
+		if diff.Field == "config[security.nesting].owned" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("ownership claim diff missing: %+v", step.Diff)
+	}
+}

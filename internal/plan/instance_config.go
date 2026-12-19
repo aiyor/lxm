@@ -37,6 +37,11 @@ func diffProviderConfig(manifest *config.Config, live *InstanceSnapshot) []Field
 		switch {
 		case wanted && (!exists || got != want):
 			diffs = append(diffs, FieldDiff{Field: "config[" + key + "]", Old: live.Config[key], New: want})
+		case wanted && !oldManaged[key] && exists && got == want:
+			// Adoption: claim an already-matching live value so a later
+			// removal from the manifest can retire it. This is an
+			// ownership-only update (the value is unchanged).
+			diffs = append(diffs, FieldDiff{Field: "config[" + key + "].owned", Old: false, New: true})
 		case !wanted && oldManaged[key] && exists:
 			diffs = append(diffs, FieldDiff{Field: "config[" + key + "]", Old: got, New: nil})
 		}
