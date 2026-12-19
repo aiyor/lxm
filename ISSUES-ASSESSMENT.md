@@ -1167,3 +1167,57 @@ Acceptance criteria:
   fleet-wide volume conflicts use the full loaded set, like ports/sockets.
 * `lxm compile` keeps structural CUE validation and may preserve volume references/includes; the
   loader resolves them on the next load (documented, same as include behavior).
+
+### Q.5 Implementation and review record (branch `feat/issues-59-60`)
+
+**Shipped surface.**
+
+* `devices:` (`unix-char`/`unix-block`) with name/type/path/source/mode/uid/gid/required,
+  `device-<name>` provider keys, in-place create/update/remove, `remove.devices`,
+  `replace.devices`, name-identity include merging, plan `devices[<name>]` diffs, and
+  idempotence on the provider's `required` default (true). VM instances and duplicate
+  device paths / device-vs-mount destination collisions are rejected locally; host-node
+  existence/type stays provider/member state.
+* `config:` explicit provider-config passthrough (the #59 enabler): ownership marker
+  `user.lxm.config.keys`, `config[<key>]` diffs, adoption claim (`config[<key>].owned`),
+  reserved lxm/provider keys (including VM boot keys) and empty values rejected, safe
+  removal only of marker-listed keys, and a non-v2 fail-closed migration hint.
+* `volumes:` fleet-scoped registry (source/readonly/recursive/shift/scope), volume-reference
+  mounts `{volume, path}`, scope-vs-`groups:` admission with exit 3, literal-source guard
+  (include tree + loaded-fleet scoped roots), ambiguous same-source/different-scope rejection,
+  fleet-name conflict detection, deterministic shared read-write warning, key-wise inheritance
+  + `remove.volumes`, and `status: absent` deletion bypass (like #53).
+* Specs/docs/examples/tests: `SPEC_MANIFEST` §3.8/§3.18/§3.19/§3.20, `SPEC_CLI`, reference
+  manifest/CLI pages, troubleshooting, README, TESTING matrix, new examples
+  (`devices-demo.yaml`, `_volumes-base.yaml`/`volumes-demo.yaml`) and the docs CI base-compile
+  gate.
+
+**Review loop.**
+
+* Round 1 (two independent reviewers): P1s — `required` default was false; include-time volume
+  scope enforcement broke base/leaf inheritance; volume resolution was non-idempotent; v1
+  manifests silently dropped `volumes:`/`devices:`/`config:`; literal guard was include-tree-only.
+  Also P2s around empty config values, VM boot keys, config adoption, text/JSON device diffs,
+  VM/device-path validation, root-path containment, and deterministic ordering.
+* Round 2: all P1s closed and independently re-probed; remaining P2s (pointer/JSON rendering,
+  device/mount path collision, ambiguous source scopes, `status: absent` blocked by scope)
+  fixed with regression tests; docs updated for registry visibility, trust boundary and deletion.
+* Round 3: both reviewers confirm the fixes; final verdict **SHIP/CONSENSUS, no remaining
+  P0/P1**. Reviewer evidence includes a live LXD 5.21.11 run of the exact #59 manifest:
+  create with `/dev/kvm` and ownership shift, `required` toggles, config adoption, in-place
+  add/change/remove with a constant PID, and no-drift re-plans; throwaway instance deleted.
+* Local gates: `gofmt`, `go vet`, golangci-lint v2.13.2, `go test ./...`, `go test -race ./...`,
+  docs CLI-usage/compile/plan/doctor gates, `mkdocs --strict`, markdown link check.
+
+**Known limitations / follow-ups.**
+
+* Scope enforcement requires a declared scoped `volumes:` registry. A fleet with no scoped
+  volume has no tenant-root information; literal mounts outside registered roots remain allowed
+  (documented, not silent). `_`-prefixed bases are visible to a leaf only through `include:`;
+  the loaded-fleet union covers non-`_` manifests. Registry definitions are trust anchors: a
+  leaf can declare a differently named volume for an arbitrary member path, so manifest
+  authorship must be trusted.
+* No live Incus guest or VM `/dev/kvm` gate and no committed device E2E script in this
+  environment; unit/fake plan/apply plus the reviewer's live LXD container run cover the
+  create/update/remove semantics. `lxm compile` preserves volume references/includes; the
+  loader resolves them on the next load.
