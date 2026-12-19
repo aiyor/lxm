@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.12.0](https://github.com/aiyor/lxm/compare/v1.11.0...v1.12.0) (2026-12-19)
+
+
+### Features
+
+* device passthrough, tenant-scoped mount volumes, explicit provider config ([#59](https://github.com/aiyor/lxm/issues/59), [#60](https://github.com/aiyor/lxm/issues/60)) ([#61](https://github.com/aiyor/lxm/issues/61)) ([8d0725c](https://github.com/aiyor/lxm/commit/8d0725ca75b1ee8bc24da959ea50a25c00e5ab5b))
+
 ## [1.11.0](https://github.com/aiyor/lxm/compare/v1.10.0...v1.11.0) (2026-12-15)
 
 
