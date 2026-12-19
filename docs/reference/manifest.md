@@ -471,8 +471,8 @@ mounts:
 * **Mount objects.** A volume mount object is `{volume, path}` only; `volume` and `source` are
   mutually exclusive and policy cannot be overridden per mount. The loader resolves the reference
   into an ordinary mount before `plan`/`apply`/`diff`, so the provider surface is unchanged.
-* **Enforcement.** Unknown volume, scope mismatch, conflicting definitions, or `source`+`volume` is
-  a config error (exit 3), e.g.
+* **Enforcement (`plan`/`apply`).** Unknown volume, scope mismatch, conflicting definitions,
+  ambiguous same-source scopes, or `source`+`volume` is a config error (exit 3), e.g.
   `instance "acme-mobile" (groups: [acme]) mounts volume "beta-secrets" declared for scope "beta"`.
 * **Literal-source guard.** A literal `source:` equal to or under a registered scoped volume's source
   is also checked against the instance's groups, both in the manifest's include tree and across the
@@ -547,7 +547,8 @@ Complete example: [`devices-demo.yaml`](../examples/devices-demo.yaml).
 
 An explicit map of provider instance-config keys lxm does not model with typed fields (issue #59
 enabler). It is what makes `security.nesting: "true"` expressible alongside `devices:`; values are
-provider vocabulary and are passed through verbatim.
+provider vocabulary and are passed through verbatim. The map is `map[string]string`, so quote
+booleans/numbers (`"true"`, not `true`).
 
 ```yaml
 config:
@@ -1427,8 +1428,9 @@ ssh_keys:
 | Volume `source` not absolute, invalid volume name, or duplicate volume name with a different definition across manifests | `exit 3` |
 | Volume reference unknown, `source`+`volume` both set, volume mount carrying mount policy, or volume scope not in the instance's `groups:` | `exit 3` |
 | Literal mount source equal to/under a registered scoped volume root whose scope the instance does not carry | `exit 3` |
+| Same volume source registered with different scopes, or duplicate volume name with different definitions across loaded manifests | `exit 3` |
 | Duplicate disk name / `disk` named `root` / mount–disk path collision | `exit 3` |
-| Device name/type/path/source/uid/gid invalid, duplicate device name, or unknown device field | `exit 3` |
+| Device name/type/path/source/uid/gid invalid, duplicate device name/path, device path colliding with a mount destination, devices on a VM, or unknown device field | `exit 3` |
 | `config:` key is lxm-managed/reserved (`user.lxm.*`, `volatile.*`, `image.*`, limits/boot/cloud-init keys) or empty | `exit 3` |
 | `remove.devices`/`remove.volumes` matching nothing | `exit 3` |
 | `disks:` on a `type: container` | `exit 3` |

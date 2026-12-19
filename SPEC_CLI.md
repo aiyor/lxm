@@ -400,7 +400,10 @@ lxm diff <config-file> <instance> [flags]
 * **Text output**: `Diff for instance <name> (action: <action>, changed: <bool>):` followed by one
   `  - <field>: old=<old> -> new=<new>` line per field diff, then the same `Recipes:` section as
   `plan` — printed even when the instance action is `noop`, because recipe drift is deliberately
-  invisible in `Step.Action` (issue #48).
+  invisible in `Step.Action` (issue #48). Device diffs render `devices[<name>]` with the provider
+  view (`unix-char kvm path=/dev/kvm source=/dev/kvm uid=0 required=false`), never Go pointer
+  addresses; JSON diff values use lowercase device fields. Explicit config diffs render
+  `config[<key>]` (and the internal ownership claim as `config[<key>].owned`).
 * **Published ports**: port diffs use the same `ports[...]` field names; add/remove values render
   as `tcp 127.0.0.1:8080 -> 127.0.0.1:80 (nat)`.
 * **Unix sockets**: diffs use `sockets[...]` field names; add/remove values render via

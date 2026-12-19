@@ -950,9 +950,10 @@ mounts:
   registered scoped volume roots remain allowed. If the fleet declares **no** scoped volumes,
   lxm has no tenant-root information and literal mounts are unconstrained — that is the documented
   boundary-requires-registry rule, not a silent enforcement success; declare a scoped volume for
-  each tenant root. `_`-prefixed bases are only discovered through `include:` (or `--include-hidden`),
-  so the leaf must include the registry base for the local check to see it; the loaded-fleet union
-  covers non-`_` manifests in the invocation. Ambiguous registrations (same source with different scopes) are exit 3.
+  each tenant root. `_`-prefixed bases are discovered by the directory loader only through
+  `include:` (or a top-level base path) rather than as fleet instances, so the leaf must include the
+  registry base for the local check to see it; the loaded-fleet union covers non-`_` manifests in
+  the invocation. Ambiguous registrations (same source with different scopes) are exit 3.
 * **Deletion / trust boundary.** `status: absent` manifests skip volume/scope resolution entirely, like #53's
   placement check, so a stale or currently-forbidden mount cannot block deletion. Volume definitions
   are trust anchors: a leaf can declare a differently named volume pointing at any absolute member
@@ -1023,7 +1024,7 @@ verbatim; lxm validates structure and ownership only.
 
 ```yaml
 config:
-  security.nesting: "true"
+  security.nesting: "true"     # quote booleans/numbers: the map is map[string]string
   raw.lxc: |
     lxc.cgroup2.devices.allow = c 10:232 rwm
 ```
@@ -1051,7 +1052,7 @@ config:
 
 ## 4. Mount Authoring & Security Rules
 
-`lxm` supports four mount authoring styles, all of which normalize into canonical `#MountObjResolved` representations:
+`lxm` supports four **literal** mount authoring styles plus the volume-reference object; all normalize into the canonical resolved mount representation used by plan/apply:
 
 ### 4.1 Authoring Styles
 ```yaml
