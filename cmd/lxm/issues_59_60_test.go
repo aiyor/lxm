@@ -297,3 +297,27 @@ mounts:
 		t.Errorf("fleet-wide scope error missing context: %s", stderr.String())
 	}
 }
+
+func TestIssue60_AbsentInstanceIsNotBlockedByScope(t *testing.T) {
+	dir := writeFleet(t, map[string]string{
+		"_base.yaml": `schema: lxm/config/v2
+base: true
+volumes:
+  beta-secrets:
+    source: /srv/clients/beta/secrets
+    scope: beta
+`,
+		"delete.yaml": `schema: lxm/config/v2
+name: acme-box
+status: absent
+groups: [acme]
+include: [_base.yaml]
+mounts:
+  - {volume: beta-secrets, path: /run/secrets}
+`,
+	})
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"plan", filepath.Join(dir, "delete.yaml")}, &stdout, &stderr, fake.New()); code != 0 {
+		t.Fatalf("status: absent plan returned %d (scope must not block deletion): %s", code, stderr.String())
+	}
+}

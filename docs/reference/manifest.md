@@ -481,6 +481,12 @@ mounts:
   fleet that declares **no** scoped volumes has no tenant-root information, so declare a scoped
   volume for each tenant root. `_`-prefixed bases are only loaded via `include:`; the local check
   then sees the registry, while the loaded-fleet union covers non-`_` manifests in the invocation.
+  Registering the same source with different scopes is exit 3 (ambiguous tenant boundary).
+* **Deletion / trust boundary.** `status: absent` manifests skip volume/scope resolution (a stale or
+  currently-forbidden mount cannot block deletion, matching #53). Volume definitions are trust
+  anchors: a leaf can declare a differently named volume with any absolute member path; review the
+  registry and keep manifest authorship trusted. `scope` is an admission constraint, not a
+  filesystem sandbox.
 * **Shared-writable warning.** Two or more selected instances mounting the same source read-write
   produce a deterministic plan/apply warning (`instances a, b mount "…" read-write; concurrent
   writes are not coordinated by the filesystem`). Read-only sharing is silent.

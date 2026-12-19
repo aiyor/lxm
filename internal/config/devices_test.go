@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -219,5 +220,39 @@ func TestProviderConfigEmptyValueRejected(t *testing.T) {
 		if err := validateProviderConfig(map[string]string{key: "true"}); err == nil {
 			t.Errorf("reserved VM boot key %q accepted", key)
 		}
+	}
+}
+
+func TestDeviceStringAndJSON(t *testing.T) {
+	uid := 0
+	req := false
+	d := DeviceConfig{Name: "kvm", Type: "unix-char", Path: "/dev/kvm", Source: "/dev/kvm", Mode: "0660", UID: &uid, Required: &req}
+	text := d.String()
+	if strings.Contains(text, "0xc") || !strings.Contains(text, "uid=0") || !strings.Contains(text, "required=false") {
+		t.Errorf("device String = %q", text)
+	}
+	encoded, err := json.Marshal(d)
+	if err != nil {
+		t.Fatalf("marshal device: %v", err)
+	}
+	for _, key := range []string{`"name"`, `"type"`, `"path"`, `"uid"`, `"required"`} {
+		if !strings.Contains(string(encoded), key) {
+			t.Errorf("device JSON missing %s: %s", key, encoded)
+		}
+	}
+	if strings.Contains(string(encoded), `"Name"`) {
+		t.Errorf("device JSON uses Go-cased fields: %s", encoded)
+	}
+}
+
+func TestDevicePathCollidesWithMount(t *testing.T) {
+	conf := &Config{
+		Name:    "box",
+		Image:   "ubuntu:24.04",
+		Devices: []DeviceConfig{{Name: "dev", Type: "unix-char", Path: "/work"}},
+		Mounts:  Mounts{{Source: "/srv/work", Path: "/work"}},
+	}
+	if err := conf.Validate(""); err == nil || !strings.Contains(err.Error(), "shares container path") {
+		t.Fatalf("device/mount collision accepted: %v", err)
 	}
 }

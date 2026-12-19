@@ -350,14 +350,36 @@ type Mount struct {
 // increment intentionally supports the two Unix device types; the provider,
 // not lxm, validates whether the host node exists and is usable on the member.
 type DeviceConfig struct {
-	Name     string `yaml:"name"`
-	Type     string `yaml:"type"`
-	Path     string `yaml:"path,omitempty"`
-	Source   string `yaml:"source,omitempty"`
-	Mode     string `yaml:"mode,omitempty"`
-	UID      *int   `yaml:"uid,omitempty"`
-	GID      *int   `yaml:"gid,omitempty"`
-	Required *bool  `yaml:"required,omitempty"`
+	Name     string `yaml:"name" json:"name"`
+	Type     string `yaml:"type" json:"type"`
+	Path     string `yaml:"path,omitempty" json:"path,omitempty"`
+	Source   string `yaml:"source,omitempty" json:"source,omitempty"`
+	Mode     string `yaml:"mode,omitempty" json:"mode,omitempty"`
+	UID      *int   `yaml:"uid,omitempty" json:"uid,omitempty"`
+	GID      *int   `yaml:"gid,omitempty" json:"gid,omitempty"`
+	Required *bool  `yaml:"required,omitempty" json:"required,omitempty"`
+}
+
+// String renders a device for human-readable plan/diff output without pointer
+// addresses (uid/gid/required are pointers in the model).
+func (d DeviceConfig) String() string {
+	out := fmt.Sprintf("%s %s path=%s", d.Type, d.Name, d.Path)
+	if d.Source != "" {
+		out += " source=" + d.Source
+	}
+	if d.Mode != "" {
+		out += " mode=" + d.Mode
+	}
+	if d.UID != nil {
+		out += fmt.Sprintf(" uid=%d", *d.UID)
+	}
+	if d.GID != nil {
+		out += fmt.Sprintf(" gid=%d", *d.GID)
+	}
+	if d.Required != nil {
+		out += fmt.Sprintf(" required=%t", *d.Required)
+	}
+	return out
 }
 
 // DeviceNameRegexp constrains manifest device names to valid daemon device
@@ -792,12 +814,25 @@ func (conf *Config) validateCommon(configBaseDir string) error {
 	if err := validateDevices(conf.Devices); err != nil {
 		return err
 	}
+	mountPaths := make(map[string]string, len(conf.Mounts))
+	for i := range conf.Mounts {
+		mountPaths[filepath.Clean(conf.Mounts[i].Path)] = fmt.Sprintf("mount %d", i)
+	}
+	for i := range conf.Devices {
+		clean := filepath.Clean(conf.Devices[i].Path)
+		if owner, ok := mountPaths[clean]; ok {
+			return fmt.Errorf("device %q shares container path %q with %s", conf.Devices[i].Name, clean, owner)
+		}
+	}
 	if err := validateProviderConfig(conf.Config); err != nil {
 		return err
 	}
 
 	for i := range conf.Mounts {
 		m := &conf.Mounts[i]
+		if m.Source == "" && m.Volume != "" && conf.Status == "absent" {
+			continue // unresolvable deletion reference; not used (issue #60 review)
+		}
 		if m.Source == "" || m.Path == "" {
 			return fmt.Errorf("mount %d: source and path are required", i)
 		}
@@ -2052,10 +2087,12 @@ func LoadConfig(configFile string) (*Config, error) {
 		return nil, fmt.Errorf(`field "disks" is only supported for type: virtual-machine (instance %q)`, conf.Name)
 	}
 
-	for i := range conf.Mounts {
-		if conf.Mounts[i].Shift == nil {
-			t := true
-			conf.Mounts[i].Shift = &t
+	if conf.Status != "absent" {
+		for i := range conf.Mounts {
+			if conf.Mounts[i].Shift == nil {
+				t := true
+				conf.Mounts[i].Shift = &t
+			}
 		}
 	}
 

@@ -218,7 +218,7 @@ func TestResolveVolumeMounts_BaseAndIdempotent(t *testing.T) {
 	// second validation (unscoped volume nested under a scoped root).
 	conf := &Config{
 		Name:   "acme-box",
-		Status: "absent",
+		Image:  "ubuntu:24.04",
 		Groups: []string{"acme"},
 		Volumes: map[string]VolumeConfig{
 			"umbrella": {Source: "/srv/clients", Scope: "beta"},
@@ -316,5 +316,41 @@ func TestLegacyNewFeatureBlocksFailClosed(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "requires schema: lxm/config/v2") {
 			t.Errorf("legacy block passed without v2 gate: %v", err)
 		}
+	}
+}
+
+func TestVolumeSourceScopeAmbiguity(t *testing.T) {
+	err := validateVolumeRegistry(map[string]VolumeConfig{
+		"a": {Source: "/srv/shared", Scope: "acme"},
+		"b": {Source: "/srv/shared/", Scope: "beta"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "different scopes") {
+		t.Fatalf("ambiguous source scopes accepted: %v", err)
+	}
+}
+
+func TestAbsentInstanceSkipsVolumeScope(t *testing.T) {
+	dir := t.TempDir()
+	writeVolumeFile(t, dir, "_base.yaml", `schema: lxm/config/v2
+base: true
+volumes:
+  beta-secrets:
+    source: /srv/clients/beta/secrets
+    scope: beta
+`)
+	leaf := writeVolumeFile(t, dir, "delete.yaml", `schema: lxm/config/v2
+name: acme-box
+status: absent
+groups: [acme]
+include: [_base.yaml]
+mounts:
+  - {volume: beta-secrets, path: /run/secrets}
+`)
+	conf, err := LoadConfig(leaf)
+	if err != nil {
+		t.Fatalf("absent manifest blocked by volume resolution: %v", err)
+	}
+	if err := conf.Validate(dir); err != nil {
+		t.Fatalf("absent manifest blocked by Validate: %v", err)
 	}
 }

@@ -42,8 +42,16 @@ func validateVolumeRegistry(volumes map[string]VolumeConfig) error {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	sourceScopes := make(map[string]string, len(volumes))
 	for _, name := range names {
 		v := volumes[name]
+		cleanSource := path.Clean(v.Source)
+		if prev, ok := sourceScopes[cleanSource]; ok && prev != v.Scope {
+			return fmt.Errorf("volume source %q is registered with different scopes (%q and %q); the tenant boundary is ambiguous", cleanSource, prev, v.Scope)
+		}
+		if v.Source != "" {
+			sourceScopes[cleanSource] = v.Scope
+		}
 		if !volumeNameRE.MatchString(name) {
 			return fmt.Errorf("volume %q: invalid name (must match %s)", name, VolumeNameRegexp)
 		}
@@ -85,11 +93,25 @@ func ValidateFleetVolumes(configs []*Config) error {
 		vol  VolumeConfig
 	}
 	seen := make(map[string]origin)
+	sourceScopes := make(map[string]string)
 	for _, conf := range configs {
 		if conf == nil {
 			continue
 		}
-		for name, vol := range conf.Volumes {
+		names := make([]string, 0, len(conf.Volumes))
+		for name := range conf.Volumes {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			vol := conf.Volumes[name]
+			if vol.Source != "" {
+				cleanSource := path.Clean(vol.Source)
+				if prevScope, ok := sourceScopes[cleanSource]; ok && prevScope != vol.Scope {
+					return fmt.Errorf("volume source %q is registered with different scopes (%q and %q) across loaded manifests; the tenant boundary is ambiguous", cleanSource, prevScope, vol.Scope)
+				}
+				sourceScopes[cleanSource] = vol.Scope
+			}
 			if prev, ok := seen[name]; ok {
 				if !volumeDefinitionsEqual(prev.vol, vol) {
 					return fmt.Errorf("volume %q is declared with different definitions in %q and %q", name, prev.file, conf.ConfigFile)
@@ -127,6 +149,11 @@ func pathWithin(source, root string) bool {
 // manifest has adopted volume references.
 func ResolveVolumeMounts(conf *Config) error {
 	if conf == nil {
+		return nil
+	}
+	// A deletion manifest does not use its mounts; like #53's placement check,
+	// scope/volume validity must not block status: absent (issue #60 review).
+	if conf.Status == "absent" {
 		return nil
 	}
 	if err := validateVolumeRegistry(conf.Volumes); err != nil {
@@ -272,7 +299,7 @@ func ValidateFleetMountScopes(selected, loaded []*Config) error {
 	}
 	sort.Strings(rootSources)
 	for _, conf := range selected {
-		if conf == nil || conf.Base {
+		if conf == nil || conf.Base || conf.Status == "absent" {
 			continue
 		}
 		for i := range conf.Mounts {

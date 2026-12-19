@@ -952,7 +952,13 @@ mounts:
   boundary-requires-registry rule, not a silent enforcement success; declare a scoped volume for
   each tenant root. `_`-prefixed bases are only discovered through `include:` (or `--include-hidden`),
   so the leaf must include the registry base for the local check to see it; the loaded-fleet union
-  covers non-`_` manifests in the invocation.
+  covers non-`_` manifests in the invocation. Ambiguous registrations (same source with different scopes) are exit 3.
+* **Deletion / trust boundary.** `status: absent` manifests skip volume/scope resolution entirely, like #53's
+  placement check, so a stale or currently-forbidden mount cannot block deletion. Volume definitions
+  are trust anchors: a leaf can declare a differently named volume pointing at any absolute member
+  path (fleet conflict detection is by name/source ambiguity, not an ownership proof). Review volume
+  registries and do not let untrusted tenants author manifests; `scope` is an admission constraint,
+  not a filesystem sandbox.
 * **Shared-writable warning.** Across the selected instance manifests, two or more distinct
   instances mounting the same source read-write emit a deterministic plan/apply warning
   (`instances a, b mount "…" read-write; concurrent writes are not coordinated by the filesystem`).
