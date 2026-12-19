@@ -621,6 +621,10 @@ func buildInstancesPost(manifest *config.Config, prov ...string) (*provider.Inst
 		}
 	}
 
+	// 2b. Explicit provider config passthrough (issue #59 enabler): applied
+	// before lxm-managed keys, which take strict precedence.
+	applyProviderConfigToCreate(post, manifest)
+
 	// 3. User, Groups & Cloud-Init
 	post.Config["user.lxm.user"] = manifest.User
 	post.Config["user.lxm.managed"] = "true"
@@ -685,6 +689,12 @@ func buildInstancesPost(manifest *config.Config, prov ...string) (*provider.Inst
 			props["ipv4.address"] = n.IPv4
 		}
 		post.Devices[devName] = props
+	}
+
+	// 5b. Provider device passthrough (issue #59). Keys live in the reserved
+	// device- namespace so the update payload can rebuild them safely.
+	for _, d := range manifest.Devices {
+		post.Devices[config.DeviceKey(d.Name)] = buildDeviceProps(d)
 	}
 
 	// 6. Disks (data disks carry source, never size — STORAGE-SPEC §3)
@@ -818,6 +828,10 @@ func buildInstancePut(manifest *config.Config, live *InstanceSnapshot, prov ...s
 	if put.Config == nil {
 		put.Config = make(map[string]string)
 	}
+	// 2b. Explicit provider config passthrough (issue #59 enabler): reconcile
+	// owned keys before lxm-managed keys take precedence.
+	applyProviderConfigToPut(put, live, manifest)
+
 	put.Config["user.lxm.managed"] = "true"
 	// The manifest reference is re-recorded on every update so the imageMatches
 	// fast path (§4.5) stays authoritative and legacy instances created before
@@ -906,6 +920,11 @@ func buildInstancePut(manifest *config.Config, live *InstanceSnapshot, prov ...s
 			}
 			continue
 		}
+		// lxm-managed device passthrough (issue #59) is rebuilt from the
+		// manifest below; omission deletes a retired device.
+		if strings.HasPrefix(dev, config.DeviceDevicePrefix) {
+			continue
+		}
 		// Managed proxy devices (ports and sockets) are rebuilt from the
 		// manifest below; omitting them here is what deletes retired devices.
 		if proxydevice.IsManaged(props) {
@@ -962,6 +981,11 @@ func buildInstancePut(manifest *config.Config, live *InstanceSnapshot, prov ...s
 			props["ipv4.address"] = n.IPv4
 		}
 		put.Devices[devName] = props
+	}
+
+	// 7b. Rebuild provider device passthrough (issue #59)
+	for _, d := range manifest.Devices {
+		put.Devices[config.DeviceKey(d.Name)] = buildDeviceProps(d)
 	}
 
 	// 8. Rebuild Disks (data disks carry source, never size)
@@ -1208,6 +1232,9 @@ func computeDiffs(manifest *config.Config, live *InstanceSnapshot, volumes map[s
 		}
 	}
 
+	// 3b. Explicit provider config passthrough (issue #59 enabler)
+	diffs = append(diffs, diffProviderConfig(manifest, live)...)
+
 	// 4. Mounts & Shift Normalization (order-insensitive)
 	liveMounts := getLiveMounts(live)
 	if !areMountsEqual(manifest.Mounts, liveMounts) {
@@ -1249,6 +1276,9 @@ func computeDiffs(manifest *config.Config, live *InstanceSnapshot, volumes map[s
 		return nil, false, nil, err
 	}
 	diffs = append(diffs, socketDiffs...)
+
+	// 8. Provider device passthrough (issue #59)
+	diffs = append(diffs, diffDevices(manifest, live)...)
 
 	return diffs, requiresRecreate, volumeOps, nil
 }

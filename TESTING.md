@@ -50,6 +50,9 @@ All core LXM features must be validated across the supported hypervisors and con
 | **VM (UEFI NoSecureboot)** | Supported (`boot.mode`) | Supported (`security.secureboot=false`) | Supported | VM boot + agent handshake |
 | **VM (Legacy BIOS / CSM)** | Supported (`boot.mode=bios`) | Supported (`security.csm=true`) | Supported | VM boot + agent handshake |
 | **Host Directory Mounts** | Supported (`mounts`) | Supported (`mounts`) | Supported | In-guest file I/O & dynamic update |
+| **Tenant-Scoped Mount Volumes (`volumes:`)** | Implemented (static gate) | Implemented (static gate) | N/A | `internal/config`/`internal/plan`/`cmd/lxm` tests: resolution, scope errors, literal-root guard, shared-writable warning; live multi-tenant E2E pending |
+| **Device Passthrough (`devices:`)** | Implemented (static gate) | Implemented (static gate) | N/A | `internal/config`/`internal/plan`/`cmd/lxm` tests: create/update/remove/in-place/idempotence; live `/dev/kvm` gate pending |
+| **Provider Config Passthrough (`config:`)** | Implemented (static gate) | Implemented (static gate) | N/A | reserved-key validation, marker-managed diff/removal, idempotence; live `security.nesting` gate pending |
 | **Managed Storage Disks** | Supported (`disks`) | Supported (`disks`) | Supported | Custom pool volume allocation |
 | **Disk Detach & Volume Delete** | Supported (`attach: false` / `status: absent`) | Supported | Supported | Device detachment & volume lifecycle |
 | **VSwitch (Bridge)** | Supported (`bridge`) | Supported (`bridge`) | N/A | Bridge creation & IPAM |
@@ -87,6 +90,9 @@ gate has passed live against **each** supported provider it touches.
 | OVN virtual switches & microsegmentation (`type: ovn`) | `internal/network` (G0/G8 golden + decomposition property), `internal/plan` (immutable drift), `internal/config` (parent/driver/MTU) | `simulation/scripts/test-ovn-e2e.sh` | LXD **and** Incus (run per provider) | §4 Step 2 / Step 3 |
 | VM data disks (`disks:`) | `internal/config`, `internal/apply` | `test-lxd-e2e.sh` (disk lifecycle steps) | LXD | §4 Step 2 |
 | Declarative port publishing (`ports:`) | `internal/ports`, `internal/config`, `internal/plan`, `internal/fleet`, `internal/network`, `cmd/lxm` | `simulation/scripts/test-ports-e2e.sh` | LXD **and** Incus (run per provider) | §4 Step 2 / Step 3 + Pillar 6 |
+| Mount volumes & tenant scope (`volumes:`, issue #60) | `internal/config`, `internal/plan`, `cmd/lxm` | `cmd/lxm/issues_59_60_test.go` + `internal/config/volumes_test.go` | static gates | plan/apply exit codes, warnings, payloads |
+| Device passthrough (`devices:`, issue #59) | `internal/config`, `internal/plan`, `cmd/lxm` | `cmd/lxm/issues_59_60_test.go` + `internal/plan/devices_test.go` | static gates | create/update/remove payloads, idempotence |
+| Provider config passthrough (`config:`, #59 enabler) | `internal/config`, `internal/plan`, `cmd/lxm` | `internal/config/instance_config_test.go` + `internal/plan/instance_config_test.go` | static gates | reserved keys, marker ownership, idempotence |
 | Declarative Unix-socket proxying (`sockets:`) | `internal/sockets`, `internal/proxydevice`, `internal/config`, `internal/plan`, `internal/fleet`, `internal/output`, `cmd/lxm` | `simulation/scripts/test-sockets-e2e.sh` | LXD verified (6.10.1, 11/11); Incus pending (run per provider) | §4 Step 2 / Step 3 + Pillar 7 |
 | Host access & external ingress grants (`host_access`, `ingress_allow`) | `internal/config`, `internal/network`, `internal/plan`, `cmd/lxm` | Live LXD 6.10.1 bridge run: default host block, `host_access` restore, tailnet-source TCP grant, removal/revocation, idempotent re-plan | LXD verified; Incus pending | §4 Step 2 / Step 3 |
 | Declarative deletion & `--prune` | `internal/plan`, `internal/apply` | **(gap — no E2E gate yet)** | — | Pillar 1 §3 scenario 4 |

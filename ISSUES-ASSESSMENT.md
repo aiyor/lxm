@@ -1122,11 +1122,11 @@ mounts:
 
 | Area | Change |
 | :-- | :-- |
-| Schema | `internal/config/schemas/v2.cue`: authoring/resolved `devices`, `volumes`, volume-mount union, `remove`/`replace` entries, device/volume grammar. |
-| Config | `internal/config/config.go`: `Config.Devices`/`Volumes`, `Mount.Volume`, merge/remove/replace, validation/resolution; new `internal/config/devices.go` / `volumes.go`; `ValidatePostMerge` volume resolution + scope; `validateCommon` device/volume structural checks; tilde expansion for volume sources; `SourceTilde` propagation. |
-| Plan | `internal/plan/devices.go`: desired device build, live scan, ownership prefix, equality, `diffDevices`; hook into `buildInstancesPost`/`buildInstancePut`/`computeDiffs`. |
+| Schema | `internal/config/schemas/v2.cue`: authoring/resolved `devices`, `volumes`, `config`, volume-mount union, `remove`/`replace` entries, device/volume grammar. |
+| Config | `internal/config/config.go`: `Config.Devices`/`Volumes`/`Config` (passthrough), `Mount.Volume`, merge/remove/replace, validation/resolution; new `internal/config/{devices,volumes,instance_config}.go`; `ValidatePostMerge` volume resolution + scope; `validateCommon` device/volume/config structural checks; tilde expansion for volume sources; `SourceTilde` propagation. |
+| Plan | `internal/plan/devices.go` + `internal/plan/instance_config.go`: desired device/config build, live scan, ownership prefix/marker, equality/diff; hook into `buildInstancesPost`/`buildInstancePut`/`computeDiffs`. |
 | Commands | plan/apply append `SharedWritableMountWarnings(selectedConfigs)` and fleet volume conflict validation; selector/filter semantics respected. |
-| Docs/specs | `SPEC_MANIFEST.md` §3.18/§3.19, `docs/reference/manifest.md`, `SPEC_CLI.md` + `docs/reference/cli.md` plan/apply/diff, mount how-to, `README` feature line if present, `TESTING.md` matrix if applicable; assessment implementation record. |
+| Docs/specs | `SPEC_MANIFEST.md` §3.18/§3.19/§3.20, `docs/reference/manifest.md`, `SPEC_CLI.md` + `docs/reference/cli.md` plan/apply/diff, mount how-to, troubleshooting, new docs examples, `README`, `TESTING.md`; assessment implementation record. |
 | Tests | Device create/update/retire/in-place/idempotence/foreign preservation/prefix collision/inheritance/schema; volume resolution/scope pass+fail/unknown/mutual-exclusion/literal-root guard/shared-writable warning/readonly no-warning/inheritance/compile; CLI plan/apply JSON+text warnings and exit codes; docs CI gates. |
 
 Acceptance criteria:
@@ -1143,10 +1143,17 @@ Acceptance criteria:
 5. All local gates pass: gofmt, vet, golangci-lint, `go test ./...`, `go test -race ./...`, docs
    usage/compile/plan/doctor, `mkdocs --strict`, link check.
 6. Independent adversarial reviewers reach consensus after the fix loop; implementation record in
-   §Q.4.
+   §Q.5.
 
 ### Q.4 Open questions resolved before implementation
 
+* **Premise correction:** the issue's `config: {security.nesting: "true"}` line is *not* actually
+  expressible in the v2 schema today (CUE rejects the unknown `config` key). Because the motivating
+  Android/KVM workload depends on it, this batch also ships a minimal, ownership-marked `config:`
+  provider-config passthrough: declared keys are diffed as `config[<key>]`, tracked in
+  `user.lxm.config.keys`, and lxm-managed/reserved keys (`user.lxm.*`, `volatile.*`, `image.*`,
+  limits/boot/cloud-init keys) are rejected exit 3. This also corrects the issue's environment
+  claim without broadening to arbitrary provider device types.
 * Device name prefix: `device-<name>` (reserved); manifest `name` is logical identity.
 * Device types in scope: `unix-char`, `unix-block`; anything else is a schema error.
 * Volume `scope:` is a single group name; multiple groups on the instance are allowed and any match
