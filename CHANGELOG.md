@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.13.0](https://github.com/aiyor/lxm/compare/v1.12.0...v1.13.0) (2026-12-20)
+
+
+### Features
+
+* warn when a mount path is shadowed by container-managed tmpfs ([#63](https://github.com/aiyor/lxm/issues/63)) ([#64](https://github.com/aiyor/lxm/issues/64)) ([e5d2a2e](https://github.com/aiyor/lxm/commit/e5d2a2e71a24ad7ecd779eee6b1c89ed235e1c6d))
+
 ## [1.12.0](https://github.com/aiyor/lxm/compare/v1.11.0...v1.12.0) (2026-12-19)
 
 
