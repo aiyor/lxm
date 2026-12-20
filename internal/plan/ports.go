@@ -265,6 +265,8 @@ func appendManifestWarnings(p *Plan, manifest *config.Config, live *InstanceSnap
 		p.Warnings = append(p.Warnings, fmt.Sprintf("instance %q specifies raw.qemu hypervisor arguments: %q", manifest.Name, manifest.VM.RawQEMU))
 	}
 
+	appendMountShadowWarnings(p, manifest)
+
 	for i := range manifest.Ports {
 		port := &manifest.Ports[i]
 		listen, err := ports.ParseEndpoint(port.Proto, port.Listen)

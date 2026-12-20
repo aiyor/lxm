@@ -698,7 +698,7 @@ func newDiffCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 					// the instance action is noop (issue #48 R1).
 					printRecipeSection(stdout, p.Steps)
 				}
-				printWarnings(stderr, mountWarnings, opts.quietWarnings)
+				printWarnings(stderr, p.Warnings, opts.quietWarnings)
 			}
 
 			return nil

@@ -427,6 +427,13 @@ Complete example: [`mounts-demo.yaml`](../examples/mounts-demo.yaml).
   placement use a member-absolute path (the unverified-mount warning calls this out).
 * **ID mapping (`shift`).** lxm defaults host mounts to `shift: true`. For containers, this activates dynamic Linux Kernel VFS idmapping. For virtual machines, sharing is handled via VirtioFS. To disable shifting on containers (e.g. for raw NFS/FUSE/socket mounts), explicitly set `shift: false`.
 * **Duplicate destinations.** Two mounts with the same container path are rejected after merge.
+* **Shadowed destinations (issue #63).** `plan`/`apply` warn when a mount `path` is equal to or under
+  a directory container init commonly mounts as tmpfs (`/run`, `/var/run`, `/run/lock`, `/dev`,
+  `/dev/shm`, `/dev/pts`, `/proc`, `/sys`, `/tmp`). The device is valid, but the later tmpfs mount
+  can shadow the path and make credentials silently unreachable. The warning is advisory (exit 0;
+  `--quiet-warnings` hides text only); prefer a path outside container-managed tmpfs, such as
+  `/opt/<service>/secrets` or `/etc/lxm/secrets`. `/tmp` is included as a documented heuristic;
+  `/dev`, `/proc` and `/sys` subpaths are already rejected by the v2 authoring gate.
 
 !!! warning
 
@@ -1428,6 +1435,7 @@ ssh_keys:
 | Volume `source` not absolute, invalid volume name, or duplicate volume name with a different definition across manifests | `exit 3` |
 | Volume reference unknown, `source`+`volume` both set, volume mount carrying mount policy, or volume scope not in the instance's `groups:` | `exit 3` |
 | Literal mount source equal to/under a registered scoped volume root whose scope the instance does not carry | `exit 3` |
+| Mount destination under a container-managed tmpfs prefix (`/run`, `/tmp`, …) | plan/apply advisory warning (exit 0; not an error) |
 | Same volume source registered with different scopes, or duplicate volume name with different definitions across loaded manifests | `exit 3` |
 | Duplicate disk name / `disk` named `root` / mount–disk path collision | `exit 3` |
 | Device name/type/path/source/uid/gid invalid, duplicate device name/path, device path colliding with a mount destination, devices on a VM, or unknown device field | `exit 3` |

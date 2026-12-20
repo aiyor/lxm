@@ -119,8 +119,9 @@ Usage:
   provider enforces it at create. Failed applies print the deferred warnings before the error, and a
   create/update/recreate failure on a step carrying host mounts adds the member-relative source
   paths and a hint to the error. A local missing source is exit `3`.
-* **Volumes, devices, and provider config (issues #60, #59).** Scope violations are config errors
-  (exit `3`) before any mutation. Device add/change/remove is an in-place update; a provider
+* **Volumes, devices, provider config, and shadowed mounts (issues #60, #59, #63).** Scope
+  violations are config errors (exit `3`) before any mutation; mounted paths under a
+  container-managed tmpfs prefix produce the advisory shadow warning described under `plan`. Device add/change/remove is an in-place update; a provider
   rejection of the host device is surfaced in the apply error/result. Explicit `config:` keys are
   reconciled in place through the `user.lxm.config.keys` marker (reserved keys exit `3`). Shared
   read-write sources print the same warning as `plan`.
@@ -219,6 +220,12 @@ selector matches nothing.
   remote endpoint, a target on another member, or a scheduler-placed instance it prints an
   **unverified mount** warning and leaves enforcement to the provider. A local missing source is
   exit `3`. See [Mounting host directories](../howto/mount-host-dirs.md).
+* **Shadowed mount destinations (issue #63).** A mount path equal to or under a container-managed
+  tmpfs prefix (`/run`, `/var/run`, `/run/lock`, `/dev`, `/dev/shm`, `/dev/pts`, `/proc`, `/sys`,
+  `/tmp`) produces an advisory plan warning: the device is valid, but the later tmpfs mount can
+  shadow it and silently lose e.g. `/run/secrets`. Exit code stays `0`; `--quiet-warnings` hides text
+  only. Prefer `/opt/...`, `/etc/lxm/...` or `/secrets`. See
+  [Manifest reference — Mounts](manifest.md#mounts).
 * **Volume scopes and shared-writable sources (issue #60).** `volumes:` references are resolved
   during load; using a volume whose `scope:` is not in the instance's `groups:` is exit `3`, as is a
   literal mount equal to/under another tenant's registered scoped root. Two or more selected
@@ -330,7 +337,8 @@ section as `plan` — even when the instance action is `noop`, because recipe dr
 invisible in the instance action. Mount sources are placement-aware as in `plan`/`apply`: diff
 validates them locally only when placement is provably this machine and prints the unverified-mount
 warning otherwise (issue #53). Volume scope violations are exit `3`; device changes appear as
-`devices[<name>]` diffs (issues #60, #59). Port diffs use `ports[<name>]` and
+`devices[<name>]` diffs (issues #60, #59); shadowed-mount warnings are printed in text mode and
+carried in JSON warnings (issue #63). Port diffs use `ports[<name>]` and
 `ports[<name>].listen|connect|proto|nat` field names; socket diffs use `sockets[<name>]` and
 `sockets[<name>].listen|connect|bind|uid|gid|mode`.
 
