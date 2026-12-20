@@ -337,8 +337,8 @@ section as `plan` — even when the instance action is `noop`, because recipe dr
 invisible in the instance action. Mount sources are placement-aware as in `plan`/`apply`: diff
 validates them locally only when placement is provably this machine and prints the unverified-mount
 warning otherwise (issue #53). Volume scope violations are exit `3`; device changes appear as
-`devices[<name>]` diffs (issues #60, #59); shadowed-mount warnings are printed in text mode and
-carried in JSON warnings (issue #63). Port diffs use `ports[<name>]` and
+`devices[<name>]` diffs (issues #60, #59); text mode prints the aggregate plan warnings that JSON
+already carries, including shadowed-mount warnings (issue #63), raw.qemu and port/socket advisories. Port diffs use `ports[<name>]` and
 `ports[<name>].listen|connect|proto|nat` field names; socket diffs use `sockets[<name>]` and
 `sockets[<name>].listen|connect|bind|uid|gid|mode`.
 

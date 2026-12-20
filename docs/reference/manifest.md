@@ -365,7 +365,7 @@ mounts:
 # or reference a fleet-scoped volume (issue #60):
 mounts:
   - volume: acme-secrets      # registry entry; policy comes from volumes:
-    path: /run/secrets        # absolute container path (required)
+    path: /etc/lxm/secrets        # absolute container path (required)
 ```
 
 ### Authoring styles
@@ -427,13 +427,15 @@ Complete example: [`mounts-demo.yaml`](../examples/mounts-demo.yaml).
   placement use a member-absolute path (the unverified-mount warning calls this out).
 * **ID mapping (`shift`).** lxm defaults host mounts to `shift: true`. For containers, this activates dynamic Linux Kernel VFS idmapping. For virtual machines, sharing is handled via VirtioFS. To disable shifting on containers (e.g. for raw NFS/FUSE/socket mounts), explicitly set `shift: false`.
 * **Duplicate destinations.** Two mounts with the same container path are rejected after merge.
-* **Shadowed destinations (issue #63).** `plan`/`apply` warn when a mount `path` is equal to or under
-  a directory container init commonly mounts as tmpfs (`/run`, `/var/run`, `/run/lock`, `/dev`,
-  `/dev/shm`, `/dev/pts`, `/proc`, `/sys`, `/tmp`). The device is valid, but the later tmpfs mount
+* **Shadowed destinations (issue #63).** `plan`/`apply` (and text/JSON `diff`) warn for **containers**
+  when a mount `path` is equal to or under a directory container init commonly mounts as tmpfs
+  (`/run`, `/var/run`, `/run/lock`, `/var/lock`, `/dev`, `/dev/shm`, `/dev/pts`, `/proc`, `/sys`,
+  `/tmp`). VM shares are mounted by the guest agent after boot and are not warned. The device is valid, but the later tmpfs mount
   can shadow the path and make credentials silently unreachable. The warning is advisory (exit 0;
   `--quiet-warnings` hides text only); prefer a path outside container-managed tmpfs, such as
   `/opt/<service>/secrets` or `/etc/lxm/secrets`. `/tmp` is included as a documented heuristic;
-  `/dev`, `/proc` and `/sys` subpaths are already rejected by the v2 authoring gate.
+  `/dev`, `/proc` and `/sys` subpaths are already rejected by the v2 authoring gate; there is no
+  per-project error escalation switch.
 
 !!! warning
 
@@ -462,7 +464,7 @@ volumes:
 # acme-mobile.yaml
 groups: [acme]
 mounts:
-  - {volume: acme-secrets, path: /run/secrets}
+  - {volume: acme-secrets, path: /etc/lxm/secrets}
   - {volume: acme-work,    path: /work}
 ```
 

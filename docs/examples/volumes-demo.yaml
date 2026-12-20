@@ -6,7 +6,7 @@ include:
   - _volumes-base.yaml
 mounts:
   - volume: demo-secrets
-    path: /run/secrets
+    path: /etc/lxm/secrets
   - volume: demo-work
     path: /work
 sudo: false

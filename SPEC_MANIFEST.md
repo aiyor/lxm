@@ -922,7 +922,7 @@ volumes:
 
 ```yaml
 mounts:
-  - {volume: acme-secrets, path: /run/secrets}
+  - {volume: acme-secrets, path: /etc/lxm/secrets}
   - {volume: acme-work,    path: /work}
 ```
 
@@ -1099,8 +1099,10 @@ mounts:
 
 ### 4.3 Shadowed Mount Destinations (container-managed tmpfs, issue #63)
 
-A bind mount installed before the container init runs can be silently covered by a tmpfs that init
-later mounts over its parent directory. The device remains configured, the container starts, and
+A bind mount installed before a **container's** init runs can be silently covered by a tmpfs that
+init later mounts over its parent directory. This warning is container-only: VM host paths are
+virtiofs-mounted by the guest `lxd-agent` after boot, so the pre-init shadowing mechanism does not
+apply. The device remains configured, the container starts, and
 `/proc/mounts` still lists the bind mount — but the path is unreachable inside the container. This is
 especially dangerous for credential mounts (`/run/secrets` is a conventional path; systemd mounts a
 fresh tmpfs on `/run`).
@@ -1109,15 +1111,15 @@ fresh tmpfs on `/run`).
 to or under a well-known container-managed tmpfs prefix:
 
 ```
-/run/lock, /var/run, /dev/shm, /dev/pts, /run, /dev, /proc, /sys, /tmp
+/run/lock, /var/run, /var/lock, /dev/shm, /dev/pts, /run, /dev, /proc, /sys, /tmp
 ```
 
 Example:
 
 ```text
-warning: mount path "/run/secrets" of instance "dev-tze-aiyor" (mount 0) is under "/run", which the
-         container's init commonly mounts as tmpfs; the mount may be shadowed and unreachable; use a
-         path outside container-managed tmpfs (for example /opt/secrets or /etc/lxm/secrets)
+Warning: mount path "/run/secrets" of instance "dev-tze-aiyor" (mount 0) is at or under "/run",
+         which the container's init commonly mounts as tmpfs; the mount may be shadowed and unreachable;
+         use a path outside container-managed tmpfs (for example /opt/secrets or /etc/lxm/secrets)
 ```
 
 * **Heuristic, warning only.** `/tmp` (and several other prefixes) can be legitimate in some images;
@@ -1125,7 +1127,10 @@ warning: mount path "/run/secrets" of instance "dev-tze-aiyor" (mount 0) is unde
   JSON `warnings` array keeps it.
 * **Matching.** Exact prefix and descendants match after `path.Clean`; sibling names such as
   `/runny` do not. The most specific prefix is named (`/run/lock` over `/run`).
-* **Scope.** `status: absent` instances do not warn (the mount is not used). `/dev`, `/proc`, `/sys`
+* **Advisory only; no escalation switch.** There is no per-project error mode in this increment; use
+  `--quiet-warnings` only to hide the text, not to make the plan strict.
+* **Scope.** Containers only (not VMs, whose shares are mounted after boot); `status: absent`
+  instances do not warn (the mount is not used). `/dev`, `/proc`, `/sys`
   subpaths are already rejected by the v2 authoring schema (`#CleanMountPath`); the warning covers
   legacy/defense-in-depth paths that reach plan. `devices:` intentionally target `/dev/*` and are
   not subject to this warning.

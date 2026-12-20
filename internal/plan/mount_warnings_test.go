@@ -31,6 +31,7 @@ func TestMountShadowWarnings(t *testing.T) {
 		{"/run/secrets", "/run"},
 		{"/run", "/run"},
 		{"/run/lock/foo", "/run/lock"},
+		{"/var/lock/foo", "/var/lock"},
 		{"/run/../run/keys", "/run"},
 		{"/var/run/secrets", "/var/run"},
 		{"/tmp/work", "/tmp"},
@@ -56,8 +57,8 @@ func TestMountShadowWarnings(t *testing.T) {
 			t.Errorf("%s: missing shadow warning", tc.path)
 			continue
 		}
-		if !strings.Contains(p.Warnings[0], tc.prefix) || !strings.Contains(p.Warnings[0], tc.path) {
-			t.Errorf("%s: warning %q missing prefix %q/path", tc.path, p.Warnings[0], tc.prefix)
+		if !strings.Contains(p.Warnings[0], "at or under \""+tc.prefix+"\"") || !strings.Contains(p.Warnings[0], tc.path) {
+			t.Errorf("%s: warning %q missing exact prefix %q/path", tc.path, p.Warnings[0], tc.prefix)
 		}
 	}
 }
@@ -81,7 +82,9 @@ func TestMountShadowWarnings_AbsentAndOrder(t *testing.T) {
 	}
 }
 
-func TestMountShadowWarnings_VM(t *testing.T) {
+func TestMountShadowWarnings_VMNotWarned(t *testing.T) {
+	// VM host paths are virtiofs-mounted by the guest lxd-agent after boot, so
+	// the pre-init tmpfs shadowing mechanism does not apply.
 	conf := &config.Config{
 		Name:   "vm-box",
 		Type:   "virtual-machine",
@@ -93,7 +96,9 @@ func TestMountShadowWarnings_VM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Compute: %v", err)
 	}
-	if len(p.Warnings) == 0 {
-		t.Fatal("VM mount under /run should warn too")
+	for _, warning := range p.Warnings {
+		if strings.Contains(warning, "shadowed") {
+			t.Fatalf("VM mount must not produce the container shadow warning: %v", p.Warnings)
+		}
 	}
 }

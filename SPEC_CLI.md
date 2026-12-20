@@ -411,7 +411,9 @@ lxm diff <config-file> <instance> [flags]
   view (`unix-char kvm path=/dev/kvm source=/dev/kvm uid=0 required=false`), never Go pointer
   addresses; JSON diff values use lowercase device fields. Explicit config diffs render
   `config[<key>]` (and the internal ownership claim as `config[<key>].owned`). Shadowed-mount
-warnings (issue #63) are printed in text `diff` as well as carried in the JSON `warnings` array.
+warnings (issue #63) are printed in text `diff` as well as carried in the JSON `warnings` array;
+text diff prints the same aggregate plan warnings JSON already carries (raw.qemu, ports/sockets,
+shadowed mounts).
 * **Published ports**: port diffs use the same `ports[...]` field names; add/remove values render
   as `tcp 127.0.0.1:8080 -> 127.0.0.1:80 (nat)`.
 * **Unix sockets**: diffs use `sockets[...]` field names; add/remove values render via

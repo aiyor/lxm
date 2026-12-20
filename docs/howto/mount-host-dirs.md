@@ -158,11 +158,12 @@ $ lxc config show mount-demo
 
 ## Avoiding container-managed tmpfs paths (issue #63)
 
-A mount destination under `/run`, `/var/run`, `/run/lock`, `/dev`, `/dev/shm`, `/dev/pts`, `/proc`,
-`/sys`, or `/tmp` may be shadowed when the container init mounts a fresh tmpfs over the parent
-directory: the device is valid, the container runs, but the path (and anything mounted there, such as
-`/run/secrets`) is unreachable. lxm warns at `plan`/`apply`/`diff` time; it does not fail the apply
-because those prefixes can be legitimate (especially `/tmp`).
+A mount destination under `/run`, `/var/run`, `/run/lock`, `/var/lock`, `/dev`, `/dev/shm`,
+`/dev/pts`, `/proc`, `/sys`, or `/tmp` may be shadowed when a container init mounts a fresh tmpfs
+over the parent directory: the device is valid, the container runs, but the path (and anything mounted there, such as
+a credential file) is unreachable. lxm warns for containers at `plan`/`apply`/`diff` time; it does
+not fail the apply because those prefixes can be legitimate (especially `/tmp`). VM shares are
+mounted by the guest agent after boot and are not subject to this warning.
 
 Prefer paths the init does not own, for example `/opt/<service>/secrets`,
 `/etc/lxm/secrets`, or `/secrets`. If you intentionally need one of the warned prefixes, verify the
@@ -187,7 +188,7 @@ volumes:
 # acme-mobile.yaml
 groups: [acme]
 mounts:
-  - {volume: acme-secrets, path: /run/secrets}
+  - {volume: acme-secrets, path: /etc/lxm/secrets}
 ```
 
 Two selected instances mounting the same source read-write produce an advisory plan/apply warning

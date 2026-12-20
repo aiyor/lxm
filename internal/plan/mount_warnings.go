@@ -16,6 +16,7 @@ import (
 var mountShadowPrefixes = []string{
 	"/run/lock",
 	"/var/run",
+	"/var/lock",
 	"/dev/shm",
 	"/dev/pts",
 	"/run",
@@ -27,7 +28,8 @@ var mountShadowPrefixes = []string{
 
 // mountShadowPrefix returns the most specific known tmpfs prefix containing
 // cleanPath, or "" when the path is not under one.
-func mountShadowPrefix(cleanPath string) string {
+func mountShadowPrefix(mountPath string) string {
+	cleanPath := path.Clean(mountPath)
 	for _, prefix := range mountShadowPrefixes {
 		if cleanPath == prefix || strings.HasPrefix(cleanPath, prefix+"/") {
 			return prefix
@@ -42,7 +44,7 @@ func mountShadowPrefix(cleanPath string) string {
 // legitimate in some images, but the failure mode (apply success + silently
 // unreachable credential path) is severe enough that silence is wrong.
 func appendMountShadowWarnings(p *Plan, manifest *config.Config) {
-	if p == nil || manifest == nil || manifest.Status == "absent" {
+	if p == nil || manifest == nil || manifest.Status == "absent" || manifest.Type == "virtual-machine" {
 		return
 	}
 	for i := range manifest.Mounts {
@@ -56,7 +58,7 @@ func appendMountShadowWarnings(p *Plan, manifest *config.Config) {
 			continue
 		}
 		p.Warnings = append(p.Warnings, fmt.Sprintf(
-			"mount path %q of instance %q (mount %d) is under %q, which the container's init commonly mounts as tmpfs; the mount may be shadowed and unreachable; use a path outside container-managed tmpfs (for example /opt/secrets or /etc/lxm/secrets)",
+			"mount path %q of instance %q (mount %d) is at or under %q, which the container's init commonly mounts as tmpfs; the mount may be shadowed and unreachable; use a path outside container-managed tmpfs (for example /opt/secrets or /etc/lxm/secrets)",
 			mountPath, manifest.Name, i, prefix))
 	}
 }

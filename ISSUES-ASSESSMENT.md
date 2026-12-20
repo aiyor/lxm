@@ -1241,7 +1241,7 @@ where asked; this is a footgun lxm can flag, not a provider bug.
 
 | Option | Assessment |
 | :-- | :-- |
-| A. Static plan-time warning over a small, documented set of well-known tmpfs prefixes (`/run`, `/var/run`, `/run/lock`, `/dev`, `/dev/shm`, `/dev/pts`, `/proc`, `/sys`, `/tmp`), matching exact/descendant paths | **Recommended.** Catches the reported case before apply, zero provider calls, deterministic, cheap, and consistent with other advisory plan warnings (ports/sockets/profile-shadow). |
+| A. Static plan-time warning over a small, documented set of well-known tmpfs prefixes (`/run`, `/var/run`, `/var/lock`, `/run/lock`, `/dev`, `/dev/shm`, `/dev/pts`, `/proc`, `/sys`, `/tmp`), matching exact/descendant paths | **Recommended.** Catches the reported case before apply, zero provider calls, deterministic, cheap, and consistent with other advisory plan warnings (ports/sockets/profile-shadow). |
 | B. Runtime post-start inspection of `/proc/mounts` on the member | Detects the actual image's mounts (more accurate than a heuristic) but requires exec after start, member/transport-specific code, cannot prevent the first failed apply, and still has to correlate shadowed paths. Out of scope; useful future `verify` enhancement. |
 | C. Error on the prefixes | Too strict: `/tmp` mounts often work and are a legitimate choice; `/opt`-style recommendations are not universal. Would break existing valid manifests. Warning is the reported ask. |
 | D. Image metadata/allowlist | Images are opaque refs; no reliable manifest signal for init tmpfs policy. | 
@@ -1290,5 +1290,7 @@ Acceptance:
 * `/dev`, `/proc`, `/sys`: v2 authoring already rejects mount destinations there; include for legacy
   paths that reach plan, not as a new v2 allowance.
 * Scope: mounts only, not device nodes (`devices:` passthrough intentionally targets `/dev/*`).
-* Instance types: warn for containers and VMs alike (a guest init can mount tmpfs too); the message
-  says "container's init" based on the report, docs note guest/init generally.
+* Instance types: **containers only**. VM host paths are virtiofs-mounted by the guest `lxd-agent`
+  after boot (VM-SPEC §111 / STORAGE-SPEC), so the pre-init shadowing mechanism does not apply; the
+  review caught this and the implementation/tests/docs now type-gate VMs out.
+* Escalation: advisory only; no per-project error switch in this increment. Documented explicitly.
