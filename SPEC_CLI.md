@@ -201,6 +201,14 @@ and type on the member. Explicit provider `config:` keys (the `security.nesting`
 `config[<key>]` diffs and are reconciled in place through the `user.lxm.config.keys` ownership
 marker; lxm-managed/reserved keys are rejected with exit 3.
 
+**Shadowed mount destinations (issue #63, containers only).** When a mount `path` is equal to or
+under a directory the container init commonly mounts as tmpfs (`/run`, `/var/run`, `/run/lock`, `/var/lock`, `/dev`, `/dev/shm`,
+`/dev/pts`, `/proc`, `/sys`, `/tmp`), `plan`/`apply` emit an advisory warning: the device is valid but
+the later tmpfs may shadow it, making the path (and credentials) unreachable while every diagnostic
+still looks healthy. Warning only, exit 0; `--quiet-warnings` hides text but keeps JSON warnings.
+`status: absent` does not warn; `devices:` are unaffected, and VM shares (mounted by the guest agent
+after boot) are not flagged.
+
 **Text section order.** The plan body is deterministic: headline, `Recipes:`, `Network:`, inline raw
 OVS steps, inline `Host routes:`, then the aggregate `Warning:` block (stderr) and `Checks:`. Each
 section is omitted when its plane is empty. Inline step warnings are printed under their owning
@@ -403,7 +411,10 @@ lxm diff <config-file> <instance> [flags]
   invisible in `Step.Action` (issue #48). Device diffs render `devices[<name>]` with the provider
   view (`unix-char kvm path=/dev/kvm source=/dev/kvm uid=0 required=false`), never Go pointer
   addresses; JSON diff values use lowercase device fields. Explicit config diffs render
-  `config[<key>]` (and the internal ownership claim as `config[<key>].owned`).
+  `config[<key>]` (and the internal ownership claim as `config[<key>].owned`). Shadowed-mount
+warnings (issue #63) are printed in text `diff` as well as carried in the JSON `warnings` array;
+text diff prints the same aggregate plan warnings JSON already carries (raw.qemu, ports/sockets,
+shadowed mounts).
 * **Published ports**: port diffs use the same `ports[...]` field names; add/remove values render
   as `tcp 127.0.0.1:8080 -> 127.0.0.1:80 (nat)`.
 * **Unix sockets**: diffs use `sockets[...]` field names; add/remove values render via

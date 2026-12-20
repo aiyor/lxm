@@ -686,6 +686,22 @@ that runs the instance), confirm the daemon can see it, then re-run `apply`. `de
 keys are `device-<name>`; keys outside that prefix are preserved as foreign. See
 [Manifest reference — Device passthrough](reference/manifest.md#device-passthrough-devices).
 
+### Mount is configured but the path is missing inside the container — issue #63
+
+**Symptoms.** `lxm apply` succeeds, `incus config show` shows the disk device with the right source,
+the container runs, `/proc/mounts` lists the bind mount — but `ls <path>` says "No such file or
+directory", or a credential file is missing.
+
+**Cause.** The bind mount was installed before the container init mounted a fresh `tmpfs` over a
+parent directory (`/run`, `/tmp`, …), shadowing everything beneath it. `plan`/`apply` (and
+`diff`) warn when the destination is equal to or under a known container-managed tmpfs prefix.
+
+**Fix.** Move the mount destination outside container-managed tmpfs (for example
+`/opt/<service>/secrets`, `/etc/lxm/secrets`, or `/secrets`) and adjust cloud-init/recipes that
+prepare the parent. The warning is advisory and does not change the exit code; `--quiet-warnings`
+hides it in text mode. `devices:` paths under `/dev` are intentional and unaffected. See
+[Manifest reference — Mounts](reference/manifest.md#mounts) and `SPEC_MANIFEST.md` §4.3.
+
 ### `config:` key is reserved or ignored — issue #59 enabler
 
 **Symptoms.** Config validation exits `3` with

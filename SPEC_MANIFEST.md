@@ -922,7 +922,7 @@ volumes:
 
 ```yaml
 mounts:
-  - {volume: acme-secrets, path: /run/secrets}
+  - {volume: acme-secrets, path: /etc/lxm/secrets}
   - {volume: acme-work,    path: /work}
 ```
 
@@ -1096,6 +1096,46 @@ mounts:
   during load (authoring behavior, unchanged). When the placement is remote/unknown this expansion
   is reported in the unverified-mount warning; use a member-absolute path for remote deployments.
 * **ID Mapping (`shift`)**: Host mounts default to `shift: true` (activating dynamic Linux Kernel VFS idmapped mounts for containers and VirtioFS for VMs). Can be explicitly opted out (`shift: false`) for raw NFS/FUSE/socket passthrough on containers.
+
+### 4.3 Shadowed Mount Destinations (container-managed tmpfs, issue #63)
+
+A bind mount installed before a **container's** init runs can be silently covered by a tmpfs that
+init later mounts over its parent directory. This warning is container-only: VM host paths are
+virtiofs-mounted by the guest `lxd-agent` after boot, so the pre-init shadowing mechanism does not
+apply. The device remains configured, the container starts, and
+`/proc/mounts` still lists the bind mount — but the path is unreachable inside the container. This is
+especially dangerous for credential mounts (`/run/secrets` is a conventional path; systemd mounts a
+fresh tmpfs on `/run`).
+
+`plan`/`apply` (and text/JSON `diff`) emit an **advisory plan warning** when a mount `path` is equal
+to or under a well-known container-managed tmpfs prefix:
+
+```
+/run/lock, /var/run, /var/lock, /dev/shm, /dev/pts, /run, /dev, /proc, /sys, /tmp
+```
+
+Example:
+
+```text
+Warning: mount path "/run/secrets" of instance "dev-tze-aiyor" (mount 0) is at or under "/run",
+         which the container's init commonly mounts as tmpfs; the mount may be shadowed and unreachable;
+         use a path outside container-managed tmpfs (for example /opt/secrets or /etc/lxm/secrets)
+```
+
+* **Heuristic, warning only.** `/tmp` (and several other prefixes) can be legitimate in some images;
+  the warning never changes the exit code. `--quiet-warnings` suppresses it in text mode while the
+  JSON `warnings` array keeps it.
+* **Matching.** Exact prefix and descendants match after `path.Clean`; sibling names such as
+  `/runny` do not. The most specific prefix is named (`/run/lock` over `/run`).
+* **Advisory only; no escalation switch.** There is no per-project error mode in this increment; use
+  `--quiet-warnings` only to hide the text, not to make the plan strict.
+* **Scope.** Containers only (not VMs, whose shares are mounted after boot); `status: absent`
+  instances do not warn (the mount is not used). `/dev`, `/proc`, `/sys`
+  subpaths are already rejected by the v2 authoring schema (`#CleanMountPath`); the warning covers
+  legacy/defense-in-depth paths that reach plan. `devices:` intentionally target `/dev/*` and are
+  not subject to this warning.
+* **Recommendation.** Use a path the init does not own, e.g. `/opt/<service>/secrets`,
+  `/etc/lxm/secrets`, or `/secrets`; adjust any cloud-init/recipe that prepares the parent directory.
 
 ---
 

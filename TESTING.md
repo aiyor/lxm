@@ -50,6 +50,7 @@ All core LXM features must be validated across the supported hypervisors and con
 | **VM (UEFI NoSecureboot)** | Supported (`boot.mode`) | Supported (`security.secureboot=false`) | Supported | VM boot + agent handshake |
 | **VM (Legacy BIOS / CSM)** | Supported (`boot.mode=bios`) | Supported (`security.csm=true`) | Supported | VM boot + agent handshake |
 | **Host Directory Mounts** | Supported (`mounts`) | Supported (`mounts`) | Supported | In-guest file I/O & dynamic update |
+| **Shadowed mount destinations (issue #63)** | Implemented (static gate) | Implemented (static gate) | N/A | `internal/plan` + `cmd/lxm` tests: prefix matrix, absent/safe paths, plan/apply/diff text+JSON warnings; live image-dependent E2E is heuristic |
 | **Tenant-Scoped Mount Volumes (`volumes:`)** | Implemented (static gate) | Implemented (static gate) | N/A | `internal/config`/`internal/plan`/`cmd/lxm` tests: resolution, scope errors, literal-root guard, shared-writable warning; live multi-tenant E2E pending |
 | **Device Passthrough (`devices:`)** | Implemented (static gate) | Implemented (static gate) | N/A | `internal/config`/`internal/plan`/`cmd/lxm` tests: create/update/remove/in-place/idempotence; live `/dev/kvm` gate pending |
 | **Provider Config Passthrough (`config:`)** | Implemented (static gate) | Implemented (static gate) | N/A | reserved-key validation, marker-managed diff/removal, idempotence; live `security.nesting` gate pending |

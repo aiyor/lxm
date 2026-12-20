@@ -1221,3 +1221,97 @@ Acceptance criteria:
   environment; unit/fake plan/apply plus the reviewer's live LXD container run cover the
   create/update/remove semantics. `lxm compile` preserves volume references/includes; the
   loader resolves them on the next load.
+
+---
+
+## R. Issue #63 — shadowed mount destinations under container-managed tmpfs (2026-12-20)
+
+**Report.** A mount at a natural credential path such as `/run/secrets` is configured correctly by lxm
+(`incus config show` shows the device, the source exists, readonly/shift intact), `apply` exits 0, the
+container starts — but the container init later mounts a fresh `tmpfs` on `/run`, shadowing the bind
+mount. `/proc/mounts` still lists the bind mount, so every diagnostic surface looks healthy while the
+path is gone. The reporter saw silent credential loss with `/run/secrets`; switching to `/opt/secrets`
+fixed it.
+
+**Root cause.** lxm sees the container path at plan time but treats it only as a path; it has no
+model of directories container images/init commonly mount as tmpfs. Incus placed the device exactly
+where asked; this is a footgun lxm can flag, not a provider bug.
+
+### R.1 Options
+
+| Option | Assessment |
+| :-- | :-- |
+| A. Static plan-time warning over a small, documented set of well-known tmpfs prefixes (`/run`, `/var/run`, `/var/lock`, `/run/lock`, `/dev`, `/dev/shm`, `/dev/pts`, `/proc`, `/sys`, `/tmp`), matching exact/descendant paths | **Recommended.** Catches the reported case before apply, zero provider calls, deterministic, cheap, and consistent with other advisory plan warnings (ports/sockets/profile-shadow). |
+| B. Runtime post-start inspection of `/proc/mounts` on the member | Detects the actual image's mounts (more accurate than a heuristic) but requires exec after start, member/transport-specific code, cannot prevent the first failed apply, and still has to correlate shadowed paths. Out of scope; useful future `verify` enhancement. |
+| C. Error on the prefixes | Too strict: `/tmp` mounts often work and are a legitimate choice; `/opt`-style recommendations are not universal. Would break existing valid manifests. Warning is the reported ask. |
+| D. Image metadata/allowlist | Images are opaque refs; no reliable manifest signal for init tmpfs policy. | 
+
+**Shipped design (A), containers only.** A per-mount warning when a container `path` is equal to or
+under a well-known init-managed tmpfs prefix; VM shares are mounted by the guest `lxd-agent` after
+boot and are excluded. One warning per mount, most-specific prefix wins, deterministic order.
+`/tmp` is included deliberately as a heuristic (it usually works today, which is exactly why the
+lesson is easy to miss); docs spell out the false-positive possibility. `/dev`, `/proc`, `/sys`
+subpaths are already rejected by the v2 CUE mount-path gate; the warning code still covers them for
+legacy/defense-in-depth paths that reach the plan (e.g. v1 manifests). `status: absent` instances are
+skipped (deletion does not use the mount). The warning appears in `plan`/`apply` (text and JSON) and
+in JSON `diff`; it is advisory only, never changes the exit code, and can be suppressed with
+`--quiet-warnings` like other plan warnings.
+
+Message shape:
+
+```
+mount path "/run/secrets" of instance "dev-tze-aiyor" is under "/run", which the container's init
+commonly mounts as tmpfs; the mount may be shadowed and unreachable — use a path outside
+container-managed tmpfs (for example /opt/secrets or /etc/lxm/secrets)
+```
+
+### R.2 File map and acceptance criteria
+
+| Area | Change |
+| :-- | :-- |
+| Plan | New `internal/plan/mount_warnings.go` (prefix table, path containment, warning renderer); call from `appendManifestWarnings`; text-diff warning output made consistent. |
+| Tests | Unit matrix: `/run/secrets`, exact `/run`, `/var/run`, `/run/lock`, `/tmp/x`, `/dev/shm` (legacy path), `/proc`, non-prefix `/runny`, `/srv`, empty/cleaned paths, status absent, volume-resolved mount, multiple mounts/deterministic; CLI plan text/JSON + apply/diff warning propagation; docs gates. |
+| Docs | `SPEC_MANIFEST` §4 mount security rules, `docs/reference/manifest.md`, `SPEC_CLI`/`docs/reference/cli.md` plan warning list, mount how-to, troubleshooting, `TESTING.md` matrix; assessment record. |
+
+Acceptance:
+1. A manifest with `mounts: [{path: /run/secrets, ...}]` produces the warning at `plan` (text + JSON)
+   and in `apply` warnings; exit code stays 0; `/srv/secrets` does not warn.
+2. `/tmp/x` warns (documented heuristic); exact prefix and descendants warn; sibling prefixes such
+   as `/runny` do not.
+3. `status: absent` does not warn; warning order is deterministic across mounts.
+4. Docs explain the failure mode, the heuristic/list, recommended replacement paths, and the
+   `--quiet-warnings`/no-escalation limitation.
+5. All local gates pass (gofmt/vet/lint/tests/race/docs), independent reviewers reach consensus.
+
+### R.3 Open questions resolved
+
+* Warning vs error: **warning**, per report; no project-level escalation switch in this increment
+  (a fleet-level `mount_shadow: error` could be a follow-up).
+* `/tmp`: included, explicitly marked heuristic.
+* `/dev`, `/proc`, `/sys`: v2 authoring already rejects mount destinations there; include for legacy
+  paths that reach plan, not as a new v2 allowance.
+* Scope: mounts only, not device nodes (`devices:` passthrough intentionally targets `/dev/*`).
+* Instance types: **containers only**. VM host paths are virtiofs-mounted by the guest `lxd-agent`
+  after boot (VM-SPEC §111 / STORAGE-SPEC), so the pre-init shadowing mechanism does not apply; the
+  review caught this and the implementation/tests/docs now type-gate VMs out.
+* Escalation: advisory only; no per-project error switch in this increment. Documented explicitly.
+
+### R.4 Implementation and review record
+
+* Code: `internal/plan/mount_warnings.go` (container-only prefix table including `/var/lock`,
+  exact/descendant matching after `path.Clean`, most-specific prefix, advisory message), wired via
+  `appendManifestWarnings` so all plan/apply paths carry it; text `diff` prints the aggregate plan
+  warnings JSON already carried.
+* Tests: unit prefix matrix/ordering/cleaned paths/VM/absent/internal most-specific+absent guard;
+  CLI plan text+JSON, apply text+JSON, diff text+JSON, exactly-one-warning multiplicity, quiet text
+  vs JSON, safe path, absent, volume-resolved mount, devices unaffected.
+* Docs: SPEC_MANIFEST §4.3, SPEC_CLI, reference manifest/CLI, mount how-to, troubleshooting,
+  README, TESTING; canonical examples use `/etc/lxm/secrets` rather than the warned path.
+* Review loop: two independent adversarial reviewers, two rounds. Round-1 findings (VM false
+  positive, canonical examples teaching the warned path, vacuous prefix test, absent-guard
+  coverage, multiplicity/quiet tests, diff aggregate-warning docs, assessment overclaims) were
+  fixed in `d457696`; both reviewers then returned **SHIP with no remaining P0/P1**. Independent
+  live LXD reproduction: one warning, exit 0, no container mutation; VM and non-prefix controls
+  silent.
+* Remaining limitations: heuristic list/false-positive possibility (`/tmp`, odd init systems), no
+  per-project escalation switch, and no live VM/host-image matrix.
