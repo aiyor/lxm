@@ -102,3 +102,21 @@ func TestMountShadowWarnings_VMNotWarned(t *testing.T) {
 		}
 	}
 }
+
+func TestMountShadowWarnings_DevicesUnaffected(t *testing.T) {
+	conf := &config.Config{
+		Name:    "dev-box",
+		Image:   "ubuntu:24.04",
+		Status:  "present",
+		Devices: []config.DeviceConfig{{Name: "kvm", Type: "unix-char", Path: "/dev/kvm"}},
+	}
+	p, err := plan.NewReconciler().Compute(conf, nil, nil, nil, config.BuiltinImageRemotes(), false)
+	if err != nil {
+		t.Fatalf("Compute: %v", err)
+	}
+	for _, warning := range p.Warnings {
+		if strings.Contains(warning, "shadowed") {
+			t.Fatalf("device passthrough must not trigger mount-shadow warning: %v", p.Warnings)
+		}
+	}
+}

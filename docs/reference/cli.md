@@ -220,11 +220,11 @@ selector matches nothing.
   remote endpoint, a target on another member, or a scheduler-placed instance it prints an
   **unverified mount** warning and leaves enforcement to the provider. A local missing source is
   exit `3`. See [Mounting host directories](../howto/mount-host-dirs.md).
-* **Shadowed mount destinations (issue #63).** A mount path equal to or under a container-managed
-  tmpfs prefix (`/run`, `/var/run`, `/run/lock`, `/dev`, `/dev/shm`, `/dev/pts`, `/proc`, `/sys`,
+* **Shadowed mount destinations (issue #63, containers only).** A mount path equal to or under a
+  container-managed tmpfs prefix (`/run`, `/var/run`, `/run/lock`, `/var/lock`, `/dev`, `/dev/shm`, `/dev/pts`, `/proc`, `/sys`,
   `/tmp`) produces an advisory plan warning: the device is valid, but the later tmpfs mount can
-  shadow it and silently lose e.g. `/run/secrets`. Exit code stays `0`; `--quiet-warnings` hides text
-  only. Prefer `/opt/...`, `/etc/lxm/...` or `/secrets`. See
+  shadow it and silently lose e.g. `/run/secrets`. VM shares are mounted by the guest agent after
+  boot and are not flagged. Exit code stays `0`; `--quiet-warnings` hides text only. Prefer `/opt/...`, `/etc/lxm/...` or `/secrets`. See
   [Manifest reference — Mounts](manifest.md#mounts).
 * **Volume scopes and shared-writable sources (issue #60).** `volumes:` references are resolved
   during load; using a volume whose `scope:` is not in the instance's `groups:` is exit `3`, as is a

@@ -174,3 +174,14 @@ mounts:
 		t.Errorf("volume-resolved mount warning = %v", env.Warnings)
 	}
 }
+
+func TestIssue63_ApplyJSONWarningOnce(t *testing.T) {
+	dir := shadowManifest(t, false)
+	env, code, _, stderr := runJSON(t, remoteFake(), "apply", dir, "--format", "json")
+	if code != 0 {
+		t.Fatalf("apply JSON returned %d: %s", code, stderr)
+	}
+	if warnCount(env.Warnings, "shadowed and unreachable") != 1 {
+		t.Errorf("apply JSON warnings = %v", env.Warnings)
+	}
+}

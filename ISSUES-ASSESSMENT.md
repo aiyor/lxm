@@ -1246,8 +1246,9 @@ where asked; this is a footgun lxm can flag, not a provider bug.
 | C. Error on the prefixes | Too strict: `/tmp` mounts often work and are a legitimate choice; `/opt`-style recommendations are not universal. Would break existing valid manifests. Warning is the reported ask. |
 | D. Image metadata/allowlist | Images are opaque refs; no reliable manifest signal for init tmpfs policy. | 
 
-**Shipped design (A).** A per-mount plan warning when `path` is equal to or under a well-known
-container-managed tmpfs prefix. One warning per mount, most-specific prefix wins, deterministic order.
+**Shipped design (A), containers only.** A per-mount warning when a container `path` is equal to or
+under a well-known init-managed tmpfs prefix; VM shares are mounted by the guest `lxd-agent` after
+boot and are excluded. One warning per mount, most-specific prefix wins, deterministic order.
 `/tmp` is included deliberately as a heuristic (it usually works today, which is exactly why the
 lesson is easy to miss); docs spell out the false-positive possibility. `/dev`, `/proc`, `/sys`
 subpaths are already rejected by the v2 CUE mount-path gate; the warning code still covers them for
@@ -1294,3 +1295,23 @@ Acceptance:
   after boot (VM-SPEC §111 / STORAGE-SPEC), so the pre-init shadowing mechanism does not apply; the
   review caught this and the implementation/tests/docs now type-gate VMs out.
 * Escalation: advisory only; no per-project error switch in this increment. Documented explicitly.
+
+### R.4 Implementation and review record
+
+* Code: `internal/plan/mount_warnings.go` (container-only prefix table including `/var/lock`,
+  exact/descendant matching after `path.Clean`, most-specific prefix, advisory message), wired via
+  `appendManifestWarnings` so all plan/apply paths carry it; text `diff` prints the aggregate plan
+  warnings JSON already carried.
+* Tests: unit prefix matrix/ordering/cleaned paths/VM/absent/internal most-specific+absent guard;
+  CLI plan text+JSON, apply text+JSON, diff text+JSON, exactly-one-warning multiplicity, quiet text
+  vs JSON, safe path, absent, volume-resolved mount, devices unaffected.
+* Docs: SPEC_MANIFEST §4.3, SPEC_CLI, reference manifest/CLI, mount how-to, troubleshooting,
+  README, TESTING; canonical examples use `/etc/lxm/secrets` rather than the warned path.
+* Review loop: two independent adversarial reviewers, two rounds. Round-1 findings (VM false
+  positive, canonical examples teaching the warned path, vacuous prefix test, absent-guard
+  coverage, multiplicity/quiet tests, diff aggregate-warning docs, assessment overclaims) were
+  fixed in `d457696`; both reviewers then returned **SHIP with no remaining P0/P1**. Independent
+  live LXD reproduction: one warning, exit 0, no container mutation; VM and non-prefix controls
+  silent.
+* Remaining limitations: heuristic list/false-positive possibility (`/tmp`, odd init systems), no
+  per-project escalation switch, and no live VM/host-image matrix.

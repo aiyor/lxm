@@ -693,8 +693,8 @@ the container runs, `/proc/mounts` lists the bind mount — but `ls <path>` says
 directory", or a credential file is missing.
 
 **Cause.** The bind mount was installed before the container init mounted a fresh `tmpfs` over a
-parent directory (`/run`, `/tmp`, …), shadowing everything beneath it. `plan`/`apply` warn when the
-destination is equal to or under a known container-managed tmpfs prefix.
+parent directory (`/run`, `/tmp`, …), shadowing everything beneath it. `plan`/`apply` (and
+`diff`) warn when the destination is equal to or under a known container-managed tmpfs prefix.
 
 **Fix.** Move the mount destination outside container-managed tmpfs (for example
 `/opt/<service>/secrets`, `/etc/lxm/secrets`, or `/secrets`) and adjust cloud-init/recipes that

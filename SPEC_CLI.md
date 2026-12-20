@@ -201,12 +201,13 @@ and type on the member. Explicit provider `config:` keys (the `security.nesting`
 `config[<key>]` diffs and are reconciled in place through the `user.lxm.config.keys` ownership
 marker; lxm-managed/reserved keys are rejected with exit 3.
 
-**Shadowed mount destinations (issue #63).** When a mount `path` is equal to or under a directory the
-container init commonly mounts as tmpfs (`/run`, `/var/run`, `/run/lock`, `/dev`, `/dev/shm`,
+**Shadowed mount destinations (issue #63, containers only).** When a mount `path` is equal to or
+under a directory the container init commonly mounts as tmpfs (`/run`, `/var/run`, `/run/lock`, `/var/lock`, `/dev`, `/dev/shm`,
 `/dev/pts`, `/proc`, `/sys`, `/tmp`), `plan`/`apply` emit an advisory warning: the device is valid but
 the later tmpfs may shadow it, making the path (and credentials) unreachable while every diagnostic
 still looks healthy. Warning only, exit 0; `--quiet-warnings` hides text but keeps JSON warnings.
-`status: absent` does not warn; `devices:` are unaffected.
+`status: absent` does not warn; `devices:` are unaffected, and VM shares (mounted by the guest agent
+after boot) are not flagged.
 
 **Text section order.** The plan body is deterministic: headline, `Recipes:`, `Network:`, inline raw
 OVS steps, inline `Host routes:`, then the aggregate `Warning:` block (stderr) and `Checks:`. Each
