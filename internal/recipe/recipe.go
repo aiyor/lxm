@@ -1,6 +1,7 @@
 package recipe
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	_ "embed"
@@ -366,8 +367,12 @@ func ExecuteRecipeScriptContext(ctx context.Context, svc provider.InstanceServic
 		uid = 0
 	}
 
-	// Execute command via /bin/bash -l -c
-	cmd := []string{"/bin/bash", "-l", "-c", string(scriptBytes)}
+	// Deliver the script body over stdin to a login shell (issue #68): passing
+	// it as an argv string hit Linux's MAX_ARG_STRLEN (~128 KiB) ceiling and
+	// exposed the whole script in the guest's /proc/<pid>/cmdline while it ran.
+	// stdin delivery keeps the argv tiny and the body private; a script that
+	// reads its own stdin still sees EOF, exactly as it did with -c.
+	cmd := []string{"/bin/bash", "-l", "-s"}
 
 	attempts := retries + 1
 	var lastRes provider.ExecResult
@@ -380,7 +385,7 @@ func ExecuteRecipeScriptContext(ctx context.Context, svc provider.InstanceServic
 		default:
 		}
 
-		res, execErr := svc.ExecInstance(ctx, containerName, cmd, uid, env)
+		res, execErr := svc.ExecInstanceWithInput(ctx, containerName, cmd, uid, env, bytes.NewReader(scriptBytes))
 		lastRes = res
 		lastErr = execErr
 		if execErr == nil && res.ExitCode == 0 {

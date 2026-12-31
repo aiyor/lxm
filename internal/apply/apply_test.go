@@ -621,9 +621,9 @@ scripts:
 	driver.Instances["multibox"].StatusCode = 103
 
 	var executedScripts []string
-	driver.ExecInstanceFunc = func(name string, cmd []string, uid uint32, env map[string]string) (provider.ExecResult, error) {
-		if len(cmd) >= 4 {
-			executedScripts = append(executedScripts, cmd[3])
+	driver.ExecInstanceInputFunc = func(name string, cmd []string, uid uint32, env map[string]string, stdin []byte) (provider.ExecResult, error) {
+		if len(cmd) >= 3 && cmd[0] == "/bin/bash" {
+			executedScripts = append(executedScripts, string(stdin))
 		}
 		return provider.ExecResult{ExitCode: 0}, nil
 	}

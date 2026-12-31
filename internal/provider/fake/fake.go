@@ -14,6 +14,13 @@ import (
 	"github.com/aiyor/lxm/internal/provider/common"
 )
 
+// ExecInputCall records one stdin-delivered exec (issue #68).
+type ExecInputCall struct {
+	Instance string
+	Command  []string
+	Stdin    []byte
+}
+
 // FakeDriver is an in-memory implementation of provider.Driver for unit and integration testing.
 type FakeDriver struct {
 	mu *sync.Mutex
@@ -43,6 +50,12 @@ type FakeDriver struct {
 	Aliases map[string]*provider.ImageAlias
 	Fetches []ImageFetchRecord
 
+	// Exec input recording (issue #68) and server facts (issue #73).
+	LastExecStdin      []byte
+	ExecInputCalls     []ExecInputCall
+	ServerVersionValue string
+	KernelVersionValue string
+
 	// Cluster
 	Clustered bool
 	Members   map[string]*provider.ClusterMember
@@ -69,6 +82,9 @@ type FakeDriver struct {
 	UpdateInstanceStateFunc     func(name, action string, force bool) error
 	RebuildInstanceFunc         func(name string, req provider.InstanceRebuildRequest) error
 	ExecInstanceFunc            func(name string, cmd []string, uid uint32, env map[string]string) (provider.ExecResult, error)
+	ExecInstanceInputFunc       func(name string, cmd []string, uid uint32, env map[string]string, stdin []byte) (provider.ExecResult, error)
+	ReadInstanceFileFunc        func(name, path string) (io.ReadCloser, provider.FileInfo, error)
+	GetServerInfoFunc           func() (*provider.ServerInfo, error)
 	CreateNetworkFunc           func(req provider.NetworkCreateRequest) error
 	UpdateNetworkFunc           func(name string, req provider.NetworkUpdateRequest, etag string) error
 	DeleteNetworkFunc           func(name string) error
@@ -934,8 +950,70 @@ func (f *FakeDriver) ExecInstance(ctx context.Context, name string, cmd []string
 	return provider.ExecResult{ExitCode: 0, Stdout: "fake output", Stderr: ""}, nil
 }
 
+// ExecInstanceWithInput records the stdin payload and delegates to
+// ExecInstanceInputFunc when set, then ExecInstanceFunc, then returns the
+// default fake output. LastExecStdin keeps the payload for assertions.
+func (f *FakeDriver) ExecInstanceWithInput(ctx context.Context, name string, cmd []string, uid uint32, env map[string]string, stdin io.Reader) (provider.ExecResult, error) {
+	var payload []byte
+	if stdin != nil {
+		b, err := io.ReadAll(stdin)
+		if err != nil {
+			return provider.ExecResult{ExitCode: -1}, err
+		}
+		payload = b
+	}
+	f.mu.Lock()
+	f.LastExecStdin = payload
+	f.ExecInputCalls = append(f.ExecInputCalls, ExecInputCall{Instance: name, Command: append([]string(nil), cmd...), Stdin: payload})
+	f.mu.Unlock()
+
+	if f.ExecInstanceInputFunc != nil {
+		return f.ExecInstanceInputFunc(name, cmd, uid, env, payload)
+	}
+	if f.ExecInstanceFunc != nil {
+		return f.ExecInstanceFunc(name, cmd, uid, env)
+	}
+	return provider.ExecResult{ExitCode: 0, Stdout: "fake output", Stderr: ""}, nil
+}
+
 func (f *FakeDriver) InteractiveExecInstance(ctx context.Context, name string, cmd []string, uid uint32, env map[string]string) error {
 	return nil
+}
+
+// ReadInstanceFile serves the in-memory Files map (issue #67). The alias
+// content and the recorded mode/uid/gid are deterministic for assertions.
+func (f *FakeDriver) ReadInstanceFile(ctx context.Context, name string, path string) (io.ReadCloser, provider.FileInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.ReadInstanceFileFunc != nil {
+		return f.ReadInstanceFileFunc(name, path)
+	}
+	content, ok := f.Files[name][path]
+	if !ok {
+		return nil, provider.FileInfo{}, fmt.Errorf("file %q not found in instance %q", path, name)
+	}
+	return io.NopCloser(bytes.NewReader(content)), provider.FileInfo{Mode: 0o644, UID: 0, GID: 0, Size: int64(len(content))}, nil
+}
+
+// GetServerInfo reports configurable daemon facts (issue #73).
+func (f *FakeDriver) GetServerInfo(ctx context.Context) (*provider.ServerInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.GetServerInfoFunc != nil {
+		return f.GetServerInfoFunc()
+	}
+	info := &provider.ServerInfo{
+		Provider:      f.ProviderTypeVal,
+		ServerVersion: f.ServerVersionValue,
+		Kernel:        "Linux",
+		KernelVersion: f.KernelVersionValue,
+		Driver:        "lxc | qemu",
+		ServerName:    f.LocalMemberNameValue,
+		Clustered:     f.Clustered,
+	}
+	return info, nil
 }
 
 func (f *FakeDriver) CreateInstanceFile(ctx context.Context, name string, path string, content io.Reader, mode int, uid, gid int64) error {

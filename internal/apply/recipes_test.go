@@ -53,10 +53,13 @@ func newRunningRecipeBox(t *testing.T, driver *fake.FakeDriver, name string) {
 // executor performs.
 func captureRecipeExecs(driver *fake.FakeDriver) *recipeExecRecorder {
 	rec := &recipeExecRecorder{}
-	driver.ExecInstanceFunc = func(name string, cmd []string, uid uint32, env map[string]string) (provider.ExecResult, error) {
-		if len(cmd) >= 4 && cmd[0] == "/bin/bash" && cmd[2] == "-c" {
+	// Recipe scripts are delivered over stdin to `/bin/bash -l -s` since issue
+	// #68; the recorder keeps the previous "script body" semantics by reading
+	// the stdin payload.
+	driver.ExecInstanceInputFunc = func(name string, cmd []string, uid uint32, env map[string]string, stdin []byte) (provider.ExecResult, error) {
+		if len(cmd) >= 3 && cmd[0] == "/bin/bash" && cmd[2] == "-s" {
 			rec.mu.Lock()
-			rec.executed = append(rec.executed, cmd[3])
+			rec.executed = append(rec.executed, string(stdin))
 			rec.mu.Unlock()
 		}
 		return provider.ExecResult{ExitCode: 0, Stdout: "ok"}, nil
@@ -568,9 +571,9 @@ type failingRecipeExecRecorder struct {
 }
 
 func (r *failingRecipeExecRecorder) install(driver *fake.FakeDriver) {
-	driver.ExecInstanceFunc = func(name string, cmd []string, uid uint32, env map[string]string) (provider.ExecResult, error) {
-		if len(cmd) >= 4 && cmd[0] == "/bin/bash" && cmd[2] == "-c" {
-			body := cmd[3]
+	driver.ExecInstanceInputFunc = func(name string, cmd []string, uid uint32, env map[string]string, stdin []byte) (provider.ExecResult, error) {
+		if len(cmd) >= 3 && cmd[0] == "/bin/bash" && cmd[2] == "-s" {
+			body := string(stdin)
 			r.mu.Lock()
 			r.executed = append(r.executed, body)
 			fail := r.failOn != "" && strings.Contains(body, r.failOn)
@@ -1239,8 +1242,8 @@ func TestRecipeApply_InterruptedRecipeClearsDigest(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	driver.ExecInstanceFunc = func(name string, cmd []string, uid uint32, env map[string]string) (provider.ExecResult, error) {
-		if len(cmd) >= 4 && cmd[0] == "/bin/bash" {
+	driver.ExecInstanceInputFunc = func(name string, cmd []string, uid uint32, env map[string]string, stdin []byte) (provider.ExecResult, error) {
+		if len(cmd) >= 3 && cmd[0] == "/bin/bash" {
 			cancel() // simulate the user interrupt while the recipe runs
 			return provider.ExecResult{ExitCode: 1}, context.Canceled
 		}

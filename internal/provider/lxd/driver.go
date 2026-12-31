@@ -701,6 +701,18 @@ func (d *Driver) ResolveUserEnv(ctx context.Context, name string, username strin
 }
 
 func (d *Driver) ExecInstance(ctx context.Context, name string, cmd []string, uid uint32, env map[string]string) (provider.ExecResult, error) {
+	return d.execInstance(ctx, name, cmd, uid, env, nil)
+}
+
+// ExecInstanceWithInput runs a command with streamed stdin (issue #68). Script
+// bodies are delivered here instead of in argv: the command line is then tiny
+// (no MAX_ARG_STRLEN ceiling) and script contents never appear in the guest's
+// /proc/<pid>/cmdline.
+func (d *Driver) ExecInstanceWithInput(ctx context.Context, name string, cmd []string, uid uint32, env map[string]string, stdin io.Reader) (provider.ExecResult, error) {
+	return d.execInstance(ctx, name, cmd, uid, env, stdin)
+}
+
+func (d *Driver) execInstance(ctx context.Context, name string, cmd []string, uid uint32, env map[string]string, stdin io.Reader) (provider.ExecResult, error) {
 	var stdout, stderr bytes.Buffer
 
 	execReq := api.InstanceExecPost{
@@ -711,8 +723,15 @@ func (d *Driver) ExecInstance(ctx context.Context, name string, cmd []string, ui
 		Environment: env,
 	}
 
+	var stdinPipe io.ReadCloser
+	if stdin != nil {
+		stdinPipe = io.NopCloser(stdin)
+	} else {
+		stdinPipe = io.NopCloser(bytes.NewReader(nil))
+	}
+
 	execArgs := &lxd_client.InstanceExecArgs{
-		Stdin:  io.NopCloser(bytes.NewReader(nil)),
+		Stdin:  stdinPipe,
 		Stdout: &stdout,
 		Stderr: &stderr,
 	}
@@ -794,6 +813,45 @@ func (d *Driver) CreateInstanceFile(ctx context.Context, name string, path strin
 
 func (d *Driver) DeleteInstanceFile(ctx context.Context, name string, path string) error {
 	return d.client.DeleteInstanceFile(name, path)
+}
+
+// ReadInstanceFile opens a guest file for reading through the provider file API
+// (issue #67). The caller owns the returned ReadCloser.
+func (d *Driver) ReadInstanceFile(ctx context.Context, name string, path string) (io.ReadCloser, provider.FileInfo, error) {
+	content, resp, err := d.client.GetInstanceFile(name, path)
+	if err != nil {
+		return nil, provider.FileInfo{}, err
+	}
+	info := provider.FileInfo{}
+	if resp != nil {
+		info = provider.FileInfo{
+			Mode:  os.FileMode(resp.Mode),
+			UID:   resp.UID,
+			GID:   resp.GID,
+			IsDir: resp.Type == "directory",
+		}
+	}
+	return content, info, nil
+}
+
+// GetServerInfo returns the daemon's own version/kernel identity facts
+// (issue #73). Values are read from the server environment and may be empty on
+// daemons that predate the corresponding API fields.
+func (d *Driver) GetServerInfo(ctx context.Context) (*provider.ServerInfo, error) {
+	server, _, err := d.client.GetServer()
+	if err != nil {
+		return nil, err
+	}
+	env := server.Environment
+	return &provider.ServerInfo{
+		Provider:      provider.ProviderTypeLXD,
+		ServerVersion: env.ServerVersion,
+		Kernel:        env.Kernel,
+		KernelVersion: env.KernelVersion,
+		Driver:        env.Driver,
+		ServerName:    env.ServerName,
+		Clustered:     env.ServerClustered,
+	}, nil
 }
 
 func (d *Driver) GetIP(ctx context.Context, name string) (string, error) {

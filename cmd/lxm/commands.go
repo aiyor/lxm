@@ -940,6 +940,27 @@ func parseEnvVars(envSlice []string) (map[string]string, error) {
 	return m, nil
 }
 
+// commandResultItem maps an exec-style command result into the additive
+// lxm/result/v1 results[] entry (issue #68). Stdout/Stderr are surfaced even
+// on failure so machine callers can diagnose the failure without falling back
+// to text mode; CommandExitCode is omitted for a successful (0) exit so the
+// JSON of downstream callers that never ran a script stays unchanged.
+func commandResultItem(instance, action string, res provider.ExecResult, execErr error) output.ResultItem {
+	ok := execErr == nil && res.ExitCode == 0
+	item := output.ResultItem{
+		Container:       instance,
+		Action:          action,
+		OK:              ok,
+		Stdout:          res.Stdout,
+		Stderr:          res.Stderr,
+		CommandExitCode: res.ExitCode,
+	}
+	if !ok && item.Stderr == "" && execErr != nil {
+		item.Stderr = execErr.Error()
+	}
+	return item
+}
+
 func newRunCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, getSvc serviceGetter, logger *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "run <target> <script>",
@@ -974,6 +995,7 @@ func newRunCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, 
 			inst, _, err := svc.GetInstance(cmd.Context(), target)
 			if err == nil && inst != nil {
 				res, _, execErr := recipe.ExecuteRecipeScriptContext(cmd.Context(), svc, target, scriptPath, "", runAs, envMap, 0)
+				lastCommandResults = append(lastCommandResults, commandResultItem(target, "run", res, execErr))
 				if execErr != nil || res.ExitCode != 0 {
 					errMsg := res.Stderr
 					if errMsg == "" && execErr != nil {
@@ -1023,6 +1045,7 @@ func newRunCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, 
 			for _, conf := range selectedConfigs {
 				// H5 Fix: Pass conf.ConfigBaseDir directly (not filepath.Dir)
 				res, _, execErr := recipe.ExecuteRecipeScriptContext(cmd.Context(), svc, conf.Name, scriptPath, conf.ConfigBaseDir, runAs, envMap, 0)
+				lastCommandResults = append(lastCommandResults, commandResultItem(conf.Name, "run", res, execErr))
 				if execErr != nil || res.ExitCode != 0 {
 					errs = append(errs, fmt.Sprintf("%s: exit %d", conf.Name, res.ExitCode))
 				}
@@ -1036,7 +1059,7 @@ func newRunCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, 
 		},
 	}
 	cmd.Flags().StringVar(&opts.runAs, "run-as", "root", "User to run script as")
-	cmd.Flags().StringSliceVar(&opts.envVars, "env", nil, "Environment variables")
+	cmd.Flags().StringArrayVar(&opts.envVars, "env", nil, "Environment variables (KEY=VAL; repeatable, values may contain commas)")
 	cmd.Flags().StringVar(&opts.format, "format", "text", "Output format (text|json)")
 	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Preview execution without modifying instances")
 	return cmd
@@ -1081,6 +1104,7 @@ func newScriptCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 			}
 
 			res, _, err := recipe.ExecuteRecipeScriptContext(cmd.Context(), svc, name, scriptPath, "", runAs, envMap, 0)
+			lastCommandResults = append(lastCommandResults, commandResultItem(name, "script", res, err))
 			if err != nil || res.ExitCode != 0 {
 				errMsg := res.Stderr
 				if errMsg == "" && err != nil {
@@ -1096,7 +1120,7 @@ func newScriptCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 		},
 	}
 	cmd.Flags().StringVar(&opts.runAs, "run-as", "root", "User to run script as")
-	cmd.Flags().StringSliceVar(&opts.envVars, "env", nil, "Environment variables")
+	cmd.Flags().StringArrayVar(&opts.envVars, "env", nil, "Environment variables (KEY=VAL; repeatable, values may contain commas)")
 	cmd.Flags().StringVar(&opts.format, "format", "text", "Output format (text|json)")
 	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Preview execution without modifying the instance")
 	return cmd

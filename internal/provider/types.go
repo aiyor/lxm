@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"os"
 	"strings"
 	"time"
 )
@@ -176,6 +177,37 @@ type ExecResult struct {
 	ExitCode int    `json:"exit_code"`
 	Stdout   string `json:"stdout"`
 	Stderr   string `json:"stderr"`
+}
+
+// FileInfo describes one file inside an instance as reported by the provider
+// file API (issue #67). Mode uses os.FileMode bits (permission bits are what
+// the provider exposes); Size is best-effort and 0 when the provider does not
+// report it.
+type FileInfo struct {
+	Mode  os.FileMode `json:"mode"`
+	UID   int64       `json:"uid"`
+	GID   int64       `json:"gid"`
+	Size  int64       `json:"size,omitempty"`
+	IsDir bool        `json:"is_dir,omitempty"`
+}
+
+// ServerInfo describes the connected daemon's identity and version facts
+// (issue #73). Values come from the provider's server environment and may be
+// empty on older daemons; callers must treat empty fields as unknown.
+type ServerInfo struct {
+	// Provider is the resolved provider type reporting the environment.
+	Provider ProviderType `json:"provider,omitempty"`
+	// ServerVersion is the daemon version string (e.g. "5.21.11", "6.0.5").
+	ServerVersion string `json:"server_version,omitempty"`
+	// Kernel and KernelVersion describe the daemon host's kernel.
+	Kernel        string `json:"kernel,omitempty"`
+	KernelVersion string `json:"kernel_version,omitempty"`
+	// Driver is the instance driver string (e.g. "lxc | qemu").
+	Driver string `json:"driver,omitempty"`
+	// ServerName is the daemon's own name (cluster member name when clustered).
+	ServerName string `json:"server_name,omitempty"`
+	// Clustered reports whether the daemon is part of a cluster.
+	Clustered bool `json:"clustered,omitempty"`
 }
 
 // Combined returns stdout and stderr formatted into a single string.

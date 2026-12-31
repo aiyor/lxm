@@ -70,6 +70,20 @@ type ResultItem struct {
 	// results (issue #48 R2). Additive: omitted when no recipe work happened.
 	RecipesRun     []string `json:"recipes_run,omitempty"`
 	RecipesSkipped int      `json:"recipes_skipped,omitempty"`
+	// Stdout / Stderr / CommandExitCode expose command output for exec-style
+	// results (`lxm script`, `lxm run`; issue #68). Additive: omitted when
+	// empty, so every pre-existing command's JSON stays byte-identical.
+	Stdout          string `json:"stdout,omitempty"`
+	Stderr          string `json:"stderr,omitempty"`
+	CommandExitCode int    `json:"command_exit_code,omitempty"`
+	// Path / Size describe the guest file of a `lxm file push|pull` result
+	// (issue #67). Additive.
+	Path string `json:"path,omitempty"`
+	Size int64  `json:"size,omitempty"`
+	// PowerTransition mirrors the plan step's power transition for apply
+	// results, so a restart scheduled for a restart-required config change is
+	// visible to machine callers (issue #69). Additive.
+	PowerTransition string `json:"power_transition,omitempty"`
 }
 
 // OVSResult is one executed raw-Open vSwitch reconciliation step (OVS-SPEC §9).
