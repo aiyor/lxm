@@ -516,9 +516,9 @@ for target in "${targets[@]}"; do
   echo "$out" | grep -q CONFIG_WARN && { echo "warnings in $target"; exit 1; }
 done
 
-# 3. Offline plan gates and doctor smoke
-mkdir -p /tmp/projects && ./bin/lxm plan docs/examples/dev-station.yaml
-./bin/lxm plan docs/examples/sockets-demo.yaml
+# 3. Offline plan gates and doctor smoke (--offline is explicit since issue #71)
+mkdir -p /tmp/projects && ./bin/lxm plan --offline docs/examples/dev-station.yaml
+./bin/lxm plan --offline docs/examples/sockets-demo.yaml
 ./bin/lxm doctor --skip-remote docs/examples/
 
 # 4. Site build (strict) when MkDocs is available

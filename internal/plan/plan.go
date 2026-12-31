@@ -63,8 +63,19 @@ type ImageOp struct {
 
 // Plan represents a complete, serializable reconciliation plan.
 type Plan struct {
-	Schema       string        `json:"schema"` // "lxm/plan/v1"
-	Manifest     string        `json:"manifest,omitempty"`
+	Schema   string `json:"schema"` // "lxm/plan/v1"
+	Manifest string `json:"manifest,omitempty"`
+	// SHA256 is the deterministic plan digest (issue #71), set by the command
+	// layer after the whole plan (all planes) has been assembled. It is the
+	// value `lxm apply --expect-plan-sha256` compares against.
+	SHA256 string `json:"sha256,omitempty"`
+	// Offline marks a preview computed without reading live provider state
+	// (issue #71): every existing instance was treated as absent.
+	Offline bool `json:"offline,omitempty"`
+	// Targeting records the provider plane this plan was computed against
+	// (issue #71). It participates in the digest so a digest reviewed against
+	// one remote/project cannot authorize an apply against another.
+	Targeting    *Targeting    `json:"targeting,omitempty"`
 	NetworkSteps []NetworkStep `json:"network_steps,omitempty"`
 	OVSSteps     []OVSStep     `json:"ovs_steps,omitempty"`
 	RouteSteps   []RouteStep   `json:"route_steps,omitempty"`
@@ -506,6 +517,13 @@ func (r *defaultReconciler) Compute(manifest *config.Config, live map[string]*In
 			// means the declared runtime configuration is in effect.
 			step.PowerTransition = "restart"
 			plan.Warnings = append(plan.Warnings, restartRequiredConfigWarning(manifest.Name, RestartRequiredContainerConfigKeys(diffs)))
+		} else if liveState == "running" && isContainerManifest(manifest) {
+			if riskKeys := unclassifiedRestartRiskConfigKeys(diffs); len(riskKeys) > 0 {
+				plan.Warnings = append(plan.Warnings, fmt.Sprintf(
+					"instance %q: config %s is not classified as hot-applied or restart-required by lxm; "+
+						"if the provider applies it only at container start, restart the instance for it to take effect",
+					manifest.Name, strings.Join(riskKeys, ", ")))
+			}
 		}
 	case powerStateChanged:
 		step.Changed = true
@@ -540,12 +558,25 @@ func (r *defaultReconciler) Compute(manifest *config.Config, live map[string]*In
 
 	// Warn if a managed disk marked status: absent references a live volume that lacks the managed marker
 	for _, d := range manifest.Disks {
-		if d.Status == "absent" && isManagedDisk(d) {
-			vol := lookupVolume(volumes, d.Pool, d.Source)
-			if vol != nil && (vol.Config == nil || vol.Config["user.lxm.managed"] != "true") {
+		if d.Status != "absent" {
+			continue
+		}
+		vol := lookupVolume(volumes, d.Pool, d.Source)
+		if vol == nil {
+			continue
+		}
+		if vol.Config == nil || vol.Config["user.lxm.managed"] != "true" {
+			// An external (unmarked) volume is never lxm's to delete; only warn
+			// when the manifest still describes it as a managed disk, which
+			// signals the operator expected lxm to own it.
+			if isManagedDisk(d) {
 				plan.Warnings = append(plan.Warnings, fmt.Sprintf("disk %q of instance %q: storage volume %s/%s lacks user.lxm.managed marker; detaching from instance without deleting storage volume", d.Name, manifest.Name, d.Pool, d.Source))
 			}
+			continue
 		}
+		// Managed volume: it is detached but deliberately kept (STORAGE-SPEC
+		// §7.5). Surface the orphan so the operator can reclaim it explicitly.
+		plan.Warnings = append(plan.Warnings, fmt.Sprintf("disk %q of instance %q: managed storage volume %s/%s is detached but not deleted (lxm never deletes storage volumes); run 'lxm disk gc' to reclaim it", d.Name, manifest.Name, d.Pool, d.Source))
 	}
 
 	plan.Steps = append(plan.Steps, step)
@@ -1323,18 +1354,10 @@ func diffDisks(manifest *config.Config, live *InstanceSnapshot, volumes map[stri
 			if exists {
 				diffs = append(diffs, FieldDiff{Field: "disks[" + md.Name + "]", Old: ld, New: nil})
 			}
-			vol := lookupVolume(volumes, md.Pool, md.Source)
-			// Ownership invariant (ARCHITECTURE §4.5): only delete volumes carrying
-			// user.lxm.managed: "true". External volumes (even if matching <instance>-<disk>)
-			// lack the marker and must NEVER be deleted.
-			if vol != nil && vol.Config != nil && vol.Config["user.lxm.managed"] == "true" {
-				ops = append(ops, VolumeOp{
-					Op:          "delete",
-					Pool:        md.Pool,
-					Name:        md.Source,
-					ContentType: diskContentType(md),
-				})
-			}
+			// STORAGE-SPEC §7.5 (locked): removing a disk detaches the device
+			// only. lxm never deletes storage volumes in a reconcile path — the
+			// volume may hold persistent data (the whole point of container
+			// filesystem disks). Orphan cleanup is `lxm disk gc`.
 			continue
 		}
 

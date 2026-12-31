@@ -50,21 +50,31 @@ func newRunningRecipeBox(t *testing.T, driver *fake.FakeDriver, name string) {
 }
 
 // captureRecipeExecs records the script body of every recipe execution the
-// executor performs.
+// executor performs. Recipe scripts are delivered as a mode-0700 temporary file
+// since issue #68, so the body is read from the fake driver's in-memory file at
+// the path the executor passes to bash.
 func captureRecipeExecs(driver *fake.FakeDriver) *recipeExecRecorder {
 	rec := &recipeExecRecorder{}
-	// Recipe scripts are delivered over stdin to `/bin/bash -l -s` since issue
-	// #68; the recorder keeps the previous "script body" semantics by reading
-	// the stdin payload.
-	driver.ExecInstanceInputFunc = func(name string, cmd []string, uid uint32, env map[string]string, stdin []byte) (provider.ExecResult, error) {
-		if len(cmd) >= 3 && cmd[0] == "/bin/bash" && cmd[2] == "-s" {
+	driver.ExecInstanceFunc = func(name string, cmd []string, uid uint32, env map[string]string) (provider.ExecResult, error) {
+		if body, ok := fakeRecipeScriptBody(driver, name, cmd); ok {
 			rec.mu.Lock()
-			rec.executed = append(rec.executed, string(stdin))
+			rec.executed = append(rec.executed, body)
 			rec.mu.Unlock()
 		}
 		return provider.ExecResult{ExitCode: 0, Stdout: "ok"}, nil
 	}
 	return rec
+}
+
+// fakeRecipeScriptBody returns the in-memory content of the temporary script the
+// executor is running, or ok=false when the command is not a recipe script
+// (readiness probes, sudoers helpers, ...). The fake driver invokes exec hooks
+// while holding its lock, so reading the exported Files map directly is safe.
+func fakeRecipeScriptBody(driver *fake.FakeDriver, instance string, cmd []string) (string, bool) {
+	if len(cmd) != 3 || cmd[0] != "/bin/bash" || cmd[1] != "-l" || !strings.Contains(cmd[2], "/tmp/.lxm-script-") {
+		return "", false
+	}
+	return string(driver.Files[instance][cmd[2]]), true
 }
 
 type recipeExecRecorder struct {
@@ -571,9 +581,8 @@ type failingRecipeExecRecorder struct {
 }
 
 func (r *failingRecipeExecRecorder) install(driver *fake.FakeDriver) {
-	driver.ExecInstanceInputFunc = func(name string, cmd []string, uid uint32, env map[string]string, stdin []byte) (provider.ExecResult, error) {
-		if len(cmd) >= 3 && cmd[0] == "/bin/bash" && cmd[2] == "-s" {
-			body := string(stdin)
+	driver.ExecInstanceFunc = func(name string, cmd []string, uid uint32, env map[string]string) (provider.ExecResult, error) {
+		if body, ok := fakeRecipeScriptBody(driver, name, cmd); ok {
 			r.mu.Lock()
 			r.executed = append(r.executed, body)
 			fail := r.failOn != "" && strings.Contains(body, r.failOn)
@@ -1242,8 +1251,8 @@ func TestRecipeApply_InterruptedRecipeClearsDigest(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	driver.ExecInstanceInputFunc = func(name string, cmd []string, uid uint32, env map[string]string, stdin []byte) (provider.ExecResult, error) {
-		if len(cmd) >= 3 && cmd[0] == "/bin/bash" {
+	driver.ExecInstanceFunc = func(name string, cmd []string, uid uint32, env map[string]string) (provider.ExecResult, error) {
+		if _, ok := fakeRecipeScriptBody(driver, name, cmd); ok {
 			cancel() // simulate the user interrupt while the recipe runs
 			return provider.ExecResult{ExitCode: 1}, context.Canceled
 		}

@@ -10,7 +10,7 @@ import (
 	"github.com/aiyor/lxm/internal/provider"
 )
 
-func TestPlan_DiskStatusAbsent_EmitsDeleteVolumeOp(t *testing.T) {
+func TestPlan_DiskStatusAbsent_DetachesOnly(t *testing.T) {
 	manifest := &config.Config{
 		Name: "vm1",
 		Type: "virtual-machine",
@@ -58,15 +58,21 @@ func TestPlan_DiskStatusAbsent_EmitsDeleteVolumeOp(t *testing.T) {
 	}
 	step := p.Steps[0]
 
-	// Must have VolumeOp with Op: "delete"
-	var foundDelete bool
+	// STORAGE-SPEC §7.5 (locked): the volume must never be deleted in a
+	// reconcile path; the device is detached and the orphan is surfaced.
 	for _, op := range step.VolumeOps {
-		if op.Op == "delete" && op.Name == "vm1-scratch" && op.Pool == "default" {
-			foundDelete = true
+		if op.Op == "delete" {
+			t.Fatalf("status: absent must never emit a delete volume op, got: %+v", step.VolumeOps)
 		}
 	}
-	if !foundDelete {
-		t.Errorf("expected VolumeOp{Op: delete, Name: vm1-scratch}, got: %+v", step.VolumeOps)
+	foundOrphanWarning := false
+	for _, w := range p.Warnings {
+		if strings.Contains(w, "vm1-scratch") && strings.Contains(w, "lxm disk gc") {
+			foundOrphanWarning = true
+		}
+	}
+	if !foundOrphanWarning {
+		t.Errorf("expected an orphaned-volume warning naming 'lxm disk gc', got: %v", p.Warnings)
 	}
 
 	// Device must be removed from InstancePut

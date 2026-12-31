@@ -48,6 +48,13 @@ type cmdOptions struct {
 	// quietWarnings suppresses text-mode `Warning:` lines (issue #47 D4). The
 	// JSON warnings array and exit codes are unaffected.
 	quietWarnings bool
+
+	// offline forces a daemon-less preview for plan/diff (issue #71): the plan
+	// is computed from manifests only and marked plan.offline in JSON.
+	offline bool
+	// expectPlanSHA256 binds `apply` to a previously reviewed plan digest
+	// (issue #71). A mismatch aborts before any mutation.
+	expectPlanSHA256 string
 }
 
 type serviceGetter func() (provider.Driver, error)

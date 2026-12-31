@@ -270,6 +270,20 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 			lastPlanDetails = finalizePlanSummary(combinedPlan)
 			lastComputedPlan = combinedPlan
 
+			combinedPlan.Targeting = effectivePlanTargeting(opts, loaded)
+			// Plan-digest binding (issue #71): compute the digest of the plan
+			// apply is about to execute, and — when the caller passed
+			// --expect-plan-sha256 — refuse to mutate anything unless it
+			// matches the reviewed plan.
+			if err := finalizePlanDigest(combinedPlan); err != nil {
+				return err
+			}
+			if opts.expectPlanSHA256 != "" {
+				if err := checkExpectedPlanDigest(opts.expectPlanSHA256, combinedPlan); err != nil {
+					return err
+				}
+			}
+
 			// Interactive safety gate for destructive plans (issue #25). It
 			// runs after every plan step (including prune-orphan deletes) is
 			// counted and before the executor mutates anything; scripts and
@@ -337,6 +351,7 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 					fmt.Fprintln(stdout, "Checks:")
 					printChecks(stdout, combinedPlan.Checks)
 				}
+				fmt.Fprintf(stdout, "Plan SHA-256: %s\n", combinedPlan.SHA256)
 			}
 
 			// Live data-plane assertions (ROUTING-SPEC §5.2): run once the
@@ -361,6 +376,7 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 	cmd.Flags().IntVarP(&opts.jobs, "jobs", "j", 5, "Number of concurrent instance operations")
 	cmd.Flags().BoolVarP(&opts.autoApprove, "yes", "y", false, "Approve the plan without the interactive confirmation gate (destructive plans only); equivalent to --auto-approve")
 	cmd.Flags().BoolVar(&opts.autoApprove, "auto-approve", false, "Approve the plan without the interactive confirmation gate (alias of --yes)")
+	cmd.Flags().StringVar(&opts.expectPlanSHA256, "expect-plan-sha256", "", "Abort before mutating unless the fresh plan's SHA-256 matches this reviewed digest")
 	return cmd
 }
 
@@ -431,36 +447,19 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 				return &exitError{code: 3, err: err}
 			}
 
-			liveSnapshots := make(map[string]*plan.InstanceSnapshot)
-			liveVolumes := make(map[string]map[string]*provider.StorageVolume)
-			hasRebuild := false
-
-			svc, err := resolveFleetService(getSvc, selectedConfigs, opts, remote.ResolveDriver)
+			preview, err := preparePreviewLiveState(ctx, getSvc, selectedConfigs, opts, remote.ResolveDriver, 2)
 			if err != nil {
-				if isFleetConflict(err) {
-					return &exitError{code: 3, err: err}
-				}
-				hasTargeting := (opts != nil && (opts.provider != "" || opts.remote != "" || opts.target != "" || opts.project != ""))
-				if !hasTargeting {
-					for _, c := range selectedConfigs {
-						if c.Remote != "" || c.Provider != "" || c.Target != "" || c.Project != "" {
-							hasTargeting = true
-							break
-						}
-					}
-				}
-				if hasTargeting {
-					return &exitError{code: 2, err: err}
-				}
-			} else if svc != nil {
-				if err := checkDiskExtensions(svc, selectedConfigs); err != nil {
-					return err
-				}
-				if err := checkSocketExtensions(svc, selectedConfigs); err != nil {
-					return err
-				}
-				liveSnapshots, liveVolumes, _ = fetchLiveSnapshots(ctx, svc, selectedConfigs)
-				hasRebuild = svc.HasExtension("instances_rebuild")
+				return err
+			}
+			svc := preview.svc
+			liveSnapshots := preview.liveSnapshots
+			liveVolumes := preview.liveVolumes
+			hasRebuild := preview.hasRebuild
+			if liveSnapshots == nil {
+				liveSnapshots = make(map[string]*plan.InstanceSnapshot)
+			}
+			if liveVolumes == nil {
+				liveVolumes = make(map[string]map[string]*provider.StorageVolume)
 			}
 
 			// Mount sources are member-relative (issue #53): validate locally
@@ -489,10 +488,11 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 			if err != nil {
 				return &exitError{code: 3, err: err}
 			}
-			// Plan is a preview: a probe failure degrades to an empty
-			// inventory (every remote reference plans a fetch) rather than
-			// aborting the offline-capable plan command.
-			imageAliases, _ := fetchImageAliases(ctx, svc)
+			// A reached provider whose alias inventory cannot be read is a hard
+			// error (issue #71); only an explicitly/latently offline preview
+			// plans remote references as uncached.
+			imageAliases, aliasWarnings := fetchPreviewImageAliases(ctx, svc)
+			combinedPlan.Warnings = append(combinedPlan.Warnings, aliasWarnings...)
 
 			for _, conf := range selectedConfigs {
 				p, err := reconciler.Compute(conf, liveSnapshots, liveVolumes, imageAliases, imageRemotes, hasRebuild)
@@ -580,7 +580,21 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 			lastPlanDetails = finalizePlanSummary(combinedPlan)
 			lastComputedPlan = combinedPlan
 
+			combinedPlan.Targeting = effectivePlanTargeting(opts, selectedConfigs)
+			// Offline marking (issue #71): a daemon-less preview must be
+			// unmistakable in both text and JSON.
+			combinedPlan.Offline = preview.offline
+			if combinedPlan.Offline {
+				combinedPlan.Warnings = append(combinedPlan.Warnings, offlinePreviewWarning())
+			}
+			if err := finalizePlanDigest(combinedPlan); err != nil {
+				return err
+			}
+
 			if opts.format == "text" {
+				if combinedPlan.Offline {
+					fmt.Fprintln(stdout, "Offline plan: live provider state was not read; existing instances are treated as absent")
+				}
 				fmt.Fprintln(stdout, formatPlanSummaryLine(combinedPlan.Summary, len(selectedConfigs)))
 				printRecipeSection(stdout, combinedPlan.Steps)
 				printTransitionsSection(stdout, combinedPlan.Steps)
@@ -607,6 +621,7 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 					fmt.Fprintf(stdout, "Checks: %d static\n", len(combinedPlan.Checks))
 					printChecks(stdout, combinedPlan.Checks)
 				}
+				fmt.Fprintf(stdout, "Plan SHA-256: %s\n", combinedPlan.SHA256)
 			}
 
 			return nil
@@ -616,6 +631,7 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 	cmd.Flags().StringVar(&opts.nameFilter, "name", "", "Filter instance name")
 	cmd.Flags().BoolVar(&opts.prune, "prune", false, "Garbage-collect orphaned managed instances (deletes instances with user.lxm.managed=true missing from target dir)")
 	cmd.Flags().StringVar(&opts.format, "format", "text", "Output format (text|json)")
+	cmd.Flags().BoolVar(&opts.offline, "offline", false, "Compute a daemon-less preview from manifests only (marks the plan offline)")
 	return cmd
 }
 
@@ -637,28 +653,19 @@ func newDiffCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 			}
 			conf.Name = instanceName
 
-			liveSnapshots := make(map[string]*plan.InstanceSnapshot)
-			liveVolumes := make(map[string]map[string]*provider.StorageVolume)
-			hasRebuild := false
-
-			svc, err := resolveFleetService(getSvc, []*config.Config{conf}, opts, remote.ResolveDriver)
+			preview, err := preparePreviewLiveState(ctx, getSvc, []*config.Config{conf}, opts, remote.ResolveDriver, 4)
 			if err != nil {
-				if isFleetConflict(err) {
-					return &exitError{code: 3, err: err}
-				}
-				hasTargeting := conf.Remote != "" || conf.Provider != "" || conf.Target != "" || conf.Project != "" || (opts != nil && (opts.provider != "" || opts.remote != "" || opts.target != "" || opts.project != ""))
-				if hasTargeting {
-					return &exitError{code: 4, err: err}
-				}
-			} else if svc != nil {
-				if err := checkDiskExtensions(svc, []*config.Config{conf}); err != nil {
-					return err
-				}
-				if err := checkSocketExtensions(svc, []*config.Config{conf}); err != nil {
-					return err
-				}
-				liveSnapshots, liveVolumes, _ = fetchLiveSnapshots(ctx, svc, []*config.Config{conf})
-				hasRebuild = svc.HasExtension("instances_rebuild")
+				return err
+			}
+			svc := preview.svc
+			liveSnapshots := preview.liveSnapshots
+			liveVolumes := preview.liveVolumes
+			hasRebuild := preview.hasRebuild
+			if liveSnapshots == nil {
+				liveSnapshots = make(map[string]*plan.InstanceSnapshot)
+			}
+			if liveVolumes == nil {
+				liveVolumes = make(map[string]map[string]*provider.StorageVolume)
 			}
 
 			// Mount sources are member-relative (issue #53): validate locally
@@ -679,15 +686,28 @@ func newDiffCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 			if err != nil {
 				return &exitError{code: 3, err: err}
 			}
-			imageAliases, _ := fetchImageAliases(ctx, svc)
+			imageAliases, aliasWarnings := fetchPreviewImageAliases(ctx, svc)
 			p, err := reconciler.Compute(conf, liveSnapshots, liveVolumes, imageAliases, imageRemotes, hasRebuild)
 			if err != nil {
 				return planComputeError(err)
 			}
 			p.Warnings = append(p.Warnings, mountWarnings...)
+			p.Warnings = append(p.Warnings, aliasWarnings...)
 			lastComputedPlan = p
 
+			p.Targeting = effectivePlanTargeting(opts, []*config.Config{conf})
+			p.Offline = preview.offline
+			if p.Offline {
+				p.Warnings = append(p.Warnings, offlinePreviewWarning())
+			}
+			if err := finalizePlanDigest(p); err != nil {
+				return err
+			}
+
 			if opts.format == "text" {
+				if p.Offline {
+					fmt.Fprintln(stdout, "Offline plan: live provider state was not read; existing instances are treated as absent")
+				}
 				if len(p.Steps) > 0 {
 					step := p.Steps[0]
 					fmt.Fprintf(stdout, "Diff for instance %s (action: %s, changed: %v):\n", instanceName, step.Action, step.Changed)
@@ -699,7 +719,9 @@ func newDiffCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 					// the instance action is noop (issue #48 R1).
 					printRecipeSection(stdout, p.Steps)
 				}
+				printTransitionsSection(stdout, p.Steps)
 				printWarnings(stderr, p.Warnings, opts.quietWarnings)
+				fmt.Fprintf(stdout, "Plan SHA-256: %s\n", p.SHA256)
 			}
 
 			return nil
@@ -707,6 +729,7 @@ func newDiffCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 	}
 
 	cmd.Flags().StringVar(&opts.format, "format", "text", "Output format (text|json)")
+	cmd.Flags().BoolVar(&opts.offline, "offline", false, "Compute a daemon-less preview from manifests only (marks the plan offline)")
 	return cmd
 }
 
@@ -2380,11 +2403,13 @@ func fetchLiveSnapshots(ctx context.Context, svc provider.Driver, configs []*con
 			}
 			seenPool[d.Pool] = true
 			poolVols := make(map[string]*provider.StorageVolume)
-			if vols, err := svc.GetStoragePoolVolumes(ctx, d.Pool); err == nil {
-				for i := range vols {
-					if vols[i].Type == "custom" {
-						poolVols[vols[i].Name] = &vols[i]
-					}
+			vols, err := svc.GetStoragePoolVolumes(ctx, d.Pool)
+			if err != nil {
+				return nil, nil, fmt.Errorf("reading storage volumes in pool %q: %w", d.Pool, err)
+			}
+			for i := range vols {
+				if vols[i].Type == "custom" {
+					poolVols[vols[i].Name] = &vols[i]
 				}
 			}
 			volumes[d.Pool] = poolVols
@@ -2401,9 +2426,10 @@ func fetchLiveSnapshots(ctx context.Context, svc provider.Driver, configs []*con
 		etag := full.ETag
 		if etag == "" {
 			_, liveETag, err := svc.GetInstance(ctx, instName)
-			if err == nil {
-				etag = liveETag
+			if err != nil {
+				return nil, nil, fmt.Errorf("reading instance %q: %w", instName, err)
 			}
+			etag = liveETag
 		}
 		result[instName] = &plan.InstanceSnapshot{
 			Name:            full.Name,

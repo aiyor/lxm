@@ -148,8 +148,10 @@ func newRemoteAddCmd(opts *cmdOptions, stdout, stderr io.Writer, logger *slog.Lo
 					// TOFU: prompt user for fingerprint verification if interactive and not pre-accepted
 					if !addFlags.acceptCert {
 						if term.IsTerminal(int(os.Stdin.Fd())) {
-							fmt.Fprintf(stdout, "Server certificate SHA-256 fingerprint: %s\n", serverFp)
-							fmt.Fprintf(stdout, "Trust server certificate? (yes/no): ")
+							// Prompts go to stderr so `--format json` stdout stays a
+							// single machine-readable document (issue #70 audit).
+							fmt.Fprintf(stderr, "Server certificate SHA-256 fingerprint: %s\n", serverFp)
+							fmt.Fprintf(stderr, "Trust server certificate? (yes/no): ")
 							reader := bufio.NewReader(os.Stdin)
 							input, _ := reader.ReadString('\n')
 							input = strings.ToLower(strings.TrimSpace(input))
@@ -205,7 +207,10 @@ func newRemoteAddCmd(opts *cmdOptions, stdout, stderr io.Writer, logger *slog.Lo
 				return &exitError{code: 1, err: fmt.Errorf("saving remotes: %w", err)}
 			}
 
-			fmt.Fprintf(stdout, "Remote %q added successfully (%s).\n", name, addr)
+			recordRemoteMutation(opts, name, "added")
+			if opts.format != "json" {
+				fmt.Fprintf(stdout, "Remote %q added successfully (%s).\n", name, addr)
+			}
 			return nil
 		},
 	}
@@ -245,7 +250,10 @@ func newRemoteRemoveCmd(opts *cmdOptions, stdout, stderr io.Writer, logger *slog
 				return &exitError{code: 1, err: fmt.Errorf("saving remotes: %w", err)}
 			}
 
-			fmt.Fprintf(stdout, "Remote %q removed.\n", name)
+			recordRemoteMutation(opts, name, "removed")
+			if opts.format != "json" {
+				fmt.Fprintf(stdout, "Remote %q removed.\n", name)
+			}
 			return nil
 		},
 	}
@@ -273,7 +281,10 @@ func newRemoteSetDefaultCmd(opts *cmdOptions, stdout, stderr io.Writer, logger *
 				return &exitError{code: 1, err: fmt.Errorf("saving remotes: %w", err)}
 			}
 
-			fmt.Fprintf(stdout, "Default remote set to %q.\n", name)
+			recordRemoteMutation(opts, name, "default")
+			if opts.format != "json" {
+				fmt.Fprintf(stdout, "Default remote set to %q.\n", name)
+			}
 			return nil
 		},
 	}
@@ -305,8 +316,26 @@ func newRemoteSetProjectCmd(opts *cmdOptions, stdout, stderr io.Writer, logger *
 				return &exitError{code: 1, err: fmt.Errorf("saving remotes: %w", err)}
 			}
 
-			fmt.Fprintf(stdout, "Remote %q project set to %q.\n", remName, proj)
+			recordRemoteMutation(opts, remName, "project")
+			if opts.format != "json" {
+				fmt.Fprintf(stdout, "Remote %q project set to %q.\n", remName, proj)
+			}
 			return nil
 		},
 	}
+}
+
+// recordRemoteMutation records a remote-registry mutation for the JSON
+// envelope (issue #70 audit): add/remove/set-default/set-project used to write
+// human text to stdout even under --format json, so the envelope was preceded
+// by non-JSON text and the command emitted an invalid single-document stream.
+func recordRemoteMutation(opts *cmdOptions, name, action string) {
+	if opts.format != "json" {
+		return
+	}
+	lastCommandResults = append(lastCommandResults, output.ResultItem{
+		Container: name,
+		Action:    action,
+		OK:        true,
+	})
 }

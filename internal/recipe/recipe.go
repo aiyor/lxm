@@ -3,6 +3,7 @@ package recipe
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
@@ -11,7 +12,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"cuelang.org/go/cue"
 	"cuelang.org/go/cue/cuecontext"
@@ -367,12 +370,22 @@ func ExecuteRecipeScriptContext(ctx context.Context, svc provider.InstanceServic
 		uid = 0
 	}
 
-	// Deliver the script body over stdin to a login shell (issue #68): passing
-	// it as an argv string hit Linux's MAX_ARG_STRLEN (~128 KiB) ceiling and
-	// exposed the whole script in the guest's /proc/<pid>/cmdline while it ran.
-	// stdin delivery keeps the argv tiny and the body private; a script that
-	// reads its own stdin still sees EOF, exactly as it did with -c.
-	cmd := []string{"/bin/bash", "-l", "-s"}
+	// Deliver the script out of argv (issue #68): passing the body to
+	// `/bin/bash -l -c <body>` hit Linux's MAX_ARG_STRLEN (~128 KiB) ceiling
+	// and exposed the whole script in the guest's /proc/<pid>/cmdline. The body
+	// is pushed as a mode-0700 temporary file owned by the target uid and run
+	// as `/bin/bash -l <file>`; the file is removed afterwards on every path.
+	// Stdin stays empty, so a script that reads stdin still sees EOF exactly as
+	// it did under -c (streaming the body over stdin would let `read` consume
+	// script text instead).
+	guestScript := "/tmp/.lxm-script-" + recipeScriptNonce() + ".sh"
+	if err := svc.CreateInstanceFile(ctx, containerName, guestScript, bytes.NewReader(scriptBytes), 0o700, int64(uid), 0); err != nil {
+		return provider.ExecResult{ExitCode: 6}, hash, fmt.Errorf("pushing recipe script %q into instance %q: %w", scriptPath, containerName, err)
+	}
+	defer func() {
+		_ = svc.DeleteInstanceFile(context.WithoutCancel(ctx), containerName, guestScript)
+	}()
+	cmd := []string{"/bin/bash", "-l", guestScript}
 
 	attempts := retries + 1
 	var lastRes provider.ExecResult
@@ -385,7 +398,7 @@ func ExecuteRecipeScriptContext(ctx context.Context, svc provider.InstanceServic
 		default:
 		}
 
-		res, execErr := svc.ExecInstanceWithInput(ctx, containerName, cmd, uid, env, bytes.NewReader(scriptBytes))
+		res, execErr := svc.ExecInstance(ctx, containerName, cmd, uid, env)
 		lastRes = res
 		lastErr = execErr
 		if execErr == nil && res.ExitCode == 0 {
@@ -397,4 +410,15 @@ func ExecuteRecipeScriptContext(ctx context.Context, svc provider.InstanceServic
 		return lastRes, hash, lastErr
 	}
 	return lastRes, hash, fmt.Errorf("recipe script %q failed with exit code %d after %d attempt(s)", scriptPath, lastRes.ExitCode, attempts)
+}
+
+// recipeScriptNonce returns a short random token for the in-guest temporary
+// script path. Uniqueness (not secrecy) is the goal: concurrent applies on the
+// same instance must not clobber each other's file.
+func recipeScriptNonce() string {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 36)
+	}
+	return hex.EncodeToString(buf[:])
 }

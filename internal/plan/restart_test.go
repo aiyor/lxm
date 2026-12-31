@@ -37,10 +37,17 @@ func TestRestartRequiredContainerConfigKeys_Classification(t *testing.T) {
 		{"security.nesting", plan.FieldDiff{Field: "config[security.nesting]", New: "true"}, []string{"security.nesting"}},
 		{"security.idmap.isolated", plan.FieldDiff{Field: "config[security.idmap.isolated]", New: "true"}, []string{"security.idmap.isolated"}},
 		{"security.syscalls.deny_default", plan.FieldDiff{Field: "config[security.syscalls.deny_default]", New: "true"}, []string{"security.syscalls.deny_default"}},
+		{"security.seccomp", plan.FieldDiff{Field: "config[security.seccomp]", New: "false"}, []string{"security.seccomp"}},
+		{"raw.seccomp", plan.FieldDiff{Field: "config[raw.seccomp]", New: "2"}, []string{"raw.seccomp"}},
+		{"environment.FOO", plan.FieldDiff{Field: "config[environment.FOO]", New: "bar"}, []string{"environment.FOO"}},
+		{"limits.kernel.nofile", plan.FieldDiff{Field: "config[limits.kernel.nofile]", New: "1024"}, []string{"limits.kernel.nofile"}},
+		{"linux.sysctl.net.ipv4.ip_forward", plan.FieldDiff{Field: "config[linux.sysctl.net.ipv4.ip_forward]", New: "1"}, []string{"linux.sysctl.net.ipv4.ip_forward"}},
+		// Unclassified provider keys are warning-only (no guessed restart).
+		{"raw.dnsmasq", plan.FieldDiff{Field: "config[raw.dnsmasq]", New: "dhcp-range=..."}, nil},
+		{"unknown security key", plan.FieldDiff{Field: "config[security.future_knob]", New: "1"}, nil},
 		// Verified hot-applied by LXD 5.21.11 (and Incus source): must not restart.
 		{"raw.apparmor", plan.FieldDiff{Field: "config[raw.apparmor]", New: "deny /tmp/x w,"}, nil},
 		{"limits.cpu", plan.FieldDiff{Field: "config[limits.cpu]", New: "2"}, nil},
-		{"environment.FOO", plan.FieldDiff{Field: "config[environment.FOO]", New: "bar"}, nil},
 		{"boot.autostart", plan.FieldDiff{Field: "config[boot.autostart]", New: "true"}, nil},
 		{"user.foo", plan.FieldDiff{Field: "config[user.foo]", New: "bar"}, nil},
 		// Ownership-only diffs change no value: nothing is pending.
@@ -109,6 +116,9 @@ func TestReconciler_RestartRequiredConfig_SchedulesRestart(t *testing.T) {
 		{"security.idmap.isolated", "security.idmap.isolated", "true", true},
 		{"security.syscalls.deny_default", "security.syscalls.deny_default", "true", true},
 		{"raw.apparmor is live", "raw.apparmor", "deny /tmp/x w,", false},
+		{"environment is start-only", "environment.FOO", "bar", true},
+		{"limits.kernel is start-only", "limits.kernel.nofile", "1024", true},
+		{"linux.sysctl is start-only", "linux.sysctl.net.ipv4.ip_forward", "1", true},
 		{"limits.cpu is live", "limits.cpu", "2", false},
 	}
 	for _, tc := range tests {
@@ -256,5 +266,28 @@ func TestReconciler_PendingIdmapChange_NoDuplicateWarningWhenRestartScheduled(t 
 		if strings.Contains(w, "pending idmap change") {
 			t.Fatalf("did not expect a duplicate pending-idmap warning: %v", p.Warnings)
 		}
+	}
+}
+
+// TestReconciler_UnclassifiedRawConfig_WarnsWithoutRestart asserts the review
+// outcome for unknown provider keys (issue #69): lxm never guesses a restart,
+// but it warns that the provider may only apply the key at start.
+func TestReconciler_UnclassifiedRawConfig_WarnsWithoutRestart(t *testing.T) {
+	p := computeWithConfig(t, "container", "Running", map[string]string{"raw.dnsmasq": "dhcp-range=10.0.0.10,10.0.0.20"})
+	step := p.Steps[0]
+	if step.Action != "update" {
+		t.Fatalf("expected update, got %q", step.Action)
+	}
+	if step.PowerTransition != "" {
+		t.Fatalf("unclassified key must not schedule a guessed restart, got %q", step.PowerTransition)
+	}
+	found := false
+	for _, w := range p.Warnings {
+		if strings.Contains(w, "raw.dnsmasq") && strings.Contains(w, "not classified") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected an unclassified-key advisory, got %v", p.Warnings)
 	}
 }

@@ -75,6 +75,7 @@ type FakeDriver struct {
 
 	// Custom hook overrides
 	GetInstanceFunc             func(name string) (*provider.Instance, string, error)
+	ListInstancesFunc           func() ([]provider.Instance, error)
 	GetInstanceAddressesFunc    func(name string) ([]provider.InstanceAddress, error)
 	CreateInstanceFunc          func(req provider.InstanceCreateRequest) error
 	UpdateInstanceFunc          func(name string, req provider.InstanceUpdateRequest, etag string) error
@@ -359,6 +360,10 @@ func (f *FakeDriver) GetInstance(ctx context.Context, name string) (*provider.In
 func (f *FakeDriver) ListInstances(ctx context.Context) ([]provider.Instance, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	if f.ListInstancesFunc != nil {
+		return f.ListInstancesFunc()
+	}
 
 	result := make([]provider.Instance, 0, len(f.Instances))
 	for _, inst := range f.Instances {

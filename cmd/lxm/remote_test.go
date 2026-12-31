@@ -293,3 +293,38 @@ func TestRemoteCLI_AddInsecure_UnreachableServerSucceeds(t *testing.T) {
 		t.Errorf("expected empty ServerFingerprint when --insecure is set, got %q", entry.ServerFingerprint)
 	}
 }
+
+// TestRemoteCLI_JSONSingleDocumentForAllVerbs pins the issue #70 audit: every
+// remote subcommand under --format json must emit exactly one lxm/result/v1
+// document, even though add/remove/set-default/set-project print human text in
+// text mode.
+func TestRemoteCLI_JSONSingleDocumentForAllVerbs(t *testing.T) {
+	t.Setenv("LXM_CONFIG_DIR", t.TempDir())
+	driver := fake.New()
+
+	verbs := [][]string{
+		{"remote", "add", "lab", "unix:///run/incus/unix.socket", "--provider", "incus"},
+		{"remote", "set-project", "lab", "dev"},
+		{"remote", "set-default", "lab"},
+		{"remote", "remove", "lab"},
+	}
+	for _, args := range verbs {
+		var stdout, stderr bytes.Buffer
+		full := append([]string{"--format", "json"}, args...)
+		if code := run(full, &stdout, &stderr, driver); code != 0 {
+			t.Fatalf("%v: exit %d, stderr=%s", args, code, stderr.String())
+		}
+		dec := json.NewDecoder(strings.NewReader(stdout.String()))
+		var doc map[string]any
+		if err := dec.Decode(&doc); err != nil {
+			t.Fatalf("%v: stdout is not valid single JSON: %v\n%s", args, err, stdout.String())
+		}
+		if err := dec.Decode(new(map[string]any)); err != io.EOF {
+			t.Fatalf("%v: emitted more than one JSON document: %v", args, err)
+		}
+		results, ok := doc["results"].([]any)
+		if !ok || len(results) != 1 {
+			t.Fatalf("%v: expected exactly one results[] entry, got %v", args, doc["results"])
+		}
+	}
+}

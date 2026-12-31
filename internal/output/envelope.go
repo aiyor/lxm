@@ -38,6 +38,13 @@ type Envelope struct {
 // PlanSummary represents the plan summary structure within the envelope.
 type PlanSummary struct {
 	Summary map[string]int `json:"summary"`
+	// SHA256 is the deterministic plan digest (issue #71), emitted by
+	// plan/diff/apply so a reviewed plan can be bound to `apply
+	// --expect-plan-sha256`. Additive.
+	SHA256 string `json:"sha256,omitempty"`
+	// Offline marks a plan computed without reading live provider state
+	// (issue #71). Additive; omitted for live plans.
+	Offline bool `json:"offline,omitempty"`
 	// SummaryDetails is the additive per-plane breakdown of Summary
 	// (instance/network/raw-OVS counters, issue #47 D2). Omitted for fleets
 	// with no network or raw-OVS steps so their envelopes stay byte-identical.
