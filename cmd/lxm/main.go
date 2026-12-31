@@ -209,13 +209,14 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 		if lastApplyReport != nil {
 			for _, r := range lastApplyReport.Results {
 				env.Results = append(env.Results, output.ResultItem{
-					Container:      r.Container,
-					Action:         r.Action,
-					Changed:        r.Changed,
-					OK:             r.OK,
-					DurationMS:     r.DurationMS,
-					RecipesRun:     r.RecipesRun,
-					RecipesSkipped: r.RecipesSkipped,
+					Container:       r.Container,
+					Action:          r.Action,
+					Changed:         r.Changed,
+					OK:              r.OK,
+					DurationMS:      r.DurationMS,
+					RecipesRun:      r.RecipesRun,
+					RecipesSkipped:  r.RecipesSkipped,
+					PowerTransition: r.PowerTransition,
 				})
 			}
 			for _, n := range lastApplyReport.NetworkResults {

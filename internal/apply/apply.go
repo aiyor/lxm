@@ -44,6 +44,11 @@ type ContainerResult struct {
 	// RecipesSkipped counts declared recipes that did not execute (unchanged
 	// digest, noop plan action, or deferred on a stopped instance).
 	RecipesSkipped int `json:"recipes_skipped,omitempty"`
+	// PowerTransition mirrors the plan step's power transition (start/stop/
+	// restart) so machine callers can see that apply restarted the instance
+	// for a restart-required config change (issue #69). Additive: omitted when
+	// the step has no transition.
+	PowerTransition string `json:"power_transition,omitempty"`
 }
 
 // NetworkResult records the execution outcome for a single network step
@@ -603,10 +608,11 @@ func (e *defaultExecutor) isNotFound(err error) bool {
 
 func (e *defaultExecutor) executeStep(ctx context.Context, step plan.Step, opts ApplyOpts) (ContainerResult, *ErrorInfo, []string) {
 	res := ContainerResult{
-		Container: step.Container,
-		Action:    step.Action,
-		Changed:   step.Changed,
-		OK:        true,
+		Container:       step.Container,
+		Action:          step.Action,
+		Changed:         step.Changed,
+		OK:              true,
+		PowerTransition: step.PowerTransition,
 	}
 
 	select {

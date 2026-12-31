@@ -284,3 +284,28 @@ func shortDigest(digest string) string {
 	}
 	return digest
 }
+
+// printTransitionsSection writes the deterministic `Transitions:` block for a
+// plan whose steps carry a power transition. It returns true when it printed
+// anything (issue #69): a restart scheduled for a restart-required config
+// change used to be invisible in text output even though the JSON plan carried
+// power_transition. Ordering is the plan's step order, so the block is stable.
+func printTransitionsSection(w io.Writer, steps []plan.Step) bool {
+	var lines []string
+	for _, step := range steps {
+		switch step.PowerTransition {
+		case "restart":
+			lines = append(lines, fmt.Sprintf("  restart %s", step.Container))
+		case "start", "stop":
+			lines = append(lines, fmt.Sprintf("  %s %s", step.PowerTransition, step.Container))
+		}
+	}
+	if len(lines) == 0 {
+		return false
+	}
+	fmt.Fprintf(w, "Transitions: %d step(s)\n", len(lines))
+	for _, line := range lines {
+		fmt.Fprintln(w, line)
+	}
+	return true
+}

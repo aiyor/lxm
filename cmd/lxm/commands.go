@@ -583,6 +583,7 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 			if opts.format == "text" {
 				fmt.Fprintln(stdout, formatPlanSummaryLine(combinedPlan.Summary, len(selectedConfigs)))
 				printRecipeSection(stdout, combinedPlan.Steps)
+				printTransitionsSection(stdout, combinedPlan.Steps)
 				if len(combinedPlan.NetworkSteps) > 0 {
 					fmt.Fprintf(stdout, "Network: %d step(s)\n", len(combinedPlan.NetworkSteps))
 					for _, step := range combinedPlan.NetworkSteps {

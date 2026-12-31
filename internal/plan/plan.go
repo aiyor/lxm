@@ -499,6 +499,13 @@ func (r *defaultReconciler) Compute(manifest *config.Config, live map[string]*In
 			})
 		} else if liveState == "running" && (hasVMConfigDiff(diffs) || hasDiskRestartDiff(diffs)) {
 			step.PowerTransition = "restart"
+		} else if liveState == "running" && isContainerManifest(manifest) && hasContainerConfigRestartDiff(diffs) {
+			// Restart-required container config: the daemon accepts the update
+			// but only applies these keys at the next start (issue #69). Make
+			// the restart part of the plan so a following `0 noop` plan really
+			// means the declared runtime configuration is in effect.
+			step.PowerTransition = "restart"
+			plan.Warnings = append(plan.Warnings, restartRequiredConfigWarning(manifest.Name, RestartRequiredContainerConfigKeys(diffs)))
 		}
 	case powerStateChanged:
 		step.Changed = true
@@ -513,6 +520,13 @@ func (r *defaultReconciler) Compute(manifest *config.Config, live map[string]*In
 	default:
 		step.Action = "noop"
 		step.Changed = false
+	}
+
+	// A provider-recorded idmap change means the running container still has
+	// the old namespace even when the config already matches the manifest
+	// (issue #69): warn instead of claiming a silent `0 noop` convergence.
+	if liveState == "running" && isContainerManifest(manifest) && step.PowerTransition != "restart" && IdmapRestartPending(liveInst) {
+		plan.Warnings = append(plan.Warnings, pendingIdmapWarning(manifest.Name))
 	}
 
 	// Recipe updates for an existing instance
