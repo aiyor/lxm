@@ -11,6 +11,7 @@ import (
 	"github.com/aiyor/lxm/internal/plan"
 	"github.com/aiyor/lxm/internal/provider"
 	"github.com/aiyor/lxm/internal/provider/remote"
+	"gopkg.in/yaml.v3"
 )
 
 // previewLiveState is the resolved provider state a preview command (plan,
@@ -238,6 +239,15 @@ func previewTargetingDeclared(opts *cmdOptions, configs []*config.Config) bool {
 // temporary file lives in the manifest's own directory so relative `include:`/
 // `base:` references resolve exactly as they will for plan/apply.
 func validateCompiledManifest(sourcePath string, migrated []byte) error {
+	// Base manifests (`base: true`) are intentionally not standalone-loadable:
+	// plan/apply never validate them alone, and the docs CI gate compiles them
+	// individually. MigrateManifest already validated their structure.
+	var probe struct {
+		Base bool `yaml:"base"`
+	}
+	if err := yaml.Unmarshal(migrated, &probe); err == nil && probe.Base {
+		return nil
+	}
 	dir := filepath.Dir(sourcePath)
 	tmp, err := os.CreateTemp(dir, ".lxm-compile-*.yaml")
 	if err != nil {

@@ -657,11 +657,14 @@ func (d *Driver) PublishImage(ctx context.Context, req provider.ImagePublishRequ
 	if err != nil {
 		return nil, err
 	}
+	waitErr := common.WaitOpContext(ctx, op)
+	// Metadata (including the produced fingerprint) is only populated once the
+	// operation has settled, so read it after the wait — on success and on the
+	// duplicate-image failure path alike.
 	var metadata map[string]any
 	if op != nil {
 		metadata = op.Get().Metadata
 	}
-	waitErr := common.WaitOpContext(ctx, op)
 	fingerprint, _ := metadata["fingerprint"].(string)
 	if waitErr != nil && fingerprint != "" {
 		// The daemon can refuse to create an image that already exists (for
