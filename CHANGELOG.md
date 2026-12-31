@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.14.0](https://github.com/aiyor/lxm/compare/v1.13.0...v1.14.0) (2026-12-31)
+
+
+### Features
+
+* resolve open issues [#66](https://github.com/aiyor/lxm/issues/66)–[#75](https://github.com/aiyor/lxm/issues/75) (v1.14.0) ([6b6b9e8](https://github.com/aiyor/lxm/commit/6b6b9e88f93db5f8406284fc02a6d7ee8683465b))
+
 ## [1.13.0](https://github.com/aiyor/lxm/compare/v1.12.0...v1.13.0) (2026-12-20)
 
 
