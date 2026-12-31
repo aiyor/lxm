@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -50,6 +49,7 @@ func registerCommands(rootCmd *cobra.Command, opts *cmdOptions, ctx context.Cont
 	rootCmd.AddCommand(newVSwitchCmd(opts, ctx, stdout, stderr, getSvc, logger))
 	rootCmd.AddCommand(newRemoteCmd(opts, ctx, stdout, stderr, logger))
 	rootCmd.AddCommand(newImageCmd(opts, ctx, stdout, stderr, getSvc, logger))
+	rootCmd.AddCommand(newFileCmd(opts, ctx, stdout, stderr, getSvc, logger))
 	rootCmd.AddCommand(newVerifyCmd(opts, ctx, stdout, stderr, getSvc, logger))
 	rootCmd.AddCommand(newOvsCmd(opts, ctx, stdout, stderr, logger))
 }
@@ -2053,13 +2053,24 @@ func newDoctorCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 			var checks []string
 			var warnings []string
 
+			// Provider-awareness facts for the issue #73 diagnostics. They are
+			// populated only when a provider connection exists.
+			doctorProv := provider.ProviderType("")
+			doctorLocal := true
+			var doctorServerFacts *provider.ServerInfo
 			if !opts.skipRemote {
 				svc, err := getSvc()
 				if err != nil {
 					return err
 				}
-				_ = svc
-				checks = append(checks, "[OK] LXD socket reachable")
+				doctorProv = svc.ProviderType()
+				doctorLocal = svc.IsLocalEndpoint()
+				checks = append(checks, fmt.Sprintf("[OK] %s socket reachable", doctorProviderName(doctorProv)))
+				if info, infoErr := svc.GetServerInfo(ctx); infoErr == nil {
+					doctorServerFacts = info
+				} else {
+					checks = append(checks, "[INFO] Provider server environment unavailable for AppArmor diagnostics")
+				}
 
 				// Bridge network-ACL capability probe (§7.5): the network_acl
 				// extension's 4.10 floor reflects its OVN origin; bridge ACL
@@ -2169,34 +2180,39 @@ func newDoctorCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 				if ovsCfg, ovsLoadErr := ovsConfigFromDir(targetDir, logger); ovsLoadErr == nil && ovsCfg != nil && len(ovsCfg.Bridges) > 0 {
 					runOvsDoctor(ctx, svc, ovsCfg, &checks, &warnings)
 				}
-			} else {
-				checks = append(checks, "[SKIP] Remote LXD socket check skipped")
-			}
-
-			// Check lxd group membership
-			currentUser, uErr := user.Current()
-			if uErr == nil {
-				lxdGroup, gErr := user.LookupGroup("lxd")
-				if gErr == nil {
-					gids, _ := currentUser.GroupIds()
-					inGroup := false
-					for _, gid := range gids {
-						if gid == lxdGroup.Gid {
-							inGroup = true
-							break
-						}
-					}
-					if inGroup || currentUser.Uid == "0" {
-						checks = append(checks, "[OK] lxd group membership")
-					} else {
-						warnings = append(warnings, fmt.Sprintf("User %s is not in 'lxd' group (gid %s)", currentUser.Username, lxdGroup.Gid))
-						checks = append(checks, "[WARN] lxd group membership")
-					}
+				// Incus 6.0.x + Linux 7.0+ AppArmor label-stacking advisory
+				// (issue #73). No false positives for LXD, older kernels,
+				// fixed Incus versions or disabled AppArmor.
+				facts := doctorFacts{
+					ProviderType: doctorProv,
+					Local:        doctorLocal,
+				}
+				if doctorServerFacts != nil {
+					facts.ServerVersion = doctorServerFacts.ServerVersion
+					facts.KernelVersion = doctorServerFacts.KernelVersion
+				}
+				if doctorLocal {
+					facts.AppArmorEnabled, facts.AppArmorKnown = doctorAppArmorEnabled()
 				} else {
-					checks = append(checks, "[SKIP] Group 'lxd' not found on host system")
+					facts.AppArmorKnown = false
+				}
+				if advCheck, advWarning := appArmorStackingAdvisory(facts, countContainersWithoutRawApparmor(targetDir)); advCheck != "" {
+					checks = append(checks, advCheck)
+					if advWarning != "" {
+						warnings = append(warnings, advWarning)
+					}
 				}
 			} else {
-				checks = append(checks, "[SKIP] Unable to inspect current user group membership")
+				checks = append(checks, "[SKIP] Remote provider socket check skipped")
+			}
+
+			// Provider-aware host group membership (issue #73): lxd on LXD,
+			// incus-admin on Incus. Host-local by nature, so a remote invocation
+			// reports SKIP with the reason instead of a wrong warning.
+			groupCheck, groupWarning := checkProviderGroup(doctorProv, doctorLocal)
+			checks = append(checks, groupCheck)
+			if groupWarning != "" {
+				warnings = append(warnings, groupWarning)
 			}
 
 			// Check kernel idmapped mounts
@@ -2252,6 +2268,12 @@ func newDoctorCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 					checks = append(checks, "[OK] All discovered configs migrated to lxm/config/v2")
 				}
 			}
+
+			// Machine interface (issue #73): checks[] + warnings[] are emitted
+			// by main.go for --format json; text keeps the historical line
+			// format byte-for-byte.
+			lastDoctorChecks = parseDoctorChecks(checks)
+			lastCommandWarnings = append(lastCommandWarnings, warnings...)
 
 			if opts.format == "text" {
 				fmt.Fprintln(stdout, "Running lxm doctor diagnostic checks...")

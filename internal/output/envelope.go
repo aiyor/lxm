@@ -33,9 +33,13 @@ type Envelope struct {
 	// RemoteCertificates reports client-certificate facts per remote for
 	// `lxm remote cert-status` (issue #74). Additive.
 	RemoteCertificates []RemoteCertInfo `json:"remote_certificates,omitempty"`
-	Warnings           []string         `json:"warnings"`
-	Errors             []ErrorInfo      `json:"errors"`
-	ExitCode           int              `json:"exit_code"`
+	// Checks is the additive diagnostic-check list for `lxm doctor --format
+	// json` (issue #73): text output keeps the existing line format, machine
+	// callers get status + message.
+	Checks   []DoctorCheck `json:"checks,omitempty"`
+	Warnings []string      `json:"warnings"`
+	Errors   []ErrorInfo   `json:"errors"`
+	ExitCode int           `json:"exit_code"`
 }
 
 // PlanSummary represents the plan summary structure within the envelope.
@@ -139,6 +143,12 @@ type RemoteInfo struct {
 	Protocol    string `json:"protocol,omitempty"`
 	Default     bool   `json:"default,omitempty"`
 	Fingerprint string `json:"server_fingerprint,omitempty"`
+}
+
+// DoctorCheck is one diagnostic line reported by `lxm doctor` (issue #73).
+type DoctorCheck struct {
+	Status  string `json:"status"` // OK | WARN | SKIP | INFO
+	Message string `json:"message"`
 }
 
 // RemoteCertInfo describes one remote's client-certificate state

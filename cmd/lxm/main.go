@@ -38,6 +38,7 @@ var (
 	lastRemoteList      map[string]output.RemoteInfo
 	lastDefaultRemote   string
 	lastRemoteCerts     []output.RemoteCertInfo
+	lastDoctorChecks    []output.DoctorCheck
 )
 
 type exitError struct {
@@ -77,6 +78,7 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 	lastRemoteList = nil
 	lastDefaultRemote = ""
 	lastRemoteCerts = nil
+	lastDoctorChecks = nil
 
 	var opts *cmdOptions
 
@@ -261,6 +263,9 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 		}
 		if len(lastRemoteCerts) > 0 {
 			env.RemoteCertificates = lastRemoteCerts
+		}
+		if len(lastDoctorChecks) > 0 {
+			env.Checks = lastDoctorChecks
 		}
 
 		if lastComputedPlan != nil && len(lastComputedPlan.Warnings) > 0 {
