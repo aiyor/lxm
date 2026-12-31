@@ -1319,7 +1319,7 @@ func TestRun_FormatJSON_SingleDocument(t *testing.T) {
 
 	t.Run("plan --format json single document and command resolution", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
-		code := run([]string{"--dry-run", "plan", cfgFile, "--format", "json"}, &stdout, &stderr, nil)
+		code := run([]string{"--dry-run", "plan", cfgFile, "--offline", "--format", "json"}, &stdout, &stderr, nil)
 		if code != 0 {
 			t.Fatalf("plan returned %d, want 0", code)
 		}

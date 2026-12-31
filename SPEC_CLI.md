@@ -162,7 +162,7 @@ preview remains available and is marked `plan.offline` with a deterministic warn
 
 **Plan digest (issue #71).** `plan`/`diff` print `Plan SHA-256: <hex>` as the final text line and
 expose `plan.sha256` in JSON. The digest covers every executable plane (instance/network/OVS/route
-steps and their payloads) plus `plan.targeting`, and excludes volatile fields (`etag`,
+steps and their payloads) plus `plan.targeting`/`plan.force`, and excludes volatile fields (`etag`,
 `config_base_dir`, warnings/checks, `wait`/`wait_policy`, recipe-preview annotations) as documented
 in [`SPEC_RESULT.md`](SPEC_RESULT.md) §2. `lxm apply --expect-plan-sha256 <hex>` binds a reviewed
 plan to the apply that executes it.
@@ -347,6 +347,10 @@ lxm apply <file|dir> [--name N] [--rename-to NAME] [--prune] [--no-start] [--job
   * `--expect-plan-sha256 <hex>` (issue #71): abort with `PROVIDER_ERROR` (exit `4`) before any
     mutation unless the freshly computed plan's digest equals the reviewed one; a malformed digest
     is `USAGE_ERROR` (exit `2`). The digest is printed/`plan.sha256`-carried by `plan`/`diff`.
+    `plan.targeting` and `plan.force` are hashed: review a forced apply with `plan --force` (a plain
+    plan's digest is rejected by `apply --force`), and `--expect-plan-sha256` is refused together
+    with `--no-start` (exit `2`) because a reviewed plan cannot express the post-apply power
+    suppression. `--rename-to` is apply-only and likewise cannot be bound.
   * `--yes`/`-y`, `--auto-approve`: approve a destructive plan without the interactive gate.
 
 **Mount-source validation (issue #53).** Mount sources are member-relative. `apply` validates them
@@ -630,7 +634,7 @@ lxm remote set-project <name> <project>
 
 # Inspect client-certificate expiry and rotate a per-remote credential
 lxm remote cert-status [name]
-lxm remote rotate-cert <name> [--cert-validity 365d]
+lxm remote rotate-cert <name> --force [--cert-validity 365d]
 ```
 
 **Trust and credentials (issue #74).**
@@ -650,9 +654,12 @@ lxm remote rotate-cert <name> [--cert-validity 365d]
   `remote_certificates[]` JSON; expiry is advisory, exit `0`). `remote rotate-cert` performs safe
   two-phase rotation: the still-trusted old pair enrolls the replacement on the server, copying
   `restricted`/`projects`/`name` so a restricted credential cannot silently become full-admin; only
-  then are the local files swapped, keeping `.bak.<unixts>` copies. Remotes using the shared pair are
-  refused (rotating it would break every remote that shares it) — re-add with `--per-remote-cert`.
-  The server must trust the new certificate; the command prints the old fingerprint to remove.
+  then are the local files swapped, keeping `.bak.<unixts>` copies. It requires `--force` because it
+  replaces credential files, and validates the generated pair before enrolling/swapping. Remotes
+  using the shared pair are refused (rotating it would break every remote that shares it) — re-add
+  with `--per-remote-cert`. Rotation does **not** revoke the old certificate on the server: the
+  command prints the old fingerprint to remove, and `remote remove` leaves local key material in
+  place (it never deletes certificates). The server must trust the new certificate.
 * `remote list`/`add`/`remove`/`set-default`/`set-project` emit exactly one JSON document in JSON
   mode (mutations report a `results[]` entry instead of human text).
 

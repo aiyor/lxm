@@ -1589,6 +1589,22 @@ lab store (dry-run/refusal paths only). These gaps are recorded rather than clai
   `lxm disk gc` to reclaim orphans.
 * **Image publish requires a stopped instance** unless `--stop`/`--force-stop` is passed; the
   instance is left stopped (retained behaviour of the provider publish).
+* **Root-equivalent guest file mutations:** `lxm file push|pull` write/read arbitrary paths inside
+  an instance as root through the provider file API. They are imperative commands (not reconciled by
+  plan/apply) and must be treated as privileged operations; `pull` refuses directories/symlinks and
+  writes locally via temp+rename, and a guest file mode is applied to newly created local files.
+  Incus emits a create-only-attributes warning because it lacks the modify-permissions extension.
+* **Script delivery needs a writable guest `/tmp`:** `lxm script`/`lxm run`/recipes push the body to a
+  mode-0700 temporary file under `/tmp` (owner = target uid) and remove it on every path. Guests with
+  a read-only `/tmp` cannot execute scripts; output is not truncated on either stream.
+* **Image publish exposes the instance:** publishing copies the instance's entire root filesystem
+  into the provider image store (readable to image-store consumers), and the instance is left
+  stopped unless it already was. Delete gates (`--force`) are the only protection against removing a
+  shared/golden image.
+* **Rotation is not revocation / insecure visibility:** `lxm remote rotate-cert` enrolls the new
+  certificate but does not revoke the old one server-side (the old fingerprint is printed for manual
+  removal), `lxm remote remove` leaves local certificate/key files in place, and an `insecure: true`
+  remote is recorded in `remotes.yaml` without a connect-time warning in this release.
 * **New commands/flags:** `lxm file push|pull`, `lxm image publish|delete`,
   `lxm remote cert-status|rotate-cert`, `lxm remote add --server-fingerprint/--per-remote-cert/
   --client-cert/--client-key/--cert-validity`, `lxm plan|diff --offline`,

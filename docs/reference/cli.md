@@ -939,7 +939,7 @@ Usage:
 | `--cert-validity string` | Lifetime for a generated per-remote certificate (e.g. `365d`, `8760h`; default `3650d`). Requires `--per-remote-cert`; bounded to 1 day – 3650 days. |
 | `--client-cert string` | Existing client certificate path to use for this remote (requires `--client-key`). |
 | `--client-key string` | Existing client key path to use for this remote (requires `--client-cert`). The key must not be group/other-readable. |
-| `--insecure` | Disable TLS certificate verification (cannot be combined with certificate or fingerprint pinning, `--accept-certificate`, or `--token`). |
+| `--insecure` | Disable TLS certificate verification (cannot be combined with certificate or fingerprint pinning, `--accept-certificate`, or `--token`). Insecure remotes are recorded in `remotes.yaml` with `insecure: true` and are not otherwise warned about at connect time in this release — audit `lxm remote list`/the file before trusting a host. |
 | `--per-remote-cert` | Generate a dedicated client certificate pair for this remote under `<config>/certs/` (`<remote>.crt`/`<remote>.key`, key mode 0600). |
 | `--project string` | Default project for this remote (default `"default"`). |
 | `--provider string` | Server provider type (`incus`, `lxd`) (default `"incus"`). |
@@ -991,12 +991,16 @@ Usage:
 | Flag | Description |
 |---|---|
 | `--cert-validity string` | Lifetime for the replacement certificate (e.g. `365d`, `8760h`; default `3650d`). |
+| `--force` | **Required.** Confirm replacing the remote's credential files. |
 
 Rotates **one per-remote** client certificate safely: the current (still trusted) certificate
 enrolls the replacement on the server first — copying its trust record so a restricted credential
 never silently becomes full-admin — and the local pair is swapped only after the server accepted it.
-The previous files are kept next to the new pair as `<name>.crt.bak.<unixts>` /
-`<name>.key.bak.<unixts>` and are reported, so a failed re-trust is recoverable.
+`--force` is required because the command replaces credential files. The generated pair is
+validated before it is enrolled and before the swap. The previous files are kept next to the new
+pair as `<name>.crt.bak.<unixts>` / `<name>.key.bak.<unixts>` and are reported, so a failed re-trust
+is recoverable. Rotation does **not** revoke the old certificate on the server (see below);
+`lxm remote remove` likewise leaves local certificate/key material in place rather than deleting it.
 
 **Rotating a remote that uses the shared `~/.config/lxm/client.{crt,key}` pair is refused with exit
 `2`** in this release: that pair is used by every remote that has no per-remote pair, so rotating it

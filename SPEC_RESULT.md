@@ -412,13 +412,22 @@ Fleets that declare `ovs:` (issue #26) extend the plan and result blocks:
 These fields are additive to `lxm/result/v1`; omitted unless the owning command ran, so existing
 consumers see byte-identical JSON.
 
+* **`plan.targeting`** (`object`, `omitempty`, issue #71): `{provider, remote, project, target}` —
+  the provider plane the plan and digest were computed against; included in `sha256`.
+* **`plan.force`** (`bool`, `omitempty`, issue #71): `true` when the plan was computed with `--force`.
+  It is part of `sha256`, so a digest reviewed from a plain `plan` is rejected by
+  `apply --force` (and vice versa): run `plan --force` to review a forced apply.
 * **`plan.sha256`** (`string`, `omitempty`, issue #71): deterministic SHA-256 of the plan's
   executable content (`lxm/plan-digest/v1`). `lxm apply --expect-plan-sha256 <hex>` compares the
   fresh plan's digest before mutating and aborts with `PROVIDER_ERROR` (exit 4) on mismatch or
   `USAGE_ERROR` (exit 2) on a malformed digest. Excluded from the digest: `steps[].etag`,
   `steps[].config_base_dir`, the manifest path, warnings/checks, `plan.offline`/`plan.sha256`
   itself, `steps[].wait`/`wait_policy` (apply's `--wait` does not change mutations), and the
-  recipe-preview annotations `action`/`reason`/`changed` (`apply --force` is hash-authoritative).
+  recipe-preview annotations `action`/`reason`/`changed` (force is bound via `plan.force`, so a
+  forced apply must be reviewed with `plan --force`). `apply --expect-plan-sha256` combined with
+  `--no-start` is refused with `USAGE_ERROR` (exit 2): a reviewed plan cannot express the
+  post-apply power suppression. `diff` prints a single-instance-plane digest only (not a fleet
+  digest).
   `plan.targeting{provider,remote,project,target}` **is** included, so a digest reviewed against one
   plane cannot authorize another.
 * **`plan.offline`** (`bool`, `omitempty`, issue #71): `true` only for the explicit

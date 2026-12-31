@@ -92,10 +92,11 @@ For automation, use `--format json`: one envelope with `remote_certificates[]` c
 ### 4. Rotate a per-remote certificate safely
 
 ```console
-$ lxm remote rotate-cert prod --cert-validity 365d
+$ lxm remote rotate-cert prod --force --cert-validity 365d
 ```
 
-On success the text output names the new certificate path, the previous pair kept as
+`--force` is required: the command replaces the credential files. On success the text output names
+the new certificate path, the previous pair kept as
 `<name>.crt.bak.<unixts>` / `<name>.key.bak.<unixts>`, and the server trust record the replacement
 inherited (fingerprint, `restricted`, `projects`), then reminds you to remove the old certificate
 from the server's trust store.
