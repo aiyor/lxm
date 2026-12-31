@@ -371,6 +371,23 @@ import (
 	ports?:   [...string]
 })
 
+// Scoped external egress from a group (issue #75): the symmetric counterpart
+// of ingress_allow, meaningful for internet: false groups.
+#EgressAllowObjAuthoring: close({
+	from:        string
+	destination: string
+	protocol?:   string
+	ports?:      [...string]
+})
+
+// Defaults/canonicalization are materialized Go-side in LoadConfig.
+#EgressAllowObjResolved: close({
+	from:        string
+	destination: string
+	protocol:    "tcp" | "udp"
+	ports?:      [...string]
+})
+
 // ============================================================================
 // Raw Open vSwitch provider (OVS-SPEC, issue #26)
 //
@@ -637,6 +654,7 @@ import (
 		internal_cidrs?: [...string]
 		allow:           [...#PolicyRuleAuthoring]
 		ingress_allow?:  [...#IngressAllowObjAuthoring]
+		egress_allow?:   [...#EgressAllowObjAuthoring]
 	})
 
 	// Fleet-scoped raw Open vSwitch state owned outright by lxm (OVS-SPEC).
@@ -799,6 +817,7 @@ import (
 			direction: "both" | "egress"
 		})]
 		ingress_allow?: [...#IngressAllowObjResolved]
+		egress_allow?:  [...#EgressAllowObjResolved]
 	})
 
 	image_remotes?: {

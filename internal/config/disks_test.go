@@ -129,7 +129,9 @@ disks:
 	}
 }
 
-func TestLoadConfig_Disks_ContainerGuard(t *testing.T) {
+// TestLoadConfig_Disks_ContainerFilesystemAccepted covers issue #72: a
+// container may attach a filesystem custom volume at a path.
+func TestLoadConfig_Disks_ContainerFilesystemAccepted(t *testing.T) {
 	path := writeDiskManifest(t, `
 schema: lxm/config/v2
 name: web
@@ -139,12 +141,65 @@ disks:
   - name: data
     size: 100GiB
     path: /var/lib/data
+  - name: shared
+    source: shared-vol
+    path: /srv/shared
+    readonly: true
+`)
+	conf, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("container filesystem disks should be accepted: %v", err)
+	}
+	if len(conf.Disks) != 2 {
+		t.Fatalf("expected 2 disks, got %+v", conf.Disks)
+	}
+	if conf.Disks[0].Source != "web-data" || !conf.Disks[0].Managed {
+		t.Fatalf("managed disk not normalized: %+v", conf.Disks[0])
+	}
+}
+
+// TestLoadConfig_Disks_ContainerBlockModeRejected: block-mode devices remain
+// VM-only (LXD rejects custom block volumes on containers).
+func TestLoadConfig_Disks_ContainerBlockModeRejected(t *testing.T) {
+	path := writeDiskManifest(t, `
+schema: lxm/config/v2
+name: web
+type: container
+image: ubuntu:24.04
+disks:
+  - name: wal
+    size: 20GiB
 `)
 	_, err := LoadConfig(path)
 	if err == nil {
-		t.Fatal("expected error for disks on a container")
+		t.Fatal("expected error for a block-mode disk on a container")
 	}
-	if !strings.Contains(err.Error(), `field "disks" is only supported for type: virtual-machine`) {
+	if !strings.Contains(err.Error(), "block-mode disks require type: virtual-machine") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+// TestLoadConfig_Disks_ContainerBusRejected: bus only applies to VM block
+// disks; a container filesystem volume has no bus.
+func TestLoadConfig_Disks_ContainerBusRejected(t *testing.T) {
+	path := writeDiskManifest(t, `
+schema: lxm/config/v2
+name: web
+type: container
+image: ubuntu:24.04
+disks:
+  - name: data
+    size: 20GiB
+    path: /var/lib/data
+    bus: nvme
+`)
+	_, err := LoadConfig(path)
+	if err == nil {
+		t.Fatal("expected error for bus on a container disk")
+	}
+	// The CUE authoring schema rejects bus+path first; the Go guard is the
+	// backstop for programmatic configs.
+	if !strings.Contains(err.Error(), "schema validation") && !strings.Contains(err.Error(), "bus is only supported") {
 		t.Errorf("unexpected error: %v", err)
 	}
 }

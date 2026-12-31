@@ -61,4 +61,20 @@ func appendMountShadowWarnings(p *Plan, manifest *config.Config) {
 			"mount path %q of instance %q (mount %d) is at or under %q, which the container's init commonly mounts as tmpfs; the mount may be shadowed and unreachable; use a path outside container-managed tmpfs (for example /opt/secrets or /etc/lxm/secrets)",
 			mountPath, manifest.Name, i, prefix))
 	}
+	// Container filesystem storage volumes (issue #72) are attached exactly like
+	// bind mounts and are shadowed by the same init tmpfs: warn for their path.
+	for i := range manifest.Disks {
+		d := &manifest.Disks[i]
+		if d.Status != "present" || d.Path == "" {
+			continue
+		}
+		cleanPath := path.Clean(d.Path)
+		prefix := mountShadowPrefix(cleanPath)
+		if prefix == "" {
+			continue
+		}
+		p.Warnings = append(p.Warnings, fmt.Sprintf(
+			"disk %q path %q of instance %q (disk %d) is at or under %q, which the container's init commonly mounts as tmpfs; the disk may be shadowed and unreachable; use a path outside container-managed tmpfs (for example /opt/data or /var/lib/lxm)",
+			d.Name, d.Path, manifest.Name, i, prefix))
+	}
 }

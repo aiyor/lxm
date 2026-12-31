@@ -37,6 +37,7 @@ var (
 	lastOvsResults      []output.OVSResult
 	lastRemoteList      map[string]output.RemoteInfo
 	lastDefaultRemote   string
+	lastRemoteCerts     []output.RemoteCertInfo
 )
 
 type exitError struct {
@@ -75,6 +76,7 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 	lastOvsResults = nil
 	lastRemoteList = nil
 	lastDefaultRemote = ""
+	lastRemoteCerts = nil
 
 	var opts *cmdOptions
 
@@ -256,6 +258,9 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 		if len(lastRemoteList) > 0 {
 			env.Remotes = lastRemoteList
 			env.DefaultRemote = lastDefaultRemote
+		}
+		if len(lastRemoteCerts) > 0 {
+			env.RemoteCertificates = lastRemoteCerts
 		}
 
 		if lastComputedPlan != nil && len(lastComputedPlan.Warnings) > 0 {

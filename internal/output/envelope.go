@@ -29,10 +29,13 @@ type Envelope struct {
 	Remotes map[string]RemoteInfo `json:"remotes,omitempty"`
 	// DefaultRemote is the configured default remote name, additive alongside
 	// Remotes (issue #70).
-	DefaultRemote string      `json:"default_remote,omitempty"`
-	Warnings      []string    `json:"warnings"`
-	Errors        []ErrorInfo `json:"errors"`
-	ExitCode      int         `json:"exit_code"`
+	DefaultRemote string `json:"default_remote,omitempty"`
+	// RemoteCertificates reports client-certificate facts per remote for
+	// `lxm remote cert-status` (issue #74). Additive.
+	RemoteCertificates []RemoteCertInfo `json:"remote_certificates,omitempty"`
+	Warnings           []string         `json:"warnings"`
+	Errors             []ErrorInfo      `json:"errors"`
+	ExitCode           int              `json:"exit_code"`
 }
 
 // PlanSummary represents the plan summary structure within the envelope.
@@ -136,6 +139,21 @@ type RemoteInfo struct {
 	Protocol    string `json:"protocol,omitempty"`
 	Default     bool   `json:"default,omitempty"`
 	Fingerprint string `json:"server_fingerprint,omitempty"`
+}
+
+// RemoteCertInfo describes one remote's client-certificate state
+// (`lxm remote cert-status`, issue #74).
+type RemoteCertInfo struct {
+	Remote            string `json:"remote"`
+	Certificate       string `json:"certificate"`
+	Key               string `json:"key,omitempty"`
+	Source            string `json:"source"` // per-remote | shared
+	CommonName        string `json:"common_name,omitempty"`
+	NotBefore         string `json:"not_before,omitempty"`
+	NotAfter          string `json:"not_after,omitempty"`
+	DaysRemaining     int    `json:"days_remaining"`
+	Expired           bool   `json:"expired"`
+	ServerFingerprint string `json:"server_fingerprint,omitempty"`
 }
 
 // NetworkResult represents an individual network-step operation result.
