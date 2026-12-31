@@ -250,8 +250,11 @@ optionally create or repoint image aliases, honouring --provider, --remote,
 The image is published by fingerprint first; aliases are written only after the
 publish succeeds, so a failed publish never deletes or repoints an existing
 alias. An existing alias is only repointed with --replace-alias. Publishing an
-unchanged stopped instance twice is idempotent: the same fingerprint is
-reported and changed is false.
+unchanged stopped instance twice is normally idempotent: when the daemon
+reproduces the fingerprint it is reported with changed=false. The fingerprint is
+content+metadata-derived, so provider-side metadata (and --property,
+--description, --compression) can yield a new fingerprint; changed is always
+computed from the observed result.
 
 --stop gracefully stops a running instance before publishing, --force-stop
 force-stops it; both leave the instance stopped. --dry-run previews the publish
@@ -514,7 +517,7 @@ without stopping the instance, publishing, or writing aliases.`,
 	cmd.Flags().StringArrayVar(&propertyVals, "property", nil, "Image property key=value; repeatable (e.g. --property os=Ubuntu)")
 	cmd.Flags().StringVar(&compression, "compression", "", "Compression algorithm forwarded to the provider (none|gzip|xz|zstd)")
 	cmd.Flags().BoolVar(&stopInstance, "stop", false, "Gracefully stop a running instance before publishing (it is left stopped)")
-	cmd.Flags().BoolVar(&forceStop, "force-stop", false, "Force-stop a running instance before publishing (implies --stop; left stopped)")
+	cmd.Flags().BoolVar(&forceStop, "force-stop", false, "Force-stop a running instance before publishing (mutually exclusive with --stop; left stopped)")
 	cmd.Flags().StringVar(&opts.format, "format", "text", "Output format (text|json)")
 	return cmd
 }

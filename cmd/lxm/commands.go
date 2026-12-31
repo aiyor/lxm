@@ -270,7 +270,8 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 			lastPlanDetails = finalizePlanSummary(combinedPlan)
 			lastComputedPlan = combinedPlan
 
-			combinedPlan.Targeting = effectivePlanTargeting(opts, loaded)
+			combinedPlan.Targeting = effectivePlanTargeting(opts, selectedConfigs)
+			combinedPlan.Force = opts != nil && opts.force
 			// Plan-digest binding (issue #71): compute the digest of the plan
 			// apply is about to execute, and — when the caller passed
 			// --expect-plan-sha256 — refuse to mutate anything unless it
@@ -279,6 +280,13 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 				return err
 			}
 			if opts.expectPlanSHA256 != "" {
+				// --no-start has no plan-side equivalent (plan cannot preview a
+				// post-apply power suppression), so binding it would be a silent
+				// bypass: a reviewed "start" digest would execute without the
+				// start. Refuse the combination instead of guessing.
+				if opts.noStart {
+					return &exitError{code: 2, err: fmt.Errorf("--expect-plan-sha256 cannot be combined with --no-start: the reviewed plan cannot express the post-apply power suppression; re-run without --no-start or without the digest")}
+				}
 				if err := checkExpectedPlanDigest(opts.expectPlanSHA256, combinedPlan); err != nil {
 					return err
 				}
@@ -581,6 +589,7 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 			lastComputedPlan = combinedPlan
 
 			combinedPlan.Targeting = effectivePlanTargeting(opts, selectedConfigs)
+			combinedPlan.Force = opts != nil && opts.force
 			// Offline marking (issue #71): a daemon-less preview must be
 			// unmistakable in both text and JSON.
 			combinedPlan.Offline = preview.offline
@@ -696,6 +705,7 @@ func newDiffCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 			lastComputedPlan = p
 
 			p.Targeting = effectivePlanTargeting(opts, []*config.Config{conf})
+			p.Force = opts != nil && opts.force
 			p.Offline = preview.offline
 			if p.Offline {
 				p.Warnings = append(p.Warnings, offlinePreviewWarning())
@@ -2017,6 +2027,16 @@ func newCompileCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writ
 
 				totalWarnings = append(totalWarnings, warnings...)
 
+				// Enforce the same semantic validation plan/apply use (for
+				// example the container-disk guards): compile must not emit a
+				// manifest that the reconciler would reject. The migrated bytes
+				// are validated from a hidden temporary file in the manifest's
+				// own directory so relative includes/bases still resolve.
+				validateErr := validateCompiledManifest(file, migratedBytes)
+				if validateErr != nil {
+					return &exitError{code: 3, err: fmt.Errorf("compiled manifest %q fails validation: %w", file, validateErr)}
+				}
+
 				savedPath, err := config.SaveMigratedFile(file, migratedBytes, opts.inPlace)
 				if err != nil {
 					return &exitError{code: 3, err: fmt.Errorf("saving compiled manifest %q: %w", file, err)}
@@ -2196,7 +2216,7 @@ func newDoctorCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 				} else {
 					facts.AppArmorKnown = false
 				}
-				if advCheck, advWarning := appArmorStackingAdvisory(facts, countContainersWithoutRawApparmor(targetDir)); advCheck != "" {
+				if advCheck, advWarning := appArmorStackingAdvisory(facts); advCheck != "" {
 					checks = append(checks, advCheck)
 					if advWarning != "" {
 						warnings = append(warnings, advWarning)

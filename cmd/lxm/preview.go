@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/aiyor/lxm/internal/config"
@@ -229,4 +230,37 @@ func previewTargetingDeclared(opts *cmdOptions, configs []*config.Config) bool {
 		}
 	}
 	return false
+}
+
+// validateCompiledManifest runs the loader + semantic validation on migrated
+// manifest bytes before `compile` writes its output (issue #66/#72 review: a
+// manifest that plan would reject must not be emitted as "compiled"). The
+// temporary file lives in the manifest's own directory so relative `include:`/
+// `base:` references resolve exactly as they will for plan/apply.
+func validateCompiledManifest(sourcePath string, migrated []byte) error {
+	dir := filepath.Dir(sourcePath)
+	tmp, err := os.CreateTemp(dir, ".lxm-compile-*.yaml")
+	if err != nil {
+		// A read-only source tree (vendor checkout, mounted fixtures) cannot
+		// host the probe; the migrated output is still emitted.
+		return nil
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(migrated); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	conf, err := config.LoadConfig(tmpPath)
+	if err != nil {
+		return err
+	}
+	return conf.Validate(dir)
 }

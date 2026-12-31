@@ -197,3 +197,109 @@ func TestRun_PlanUnreachableProvider_FailsClosed(t *testing.T) {
 		t.Fatalf("expected the error to name --offline, got %s", stderr.String())
 	}
 }
+
+// TestRun_ApplyExpectPlanSHA256_ForceBinding pins the issue #71 review P1: the
+// reviewed digest must not authorize a --force apply (which runs recipes the
+// reviewed plan said were skipped), and --no-start cannot be bound at all.
+func TestRun_ApplyExpectPlanSHA256_ForceBinding(t *testing.T) {
+	driver := fake.New()
+	manifest := writePlainManifest(t)
+
+	// Digest from a plain plan.
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"plan", manifest, "--format", "json"}, &stdout, &stderr, driver); code != 0 {
+		t.Fatalf("plan failed: %s", stderr.String())
+	}
+	var doc struct {
+		Plan struct {
+			SHA256 string `json:"sha256"`
+		} `json:"plan"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	plainDigest := doc.Plan.SHA256
+
+	// Same digest + --force must not apply: force changes the executable plan
+	// context, so the digests differ and the binding refuses before mutation.
+	stdout.Reset()
+	stderr.Reset()
+	code := run([]string{"apply", manifest, "--yes", "--force", "--expect-plan-sha256", plainDigest}, &stdout, &stderr, driver)
+	if code != 4 {
+		t.Fatalf("apply --force with a non-force digest returned %d, want 4. stderr=%s", code, stderr.String())
+	}
+	if len(driver.Instances) != 0 {
+		t.Fatalf("apply mutated instances despite the digest mismatch")
+	}
+
+	// A plan computed with --force is accepted by apply --force.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"plan", manifest, "--force", "--format", "json"}, &stdout, &stderr, driver); code != 0 {
+		t.Fatalf("plan --force failed: %s", stderr.String())
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"apply", manifest, "--yes", "--force", "--expect-plan-sha256", doc.Plan.SHA256}, &stdout, &stderr, driver); code != 0 {
+		t.Fatalf("apply --force with the forced digest returned %d: %s", code, stderr.String())
+	}
+
+	// --no-start cannot be expressed by a reviewed plan: refuse it.
+	driver2 := fake.New()
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"apply", manifest, "--yes", "--no-start", "--expect-plan-sha256", strings.Repeat("a", 64)}, &stdout, &stderr, driver2)
+	if code != 2 {
+		t.Fatalf("apply --no-start with --expect-plan-sha256 returned %d, want 2. stderr=%s", code, stderr.String())
+	}
+	if len(driver2.Instances) != 0 {
+		t.Fatalf("refused combination must not mutate")
+	}
+}
+
+// TestRun_PlanApplyDigest_Selectors pins the targeting P1: plan and apply must
+// derive plan.targeting from the SAME (selected) manifest set, so a selector
+// invocation can round-trip its digest even when an excluded manifest declares
+// targeting hints.
+func TestRun_PlanApplyDigest_Selectors(t *testing.T) {
+	driver := fake.New()
+	dir := t.TempDir()
+	alpha := filepath.Join(dir, "alpha.yaml")
+	beta := filepath.Join(dir, "beta.yaml")
+	if err := os.WriteFile(alpha, []byte("schema: lxm/config/v2\nname: alpha\ntype: container\nimage: local:ubuntu/24.04\ngroups: [alpha]\nstate: stopped\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(beta, []byte("schema: lxm/config/v2\nname: beta\ntype: container\nimage: local:ubuntu/24.04\ngroups: [beta]\nproject: default\nstate: stopped\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"plan", dir, "--group", "alpha", "--format", "json"}, &stdout, &stderr, driver); code != 0 {
+		t.Fatalf("plan --group failed: %s", stderr.String())
+	}
+	var doc struct {
+		Plan struct {
+			SHA256    string `json:"sha256"`
+			Targeting *struct {
+				Project string `json:"project"`
+			} `json:"targeting"`
+		} `json:"plan"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Plan.SHA256 == "" {
+		t.Fatalf("missing plan digest")
+	}
+	if doc.Plan.Targeting != nil && doc.Plan.Targeting.Project != "" {
+		t.Fatalf("selected-set targeting must not inherit the excluded manifest's project hint: %+v", doc.Plan.Targeting)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"apply", dir, "--group", "alpha", "--yes", "--dry-run", "--expect-plan-sha256", doc.Plan.SHA256}, &stdout, &stderr, driver); code != 0 {
+		t.Fatalf("apply --group with the reviewed digest returned %d: %s", code, stderr.String())
+	}
+}

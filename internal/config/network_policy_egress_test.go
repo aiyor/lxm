@@ -38,6 +38,11 @@ func TestNormalizeEgressAllow(t *testing.T) {
 			wantErr: "too broad",
 		},
 		{
+			name:    "link-local metadata rejected",
+			in:      EgressAllowRule{From: "g", Destination: "169.254.169.254/32"},
+			wantErr: "cloud-metadata",
+		},
+		{
 			name:    "malformed cidr rejected",
 			in:      EgressAllowRule{From: "g", Destination: "192.0.2.999/32"},
 			wantErr: "not a valid CIDR",

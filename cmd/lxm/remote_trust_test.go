@@ -277,7 +277,7 @@ func TestRemoteRotateCert_OnlineReenrollment(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"remote", "rotate-cert", "lab", "--cert-validity", "30d"}, &stdout, &stderr, driver); code != 0 {
+	if code := run([]string{"remote", "rotate-cert", "lab", "--cert-validity", "30d", "--force"}, &stdout, &stderr, driver); code != 0 {
 		t.Fatalf("rotate-cert returned %d: %s", code, stderr.String())
 	}
 	if posted["restricted"] != true {

@@ -110,6 +110,13 @@ func normalizeEgressDestination(raw string) (string, error) {
 	if ones < 8 {
 		return "", fmt.Errorf("destination %q is too broad for scoped egress (prefix length %d < 8); declare specific external CIDRs (or internet: true for unrestricted egress)", raw, ones)
 	}
+	// The link-local range hosts cloud metadata endpoints (169.254.169.254)
+	// and other host-local services. An isolation feature must not be able to
+	// re-open it: reject any destination that overlaps it.
+	linkLocal := netip.MustParsePrefix("169.254.0.0/16")
+	if prefix.Masked().Overlaps(linkLocal) {
+		return "", fmt.Errorf("destination %q overlaps the link-local/cloud-metadata range (169.254.0.0/16); egress_allow must not re-open metadata endpoints — declare a specific routable service CIDR instead", raw)
+	}
 	return prefix.Masked().String(), nil
 }
 

@@ -72,6 +72,10 @@ type Plan struct {
 	// Offline marks a preview computed without reading live provider state
 	// (issue #71): every existing instance was treated as absent.
 	Offline bool `json:"offline,omitempty"`
+	// Force records that the plan was computed with --force (issue #71 review):
+	// force changes apply's recipe behaviour, so it must participate in the
+	// digest binding. `plan --force` and `apply --force` must agree.
+	Force bool `json:"force,omitempty"`
 	// Targeting records the provider plane this plan was computed against
 	// (issue #71). It participates in the digest so a digest reviewed against
 	// one remote/project cannot authorize an apply against another.

@@ -51,6 +51,9 @@ func ParseCertValidity(raw string) (time.Duration, error) {
 		if err != nil || n <= 0 {
 			return 0, fmt.Errorf("invalid certificate validity %q (expected e.g. 365d or 8760h)", raw)
 		}
+		if n > 3650 {
+			return 0, fmt.Errorf("certificate validity %q is too long (maximum 3650d)", raw)
+		}
 		validity = time.Duration(n) * 24 * time.Hour
 	} else {
 		parsed, err := time.ParseDuration(value)

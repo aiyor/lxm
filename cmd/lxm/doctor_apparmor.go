@@ -2,13 +2,10 @@ package main
 
 import (
 	"fmt"
-	"io"
-	"log/slog"
 	"os"
 	"os/user"
 	"strings"
 
-	"github.com/aiyor/lxm/internal/config"
 	"github.com/aiyor/lxm/internal/output"
 	"github.com/aiyor/lxm/internal/provider"
 )
@@ -118,7 +115,7 @@ const appArmorPeerRules = `config:
 // appArmorStackingAdvisory returns the check line and optional warning for the
 // issue #73 advisory. A nil result means "nothing to report" (no false
 // positives for LXD, old kernels, fixed Incus versions, or disabled AppArmor).
-func appArmorStackingAdvisory(facts doctorFacts, containersWithoutRawApparmor int) (check string, warning string) {
+func appArmorStackingAdvisory(facts doctorFacts) (check string, warning string) {
 	affected, known := appArmorStackingAffected(facts)
 	if !affected {
 		if !known && facts.ProviderType == provider.ProviderTypeIncus {
@@ -136,9 +133,6 @@ func appArmorStackingAdvisory(facts doctorFacts, containersWithoutRawApparmor in
 	check = "[WARN] Incus 6.0.x on Linux 7.0+ AppArmor label stacking"
 	warning = "Incus 6.0.x with AppArmor enabled on Linux 7.0+ generates container profiles whose peer checks (signal, ptrace) do not match the kernel's stacked labels (@{profile_name}//&unconfined); " +
 		"intra-container signals and same-UID /proc inspection can fail with EACCES. Add the scoped rules below to affected container manifests: " + appArmorPeerRules
-	if containersWithoutRawApparmor > 0 {
-		warning += fmt.Sprintf(" (%d container manifest(s) under the target directory declare no raw.apparmor)", containersWithoutRawApparmor)
-	}
 	return check, warning
 }
 
@@ -176,33 +170,6 @@ func checkProviderGroup(prov provider.ProviderType, isLocal bool) (check string,
 	}
 	return fmt.Sprintf("[WARN] %s group membership", groupName),
 		fmt.Sprintf("User %s is not in %q group (gid %s)", currentUser.Username, groupName, group.Gid)
-}
-
-// countContainersWithoutRawApparmor counts selected container manifests under
-// dir that do not declare config.raw.apparmor. Unreadable/unrelated files are
-// ignored: doctor inspects, it does not validate.
-func countContainersWithoutRawApparmor(dir string) int {
-	files, err := discoverYAMLFiles(dir, true, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	if err != nil {
-		return 0
-	}
-	count := 0
-	for _, file := range files {
-		conf, err := config.LoadConfig(file)
-		if err != nil || conf == nil {
-			continue
-		}
-		if conf.Status == "absent" {
-			continue
-		}
-		if conf.Type != "" && conf.Type != "container" {
-			continue
-		}
-		if strings.TrimSpace(conf.Config["raw.apparmor"]) == "" {
-			count++
-		}
-	}
-	return count
 }
 
 // parseDoctorChecks converts the "[STATUS] message" text lines into the

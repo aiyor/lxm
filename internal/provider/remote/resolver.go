@@ -109,7 +109,14 @@ func clientCertificatePair(remoteName string, entry RemoteEntry) (certPath, keyP
 	certSet := entry.ClientCertificate != ""
 	keySet := entry.ClientKey != ""
 	if !certSet && !keySet {
-		return EnsureClientCertificate()
+		certPath, keyPath, err := EnsureClientCertificate()
+		if err != nil {
+			return "", "", err
+		}
+		if _, err := ParseClientCertificate(certPath, keyPath); err != nil {
+			return "", "", fmt.Errorf("shared client certificate: %w", err)
+		}
+		return certPath, keyPath, nil
 	}
 	if certSet != keySet {
 		return "", "", fmt.Errorf("remote %q: client_certificate and client_key must be configured together", remoteName)

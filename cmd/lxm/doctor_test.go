@@ -41,11 +41,11 @@ func TestAppArmorStackingAdvisory_Matrix(t *testing.T) {
 		ProviderType: provider.ProviderTypeIncus, ServerVersion: "6.0.5",
 		KernelVersion: "7.0.0-56-generic", AppArmorEnabled: true, AppArmorKnown: true, Local: true,
 	}
-	check, warning := appArmorStackingAdvisory(affected, 2)
+	check, warning := appArmorStackingAdvisory(affected)
 	if !strings.HasPrefix(check, "[WARN]") {
 		t.Fatalf("expected WARN for the affected combination, got %q", check)
 	}
-	for _, want := range []string{"raw.apparmor", "profile_name", "unconfined", "2 container manifest(s)"} {
+	for _, want := range []string{"raw.apparmor", "profile_name", "unconfined"} {
 		if !strings.Contains(warning, want) {
 			t.Fatalf("warning missing %q: %s", want, warning)
 		}
@@ -54,7 +54,7 @@ func TestAppArmorStackingAdvisory_Matrix(t *testing.T) {
 	// AppArmor disabled -> no warning (no false positive).
 	disabled := affected
 	disabled.AppArmorEnabled = false
-	if check, _ := appArmorStackingAdvisory(disabled, 1); check != "" {
+	if check, _ := appArmorStackingAdvisory(disabled); check != "" {
 		t.Fatalf("AppArmor disabled must not warn, got %q", check)
 	}
 
@@ -62,7 +62,7 @@ func TestAppArmorStackingAdvisory_Matrix(t *testing.T) {
 	remote := affected
 	remote.Local = false
 	remote.AppArmorKnown = false
-	check, _ = appArmorStackingAdvisory(remote, 0)
+	check, _ = appArmorStackingAdvisory(remote)
 	if !strings.HasPrefix(check, "[INFO]") {
 		t.Fatalf("remote affected combination must be INFO, got %q", check)
 	}
@@ -70,7 +70,7 @@ func TestAppArmorStackingAdvisory_Matrix(t *testing.T) {
 	// LXD -> nothing.
 	lxd := affected
 	lxd.ProviderType = provider.ProviderTypeLXD
-	if check, _ := appArmorStackingAdvisory(lxd, 0); check != "" {
+	if check, _ := appArmorStackingAdvisory(lxd); check != "" {
 		t.Fatalf("LXD must not warn, got %q", check)
 	}
 }

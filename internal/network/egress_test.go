@@ -91,7 +91,6 @@ func TestUnion_EgressAllowWarnings(t *testing.T) {
 		NetworkPolicy: &config.NetworkPolicy{
 			EgressAllow: []config.EgressAllowRule{
 				{From: "openers", Destination: "192.0.2.10/32"},
-				{From: "openers", Destination: "169.254.169.254/32"},
 			},
 		},
 	}
@@ -99,20 +98,29 @@ func TestUnion_EgressAllowWarnings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Union: %v", err)
 	}
-	var sawIneffective, sawMetadata bool
+	sawIneffective := false
 	for _, w := range f.Warnings {
-		if strings.Contains(w, "internet: true") && strings.Contains(w, "has no effect") {
+		if strings.Contains(w, "internet: true") && strings.Contains(w, "redundant") {
 			sawIneffective = true
-		}
-		if strings.Contains(w, "link-local") || strings.Contains(w, "cloud-metadata") {
-			sawMetadata = true
 		}
 	}
 	if !sawIneffective {
-		t.Fatalf("expected an ineffective-rule warning for an internet:true group, got %v", f.Warnings)
+		t.Fatalf("expected a redundancy warning for an internet:true group, got %v", f.Warnings)
 	}
-	if !sawMetadata {
-		t.Fatalf("expected a link-local/metadata warning, got %v", f.Warnings)
+
+	// The cloud-metadata range must be rejected outright (issue #75 security
+	// review): an isolation feature must not be able to re-open it.
+	bad := &config.Config{
+		Schema: "lxm/config/v2",
+		VSwitches: []config.VSwitchConfig{
+			{Name: "iso", IPv4: "10.31.0.1/24", Group: "iso", Internet: boolPtr(false)},
+		},
+		NetworkPolicy: &config.NetworkPolicy{
+			EgressAllow: []config.EgressAllowRule{{From: "iso", Destination: "169.254.169.254/32"}},
+		},
+	}
+	if _, err := Union([]*config.Config{bad}); err == nil || !strings.Contains(err.Error(), "cloud-metadata") {
+		t.Fatalf("expected cloud-metadata destination to be rejected, got %v", err)
 	}
 }
 

@@ -670,14 +670,31 @@ func (d *Driver) PublishImage(ctx context.Context, req provider.ImagePublishRequ
 	if err != nil {
 		return nil, err
 	}
-	if err := common.WaitOpContext(ctx, op); err != nil {
-		return nil, err
-	}
 	var metadata map[string]any
 	if op != nil {
 		metadata = op.Get().Metadata
 	}
+	waitErr := common.WaitOpContext(ctx, op)
 	fingerprint, _ := metadata["fingerprint"].(string)
+	if waitErr != nil && fingerprint != "" {
+		// The daemon can refuse to create an image that already exists (for
+		// example a second publish of an unchanged instance). The operation
+		// metadata still names the fingerprint: when that image is readable,
+		// treat the publish as the idempotent success it is (the command layer
+		// reports changed=false because the fingerprint was already present).
+		if img, _, getErr := d.client.GetImage(fingerprint); getErr == nil && img != nil {
+			return &provider.Image{
+				Fingerprint:  img.Fingerprint,
+				Type:         provider.InstanceType(img.Type),
+				Architecture: img.Architecture,
+				Properties:   img.Properties,
+			}, nil
+		}
+		return nil, waitErr
+	}
+	if waitErr != nil {
+		return nil, waitErr
+	}
 	if fingerprint == "" {
 		return nil, fmt.Errorf("publish succeeded but the daemon returned no image fingerprint")
 	}

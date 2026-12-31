@@ -116,8 +116,10 @@ func TestDigest_ChangesWithExecutableContent(t *testing.T) {
 		"network tightened": func(p *plan.Plan) {
 			p.NetworkSteps[0].Tightened = false
 		},
-		"ovs step":   func(p *plan.Plan) { p.OVSSteps[0].Changed = true },
-		"route step": func(p *plan.Plan) { p.RouteSteps[0].Via = "10.0.0.6" },
+		"ovs step":      func(p *plan.Plan) { p.OVSSteps[0].Changed = true },
+		"route step":    func(p *plan.Plan) { p.RouteSteps[0].Via = "10.0.0.6" },
+		"force context": func(p *plan.Plan) { p.Force = true },
+		"targeting":     func(p *plan.Plan) { p.Targeting = &plan.Targeting{Remote: "prod"} },
 		"extra step": func(p *plan.Plan) {
 			p.Steps = append(p.Steps, plan.Step{Container: "box2", Action: "create", Changed: true})
 		},

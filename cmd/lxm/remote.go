@@ -340,7 +340,17 @@ func resolveClientCertForAdd(name string, flags remoteAddFlags, validity time.Du
 		if _, err := remote.ParseClientCertificate(flags.clientCert, flags.clientKey); err != nil {
 			return "", "", "", err
 		}
-		return flags.clientCert, flags.clientKey, "per-remote", nil
+		// Persist absolute paths: a relative path recorded in remotes.yaml
+		// would be re-resolved against whatever CWD a later lxm invocation has.
+		certAbs, err := filepath.Abs(flags.clientCert)
+		if err != nil {
+			return "", "", "", err
+		}
+		keyAbs, err := filepath.Abs(flags.clientKey)
+		if err != nil {
+			return "", "", "", err
+		}
+		return certAbs, keyAbs, "per-remote", nil
 	default:
 		certPath, keyPath, err := remote.EnsureClientCertificate()
 		if err != nil {
@@ -462,6 +472,7 @@ func recordRemoteMutation(opts *cmdOptions, name, action string) {
 	lastCommandResults = append(lastCommandResults, output.ResultItem{
 		Container: name,
 		Action:    action,
+		Changed:   true,
 		OK:        true,
 	})
 }
@@ -559,6 +570,7 @@ func newRemoteCertStatusCmd(opts *cmdOptions, stdout, stderr io.Writer, logger *
 // The shared certificate is intentionally not rotatable in this release.
 func newRemoteRotateCertCmd(opts *cmdOptions, stdout, stderr io.Writer, logger *slog.Logger) *cobra.Command {
 	var validityStr string
+	var rotateForce bool
 	cmd := &cobra.Command{
 		Use:   "rotate-cert <name>",
 		Short: "Rotate one remote's per-remote client certificate (server re-enrollment first)",
@@ -593,6 +605,9 @@ that uses it. Re-add such remotes with --per-remote-cert to opt in.`,
 					"remote %q uses the shared client certificate; rotating it would affect every remote that shares it. "+
 						"Re-add the remote with --per-remote-cert to get a rotatable credential", name)}
 			}
+			if !rotateForce && !opts.force {
+				return &exitError{code: 2, err: fmt.Errorf("rotate-cert replaces the remote's credential files; pass --force to confirm (the server must re-trust the replacement)")}
+			}
 			ctx := cmd.Context()
 			if _, err := remote.ParseClientCertificate(entry.ClientCertificate, entry.ClientKey); err != nil {
 				return &exitError{code: 4, err: fmt.Errorf("remote %q: %w", name, err)}
@@ -618,6 +633,9 @@ that uses it. Re-add such remotes with --per-remote-cert to opt in.`,
 				}
 			}()
 
+			if _, err := remote.ParseClientCertificate(newCert, newKey); err != nil {
+				return &exitError{code: 1, err: fmt.Errorf("generated replacement pair is invalid: %w", err)}
+			}
 			newPEM, err := os.ReadFile(newCert)
 			if err != nil {
 				return &exitError{code: 1, err: err}
@@ -645,6 +663,7 @@ that uses it. Re-add such remotes with --per-remote-cert to opt in.`,
 		},
 	}
 	cmd.Flags().StringVar(&validityStr, "cert-validity", "", "Lifetime for the replacement certificate (e.g. 365d, 8760h; default 3650d)")
+	cmd.Flags().BoolVar(&rotateForce, "force", false, "Confirm replacing the remote's credential files")
 	_ = stderr
 	return cmd
 }

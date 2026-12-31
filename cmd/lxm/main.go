@@ -187,6 +187,10 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 				Steps:   lastComputedPlan.Steps,
 				SHA256:  lastComputedPlan.SHA256,
 				Offline: lastComputedPlan.Offline,
+				Force:   lastComputedPlan.Force,
+			}
+			if lastComputedPlan.Targeting != nil {
+				env.Plan.Targeting = lastComputedPlan.Targeting
 			}
 			// summary_details is additive: emit it only when the plan has a
 			// network or raw-OVS plane or recipe work to report, so

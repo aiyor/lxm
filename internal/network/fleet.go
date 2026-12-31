@@ -455,8 +455,10 @@ func Union(configs []*config.Config) (*Fleet, error) {
 		}
 		if allInternet {
 			f.Warnings = append(f.Warnings, fmt.Sprintf(
-				"network_policy.egress_allow: group %q has internet: true, so all egress is already allowed; "+
-					"the rule for %s has no effect (egress_allow is for internet: false groups)%s",
+				"network_policy.egress_allow: group %q has internet: true, so unrestricted egress is already allowed; "+
+					"the rule for %s is redundant for external destinations and cannot override the internal-set "+
+					"reject rules for internal destinations (use egress_allow on internet: false groups, and a "+
+					"group-to-group allow for managed peers)%s",
 				r.From, r.Destination, egressRuleOrigin(r)))
 		}
 	}

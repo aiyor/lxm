@@ -52,6 +52,12 @@ type PlanSummary struct {
 	// Offline marks a plan computed without reading live provider state
 	// (issue #71). Additive; omitted for live plans.
 	Offline bool `json:"offline,omitempty"`
+	// Targeting is the provider plane the digest was computed against
+	// (issue #71); included in `sha256`. Additive.
+	Targeting any `json:"targeting,omitempty"`
+	// Force records that the plan was computed with --force (issue #71);
+	// included in `sha256`. Additive.
+	Force bool `json:"force,omitempty"`
 	// SummaryDetails is the additive per-plane breakdown of Summary
 	// (instance/network/raw-OVS counters, issue #47 D2). Omitted for fleets
 	// with no network or raw-OVS steps so their envelopes stay byte-identical.

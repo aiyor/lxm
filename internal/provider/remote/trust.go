@@ -59,7 +59,16 @@ func FetchServerCertificate(serverURL string) (*ServerInfo, error) {
 		TLSClientConfig: conf,
 		IdleConnTimeout: 5 * time.Second,
 	}
-	client := &http.Client{Transport: tr, Timeout: 10 * time.Second}
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   10 * time.Second,
+		// Discovery pins the certificate of the endpoint it connects to. A
+		// redirect would let the original endpoint hand the pin decision to a
+		// different server (the transport skips verification), so refuse it.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return fmt.Errorf("server redirects /1.0 to %s; refusing to follow a redirect during certificate discovery (use the final https:// address explicitly)", req.URL)
+		},
+	}
 
 	targetURL := fmt.Sprintf("https://%s/1.0", host)
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, targetURL, nil)
