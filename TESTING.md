@@ -106,6 +106,15 @@ gate has passed live against **each** supported provider it touches.
 | Raw Open vSwitch provider (`ovs:`, issue #26) | `internal/ovs` (runner/canonicalisation/reconciler/status; 82% coverage), `cmd/lxm` (plan/apply/doctor/ovs) | **(gap — no OVS daemon in this environment; add a `test-ovs-e2e.sh` on a node with `openvswitch-switch`)** | Hosts running OVS | New |
 | Fleet host routes & member-homed segment routing (`hosts:`, `host_routes:`, `vswitches[].member`/`via`, issues #45/#46) | `internal/routes` (parser/drift table/executor/resolve incl. IPv6, metric pin, override add-first + rollback, exact deletion, verification), `internal/config` (`hosts`, `host_routes`, vswitch member/via, union/CUE/migrator), `internal/hostexec` (shared transport), `internal/plan` + `internal/apply` (route steps, summary folding, Phase 1.5 ordering, abort/dry-run), `cmd/lxm` (plan/apply text+JSON, exit 3/4, bounded scope, re-home guard, derived routes, placement warnings) | **`make -C simulation test-host-routes`** (`simulation/scripts/test-host-routes-e2e.sh`; root + netns + reachable provider; stages: create/converge, IPv6, update, foreign conflict, override, override+metric, failed add, removal, plane-only cleanup, unrelated-host scope, permission hint, ssh transport) — **Tier-2 manual gate**; live multi-host cluster run for derived `member:` routes pending | Any Linux host with iproute2/`ip -j`; provider daemon for apply's instance phases | §4 Step 2 (host) + Pillar 10 |
 | Recipe provisioning, drift visibility & state migration (`recipes:`, issues #47/#48) | `internal/plan` (`recipes_test.go`: create/unchanged/new/changed/run_as/reorder/recreate/removal/collision/missing file), `internal/apply` (`recipes_test.go`: per-recipe skip, force, recreate, order, stopped instance, failure persistence; `readiness_test.go`), `internal/recipe` (digest v2 coverage + legacy tolerance), `cmd/lxm` (`recipes_test.go`, `output_test.go`: plan/apply/diff text + JSON) | **live Pillar 1 scenarios 5–8 (fake-driver today; add to `test-lxd-e2e.sh` for the LXD host gate)** | LXD; Incus | §4 Step 2 + Pillar 1 |
+| Container filesystem storage volumes (`disks:` on containers, issue #72) | `internal/config` (accept/block-mode/bus guard), `internal/plan` (device shape, filesystem VolumeOps, shadow warning), `cmd/lxm` | live LXD gate: create + noop + online grow + detach-only removal + recreate/detach data persistence (verified LXD 5.21.11) | LXD verified; Incus pending | §4 Step 2 |
+| Scoped external egress (`network_policy.egress_allow`, issue #75) | `internal/config` (canonicalization/validation), `internal/network` (union/validation/compile), `internal/plan` (ACL diff/tighten) | live LXD bridge gate: allowed port reachable, other internal port and external destination rejected, removal revokes, idempotent re-plan (verified LXD 5.21.11) | LXD verified; OVN/Incus source-verified only | §4 Step 2 |
+| Plan digest + explicit offline preview (`plan.sha256`, `--offline`, `apply --expect-plan-sha256`, issue #71) | `internal/plan` digest determinism/exclusion tests, `cmd/lxm` offline/fail-closed/binding tests | live LXD gate: plan digest stable across identical runs; apply mismatch aborts before mutation; corrupt manifest changes the digest | LXD verified | §4 Step 1 (CLI) + Step 2 |
+| File transfer (`lxm file push|pull`, issue #67) | `cmd/lxm` file tests (round trip, modes, stdin/stdout, create-dirs, dir/symlink refusal, JSON) | live LXD gate: 1 MiB binary round trip, mode/uid/gid on create, overwrite warning, `-p`, stdout streaming (verified LXD 5.21.11) | LXD verified; Incus source/fake only | §4 Step 2 |
+| Image publish/delete (`lxm image publish|delete`, issue #66) | `cmd/lxm` image publish tests (ordering, failure-preserves-alias, collision, idempotence, delete force gates, JSON) | live LXD gate: publish stopped container, alias create/repoint, alias preserved on publish failure, delete by alias/fingerprint dry-run; live mutation gate pending in this environment | LXD partially verified (read-only + dry-run) | §4 Step 2 |
+| Remote trust hardening (`--server-fingerprint`, per-remote certs, cert-status/rotate-cert, issue #74) | `internal/provider/remote` (fingerprint parse/match, cert generation/validity/perms, mTLS enrollment helper), `cmd/lxm` (fail-closed add, pinning, rotation, cert-status) | httptest mTLS server gate for online re-enrollment; live remote node gate pending (no remote daemon in this environment) | TLS harness verified | §4 Step 1 (unit) |
+| Doctor provider awareness + Incus/Linux-7 AppArmor advisory (issue #73) | `cmd/lxm` doctor tests (version/kernel/AppArmor matrix, group/provider labels, checks[] JSON) | live LXD gate: provider-aware lines, no false-positive advisory on LXD; Incus 6.0.x host gate pending | LXD verified (negative case) | §4 Step 2 |
+| Script/run delivery & machine output (`--env` commas, JSON stdout/stderr, argv delivery, issue #68) | `internal/recipe`, `internal/apply`, `cmd/lxm` tests | live LXD gate: 210 KiB script, stdin-EOF semantics, no body in `/proc/<pid>/cmdline`, comma env, failure JSON (verified LXD 5.21.11) | LXD verified | §4 Step 2 |
+| Restart-required container config keys (issue #69) | `internal/plan` classification matrices, `internal/apply` stop/put/start ordering, `cmd/lxm` plan/apply/diff text+JSON | live LXD gate: `security.privileged` change restarts and takes effect (`uid_map`), `raw.apparmor` hot-applies without restart, pending-idmap warning | LXD verified | §4 Step 2 |
 | Docs examples & CLI conformance (user-guide gates) | — (offline static gate) | `.github/workflows/docs.yml`: `lxm <cmd> --help` Usage-line conformance for every non-interactive command, `docs/examples/` + every per-tutorial subdirectory compile with zero `CONFIG_WARN`, `plan` on `dev-station.yaml`/`sockets-demo.yaml`, `doctor --skip-remote docs/examples/`, `mkdocs build --strict`, markdown-link-check | Any | `.github/workflows/docs.yml` (runs on `docs/**`/`mkdocs.yml` changes) |
 
 **Coverage rule.**
@@ -500,11 +509,17 @@ touches user-visible strings, flags, or `docs/**`):
 ```bash
 # 1. Every documented command Usage line must match the binary byte-for-byte
 doc=docs/reference/cli.md
-for cmd in apply plan diff list status init run script snapshot rollback shell include compile doctor completion; do
+for cmd in apply plan diff list status init run script snapshot rollback shell include compile doctor completion file; do
   usage="$(./bin/lxm "$cmd" --help 2>&1 | sed -n '/^Usage:/{n;p;}')"
   grep -qF -- "$usage" "$doc" || { echo "MISSING usage: $cmd -> $usage"; exit 1; }
 done
 grep -qF -- "  lxm ssh <name> [ssh_args...]" "$doc"
+# Nested subcommands (issues #66/#67/#74) — mirrors .github/workflows/docs.yml.
+for nested in "file push" "file pull" "image publish" "image delete" "remote add" "remote cert-status" "remote rotate-cert"; do
+  read -r -a parts <<< "$nested"
+  usage="$(./bin/lxm "${parts[@]}" --help 2>&1 | sed -n '/^Usage:/{n;p;}')"
+  grep -qF -- "$usage" "$doc" || { echo "MISSING usage: $nested -> $usage"; exit 1; }
+done
 
 # 2. Every example manifest directory compiles with zero CONFIG_WARN
 targets=(docs/examples/)
@@ -520,6 +535,12 @@ done
 mkdir -p /tmp/projects && ./bin/lxm plan --offline docs/examples/dev-station.yaml
 ./bin/lxm plan --offline docs/examples/sockets-demo.yaml
 ./bin/lxm doctor --skip-remote docs/examples/
+./bin/lxm doctor --skip-remote docs/examples/ --format json | jq -e '.checks | length > 0'
+
+# 3b. Plan-digest gate (issue #71): the digest is deterministic and bound to apply.
+digest_a="$(./bin/lxm plan --offline docs/examples/dev-station.yaml 2>/dev/null | sed -n 's/^Plan SHA-256: //p')"
+digest_b="$(./bin/lxm plan --offline docs/examples/dev-station.yaml 2>/dev/null | sed -n 's/^Plan SHA-256: //p')"
+[ -n "$digest_a" ] && [ "$digest_a" = "$digest_b" ] || { echo "plan digest is not deterministic"; exit 1; }
 
 # 4. Site build (strict) when MkDocs is available
 mkdocs build --strict
@@ -551,7 +572,20 @@ PROVIDER_CLI=lxc ./simulation/scripts/test-ovn-e2e.sh
 # 4. Execute automated Unix-socket proxy E2E test (bind=instance, bind=host, DAC, isolation, cleanup)
 PROVIDER_CLI=lxc ./simulation/scripts/test-sockets-e2e.sh
 
-# 5. Execute the fleet host-route E2E gate (root + network namespace; Tier-2 manual gate).
+# 5. File transfer gate (issue #67): round trip binary bytes and modes.
+./bin/lxm file push ./README.md lxd-test-web:/tmp/lxm-readme.md --mode 0640
+./bin/lxm file pull lxd-test-web:/tmp/lxm-readme.md /tmp/lxm-readme.out
+cmp ./README.md /tmp/lxm-readme.out && echo "file round trip OK"
+
+# 6. Image publish gate (issue #66): publish a stopped probe instance and delete the image again.
+#    (Run on a disposable instance; the publish/delete e2e mutation gate.)
+./bin/lxm image publish lxd-test-web --alias lxm-e2e/golden --replace-alias
+./bin/lxm image delete lxm-e2e/golden --force
+
+# 7. Scoped egress gate (issue #75): apply the `docs/examples` network with an egress_allow rule and
+#    verify the allowed external endpoint is reachable while other destinations stay refused.
+
+# 8. Execute the fleet host-route E2E gate (root + network namespace; Tier-2 manual gate).
 #    Needs a reachable provider for apply's instance phases; the ssh stage skips without sshd/key.
 sudo LXM_BIN="$PWD/bin/lxm" make -C simulation test-host-routes
 ```

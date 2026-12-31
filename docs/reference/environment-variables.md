@@ -48,6 +48,17 @@ LXM_KNOWN_HOSTS_FILE=/var/lib/ci/known_hosts lxm ssh dev-station
 
 Useful in CI and shared runners where each job should keep an isolated known-hosts file.
 
+### `LXM_CONFIG_DIR`
+
+Overrides the lxm configuration directory (default `~/.config/lxm`). It holds `remotes.yaml`, the
+shared client certificate pair `client.crt`/`client.key`, and the per-remote certificates under
+`certs/` created by `lxm remote add --per-remote-cert`. Useful for CI jobs and test harnesses that
+must not touch a user's real remote configuration.
+
+```bash
+LXM_CONFIG_DIR=/var/lib/ci/lxm lxm remote cert-status
+```
+
 ### `LXD_SOCKET`
 
 The LXD client's Unix socket path. lxm uses it to talk to the LXD daemon instead of the default local socket. This is the same variable the upstream LXD client honors.

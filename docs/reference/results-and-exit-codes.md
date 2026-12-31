@@ -32,11 +32,15 @@ Pass `--format json` to any command (except the interactive `shell` and `ssh` ca
 | `command` | string | The executed subcommand (`plan`, `apply`, `list`, …). |
 | `ok` | bool | `true` if and only if `exit_code` is `0`. |
 | `target` | string | The first positional argument passed to the command, when any. |
-| `plan` | object | `summary` (per-action counts across every executable plane), additive `summary_details`, `steps`, `network_steps`, `ovs_steps`, `route_steps`, and `checks` for `plan`/`apply`; otherwise an empty `summary`. |
-| `results` | array | Per-instance operation results (`container`, additive `type`, `action`, `changed`, `ok`, `duration_ms`, additive `recipes_run`/`recipes_skipped`, additive `addresses`); `list`/`status` add the additive `published_ports` and `published_sockets` arrays |
+| `plan` | object | `summary` (per-action counts across every executable plane), additive `summary_details`, `steps`, `network_steps`, `ovs_steps`, `route_steps`, and `checks` for `plan`/`apply`; additive `sha256` and `offline` (issue #71). Otherwise an empty `summary`. |
+| `results` | array | Per-instance operation results (`container`, additive `type`, `action`, `changed`, `ok`, `duration_ms`, additive `recipes_run`/`recipes_skipped`, additive `addresses`, additive `power_transition`, and the exec/file fields `stdout`/`stderr`/`command_exit_code`/`path`/`size`); `list`/`status` add the additive `published_ports` and `published_sockets` arrays |
 | `ovs_results` | array | Per-step raw-OVS execution outcomes from `apply` (`kind`, `bridge`, `host`, `changed`, `ok`, `error`). Present only when the manifests declare `ovs:`. |
 | `route_results` | array | Per-step host-route execution outcomes from `apply` (`kind`, `member`, `destination`, `changed`, `ok`, `duration_ms`, `error`). Present only when the plan contains host-route steps. |
-| `images` | array | Provider-local image inventory from `lxm image list` (`fingerprint`, `type`, `architecture`, `aliases`, `os`, `release`). |
+| `images` | array | Provider-local image inventory from `lxm image list`, `lxm image import`, `lxm image publish`, and `lxm image delete` (`fingerprint`, `type`, `architecture`, `aliases`, `os`, `release`). See [Image fields](#image-fields-issues-21-66). |
+| `remotes` | object | Configured remote-endpoint map from `lxm remote list --format json` (issue #70), keyed by remote name (`address`, `provider`, `project`, `protocol?`, `default?`, `server_fingerprint`). |
+| `default_remote` | string | Name of the configured default remote, alongside `remotes` (issue #70). |
+| `remote_certificates` | array | Per-remote client-certificate facts from `lxm remote cert-status` (issue #74). See [Remote certificate fields](#remote-certificate-fields-issue-74). |
+| `checks` | array | Diagnostic check lines from `lxm doctor --format json` (issue #73): `{status, message}`. See [Doctor checks](#doctor-checks-issue-73). |
 | `warnings` | array | Warning message strings emitted during execution. Unaffected by `--quiet-warnings` (that flag only hides text-mode `Warning:` lines). |
 | `errors` | array | Error objects (`code`, `container`, `message`, `retryable`) when `exit_code != 0`. |
 | `exit_code` | int | The categorized process exit code (0–8). |
@@ -54,10 +58,10 @@ Pass `--format json` to any command (except the interactive `shell` and `ssh` ca
 |:---:|---|---|---|
 | **0** | `""` | Success. | Command completed with no errors. |
 | **1** | `INTERNAL_ERROR` | Unhandled panic or internal failure. | Unexpected runtime failure, interrupt/cancellation. |
-| **2** | `USAGE_ERROR` | Invalid arguments, flag syntax, or interactive carve-out. | `--prune` on a single file; `--format json` on `shell`/`ssh`. |
+| **2** | `USAGE_ERROR` | Invalid arguments, flag syntax, or interactive carve-out. | `--prune` on a single file; `--format json` on `shell`/`ssh`; a non-interactive `lxm remote add` without `--server-fingerprint`/`--accept-certificate`; `lxm image publish` of a running instance without `--stop`/`--force-stop`; an existing image alias without `--replace-alias`; an unforced aliased/in-use `lxm image delete`; `lxm file pull … -` with `--format json`. |
 | **3** | `CONFIG_ERROR` | YAML/schema validation failure, unbound variable, conflicting fleet targeting, a recipe plan error, or a host-route declaration/foreign-route conflict. | Unknown key, bad mount path, unbound `{{ .Env.X }}`, manifests disagreeing on `target:`, a declared recipe file missing, "refusing to hijack a foreign route". |
-| **4** | `PROVIDER_ERROR` | LXD daemon/API error, socket error, ETag conflict, or a host-route transport/verification failure. | Connection refused, ETag `412` drift, route command denied (no CAP_NET_ADMIN), `ip` missing, ssh BatchMode auth failure, post-apply route verification failure. |
-| **5** | `TARGET_NOT_FOUND` | Instance, snapshot, or target set not found. | Selector matches zero instances; missing file. |
+| **4** | `PROVIDER_ERROR` | LXD daemon/API error, socket error, ETag conflict, a plan-digest mismatch, or a host-route transport/verification failure. | Connection refused, ETag `412` drift, `apply --expect-plan-sha256` mismatch, a failed live-state read during `plan`/`diff`, a `--server-fingerprint` mismatch, an image publish/alias/delete failure, route command denied (no CAP_NET_ADMIN), `ip` missing, ssh BatchMode auth failure, post-apply route verification failure. |
+| **5** | `TARGET_NOT_FOUND` | Instance, snapshot, image, or target set not found. | Selector matches zero instances; missing file; `lxm image publish` instance or `lxm image delete` reference not found. |
 | **6** | `EXEC_FAILED` | Recipe or script execution failed. | A recipe script exits non-zero. |
 | **7** | `WAIT_TIMEOUT` | Readiness wait timed out. | Cloud-init, exec, network, or VM agent boot gate deadline exceeded. |
 | **8** | `ASSERTION_FAILED` | A declared data-plane assertion (or post-apply check) failed. The fleet mutation itself succeeded. | `lxm verify` drift with `severity: error`; `lxm apply` completed but a live assertion failed. |
@@ -207,6 +211,135 @@ jq -r '.results[] | "\(.container): " + ([.addresses[]? | select(.scope=="global
 # instances with no IPv6 address (broken dual-stack)
 jq -e '[.results[] | select(([.addresses[]? | select(.family=="inet6")] | length) == 0)] | length == 0' result.json
 ```
+
+## Plan digest and offline marking (issue #71)
+
+`plan`, `diff`, and `apply` expose the plan's semantic digest and the provider plane it was computed
+against. All fields are additive; consumers that do not know them can ignore them.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `plan.sha256` | string | Lowercase-hex SHA-256 of the plan's semantic content (domain prefix `lxm/plan-digest/v1`). |
+| `plan.offline` | bool | `true` when the plan was computed from manifests only (`plan`/`diff --offline`); omitted for a live plan. |
+
+The digest binds the mutations the plan would perform (instance steps, network steps, raw-OVS steps,
+host-route steps, recipe identity) together with the resolved provider plane
+(`provider`/`remote`/`project`/`target`; carried in the plan and its digest, not as a separate
+envelope field). It deliberately excludes
+volatile or advisory content — live `ETag`s, absolute `manifest`/`config_base_dir` paths, `warnings`,
+static `checks`, the `--wait` policy, recipe preview annotations (`action`/`reason`/`changed`),
+`plan.offline`, and the digest itself — so live-only drift that changes no planned action still
+matches a reviewed digest, while any change to what `apply` would do does not.
+
+`lxm apply --expect-plan-sha256 <hex>` recomputes the digest of the fresh plan and exits `4` on a
+mismatch **before** the confirmation gate and before any mutation; text output ends with
+`Plan SHA-256: <hex>` for `plan`, `diff`, and `apply`. A malformed digest is exit `2`.
+
+```bash
+# Review → bind → apply
+sha=$(lxm plan config/ --format json | jq -r '.plan.sha256')
+lxm plan config/ > plan.txt            # the human-reviewed preview
+lxm apply config/ --expect-plan-sha256 "$sha" --yes
+```
+
+An offline preview says so explicitly: text mode prints
+`Offline plan: live provider state was not read; existing instances are treated as absent` and JSON
+carries `plan.offline: true` plus one deterministic `offline plan: …` warning in `warnings[]`. An
+offline plan is never a substitute for a live plan in automation — `plan`/`diff` fail closed (exit
+`4`) when a provider was reached but its inventory could not be read.
+
+## Exec output and power transitions (issues #68, #69)
+
+`lxm run` and `lxm script` add the executed command's own output to each result item:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `results[].stdout` | string | Captured standard output of the command on that instance. Surfaced on failure too, so machine callers can diagnose without re-running in text mode. |
+| `results[].stderr` | string | Captured standard error. When the command produced none and the exec itself failed, carries the provider error message. |
+| `results[].command_exit_code` | int | Exit code of the command inside the guest. Omitted for `0`, so envelopes from invocations that never ran a script are unchanged; a non-zero value means the guest command failed (the envelope's own `exit_code` still classifies the overall command, e.g. `6` for an execution failure). |
+
+`apply` mirrors the plan's power transition on each result:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `results[].power_transition` | string | `"start"`, `"stop"`, or `"restart"` when the step changed the instance's power state, or when a restart-required container `config:` key (issue #69) forced a stop/start around the update. Omitted when the step did not change the power state. |
+
+## File transfer fields (issue #67)
+
+`lxm file push` and `lxm file pull` add exactly one result item per transfer. The fields are
+additive to `lxm/result/v1`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `results[].path` | string | The **guest** path after root-relative `path.Clean` normalization (for example `/etc/app/config.yaml`). A local path never appears in the envelope. |
+| `results[].size` | int | Bytes transferred. Omitted (0) for `--dry-run`. |
+| `results[].container` | string | The instance name (the stable legacy key). |
+| `results[].action` | string | `pushed`, `pulled`, `would-push`, or `would-pull`. |
+| `results[].changed` / `ok` | bool | `true` on a successful transfer, including a dry run. |
+
+`command` is `push` or `pull`. The top-level `target` remains the first positional argument — the
+local path for `push` — so machine callers should read `results[].container` / `results[].path`.
+Text mode additionally reports the guest `mode`, `uid`, `gid` (and the push `sha256`); those are
+human-facing only. `file pull … -` writes raw bytes to stdout and therefore rejects `--format json`
+with exit `2`; the only JSON that can appear for that invocation is the error envelope for the usage
+failure (with no `results[]` item).
+
+## Image fields (issues #21, #66)
+
+`images[]` reports the provider's own image store for `lxm image list` (issue #21) and for the new
+`publish`/`delete` verbs (issue #66): `{fingerprint, type?, architecture?, aliases?, os?, release?}`.
+Every listed fingerprint/alias is usable as `image: local:<ref>` with no fetch.
+
+| Command | `results[]` item | `images[]` content | Warnings worth reading |
+|---|---|---|---|
+| `lxm image import` | `action: "imported"` | — | — |
+| `lxm image publish` | `action: "published"` (or `"would-publish"`), `type`, `changed`, `ok` | The **post-alias** view of the published fingerprint (aliases as requested, `os`/`release` from properties) | `instance "x" was stopped to publish and is left stopped`; `alias "a" repointed from <old> to <new>`; on a failed alias write after a successful publish: `image "<fingerprint>" was published but alias "<name>" could not be set: …` (exit `4`, the image is left in the store for cleanup) |
+| `lxm image delete` | `action: "deleted"` (or `"would-delete"`), `changed`, `ok` | The deleted image with the aliases the daemon cascaded with it | `image still referenced by aliases: … (removed with --force)`; `image is the base image of instances: …; they keep running, but recreate/rebuild will need the image again` |
+
+`changed` is `false` for a publish that reused an existing fingerprint and changed no alias. A
+`--dry-run` never mutates: `would-publish` reports the instance (the fingerprint is unknown, so
+`images[]` is empty), while `would-delete` reports the resolved image and the cascade `--force`
+would perform.
+
+## Remote certificate fields (issue #74)
+
+`lxm remote cert-status --format json` emits one envelope whose `remote_certificates[]` array carries
+one entry per remote (or the single named remote):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `remote` | string | Remote name. |
+| `certificate` | string | Absolute path of the client certificate in use. |
+| `key` | string | Absolute path of its private key (omitted when unknown). |
+| `source` | string | `per-remote` when the remote has its own pair, `shared` when it uses `~/.config/lxm/client.{crt,key}`. |
+| `common_name` | string | Certificate subject CN (omitted when the pair cannot be parsed). |
+| `not_before` / `not_after` | string | RFC 3339 UTC timestamps. |
+| `days_remaining` | int | Whole days until `not_after` (negative once expired). |
+| `expired` | bool | `true` once `not_after` has passed. |
+| `server_fingerprint` | string | Pinned server certificate SHA-256, when one was recorded. |
+
+Expiry is **advisory**: the command exits `0` and reports the state; an expired or unparsable pair
+adds a warning (`remote "x": client certificate expired on …`). `--format json` remains a single
+document — issue #70 also fixed `lxm remote list --format json`, which now emits one envelope with
+`remotes`/`default_remote` instead of two concatenated documents.
+
+## Doctor checks (issue #73)
+
+`lxm doctor --format json` populates `checks[]` with one object per diagnostic line:
+
+```json
+"checks": [
+  {"status": "OK", "message": "LXD socket reachable"},
+  {"status": "WARN", "message": "KVM hardware virtualization (permission denied)"},
+  {"status": "SKIP", "message": "provider OVN chassis capability (OVN not installed or no chassis detected)"}
+]
+```
+
+`status` is one of `OK`, `WARN`, `SKIP`, `INFO`; `message` is the text after the status tag (text
+mode keeps printing the historical `[OK] …` lines byte-for-byte). Actionable findings also continue
+to appear in the top-level `warnings[]` array, and no check changes the exit code (`0` unless the
+provider socket is unreachable when `--skip-remote` is not set). See
+[Diagnosing with doctor](../howto/diagnose-with-doctor.md).
 
 ## Route plane fields
 

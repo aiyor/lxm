@@ -1315,3 +1315,281 @@ Acceptance:
   silent.
 * Remaining limitations: heuristic list/false-positive possibility (`/tmp`, odd init systems), no
   per-project escalation switch, and no live VM/host-image matrix.
+
+---
+
+## S. Open-issue assessment — #66–#75 (2026-12-31, v1.14.0)
+
+**Scope:** the ten open issues on [`aiyor/lxm`](https://github.com/aiyor/lxm) at v1.13.0
+(`e06436d`): #66 image publish, #67 file push/pull, #68 script/run bugs, #69 restart-required
+config, #70 remote list JSON, #71 plan fail-open/digest, #72 container filesystem disks, #73 doctor
+provider awareness/AppArmor, #74 remote trust hardening, #75 egress_allow.
+**Environment:** Go 1.27.1; live LXD 5.21.11 on Ubuntu 26.04 / kernel 7.0 with AppArmor enabled;
+no Incus daemon, no KVM access, no OVN/OVS daemon (verification limits recorded in S.6).
+**Method:** every issue claim was independently reproduced or refuted against code and a live
+daemon before design; the remediation plan was reviewed by two independent adversarial reviewers
+(security/compatibility and correctness/evidence); the implementation was then reviewed again
+(S.4). Issue premises that were wrong are recorded explicitly and the shipped behaviour follows the
+evidence, not the issue text.
+
+### S.0 Cross-cutting decisions
+
+1. **Additive-only machine interface.** Every new JSON surface is optional (`omitempty`/`omitzero`)
+   on `lxm/result/v1`: `plan.sha256`/`plan.offline`, `plan.targeting`, `results[].stdout|stderr|
+   command_exit_code|path|size|power_transition`, `remotes`/`default_remote`, `remote_certificates`,
+   `checks`, and richer `images[]`. Existing commands emit byte-identical JSON (except the two
+   documented single-document fixes) — see `SPEC_RESULT.md` §"Additive Fields for Issues #66–#75".
+2. **Provider-agnostic capabilities.** New driver methods (`ExecInstanceWithInput`,
+   `WriteInstanceFile`, `ReadInstanceFile`, `PublishImage`, `SetImageAlias`, `DeleteImage`,
+   `GetServerInfo`) use provider-owned types only; LXD, Incus and the fake driver implement them,
+   with the fake recording call order for ordering tests.
+3. **No silent failure.** Plan/diff fail closed (exit 4) on live-state read errors and only preview
+   without a daemon through the explicit `--offline` flag; certificate trust in non-interactive
+   mode fails closed; image publish ordering never leaves an alias pointing at a failed image.
+4. **Truthfulness over convenience.** Where the issue's premise contradicted provider behaviour
+   (`raw.apparmor` hot-apply, image description fields, silent TOFU, stdin script delivery), the
+   shipped behaviour and documentation follow the verified provider behaviour.
+
+### S.1 #66 — image publishing and deletion
+
+**Assessment.** The gap is real (`ImageService` had only get/copy; `lxm image` had list/import).
+The safety hazard is real too: `lxm` and the provider CLIs keep separate remote registries, and
+LXD creates the image **before** inserting aliases, so passing `Aliases` in the publish request can
+create an orphan image and then fail on an alias collision (live-verified). Premise correction:
+neither LXD nor Incus images have a `Description` field — description is a property/alias field.
+
+**Decision/shipped.** `lxm image publish <instance>` publishes by fingerprint first (aliases never
+in the publish request; fingerprint read from the operation metadata), then creates/repoints aliases
+(sorted, `--replace-alias` required for an existing alias, description preserved unless given,
+idempotent re-publish reports `changed:false`). Running instances are refused with exit 2 unless
+`--stop`/`--force-stop` is passed (the provider rejects running publishes server-side; the instance
+is left stopped). `--description` maps to `Properties["description"]` and alias description;
+`--property` is repeatable; `--compression` is allowlisted and gated on
+`image_compression_algorithm`. An alias-write failure exits 4 but reports the published fingerprint
+and never auto-deletes it. `lxm image delete` resolves full fingerprint/unique prefix/alias/`local:`;
+images with aliases or used as an instance base image require `--force`, and the daemon's alias
+cascade is reported. Verified live read-only paths (list/dry-run/refusals) plus unit ordering and
+failure-preservation tests; a live publish/delete **mutation** gate remains for a disposable store
+because the shared lab store was deliberately not mutated beyond a probe image that was restored.
+
+### S.2 #67 — file push / pull
+
+**Assessment.** Confirmed: the driver had `CreateInstanceFile`/`DeleteInstanceFile` but no read
+method and no CLI surface. The SDK `GetInstanceFile` returns UID/GID/Mode/Type (no size), and the
+provider file write is **not atomic** (truncate+copy) and ignores mode/uid/gid on overwrite unless
+LXD's `instances_files_modify_permissions` flags are set (Incus has neither the client fields nor
+the server extension). `--create-dirs` via exec `mkdir -p` is unnecessary: the directory API is
+idempotent and mode-honouring on both providers.
+
+**Decision/shipped.** `lxm file push|pull` through the provider file API (live-verified on LXD
+5.21.11): binary round trip, mode/uid/gid on create, modify-existing path when the extension is
+present with an explicit warning otherwise, `-p` via the directory API, stdin spooled to a 0600 host
+temp file (bounded memory), pull-to-file via temp+rename with guest mode for new files, directory
+and symlink pulls refused (a symlink "content" is its target path — silently materialising it was
+the key review finding), `-` streams raw bytes and conflicts with `--format json` (exit 2 before any
+provider read). Exit codes: 2 usage/local, 4 provider/missing guest file, 5 instance not found.
+
+### S.3 #68 — script/run bugs
+
+**Assessment — all three claims reproduced live.** `--env` was `StringSliceVar` (CSV-split: comma
+values errored or silently injected extra variables); `--format json` returned `results: []` and
+dropped stdout/stderr; the script body was passed as `/bin/bash -l -c <body>` (200 KiB script failed
+with E2BIG and the whole body appeared in the guest `/proc/<pid>/cmdline`).
+
+**Decision/shipped.** `--env` is a repeatable `StringArrayVar` (commas preserved). Both commands
+populate one `results[]` entry per instance with additive `stdout`/`stderr`/`command_exit_code`
+(including failures). Scripts are delivered out of argv: the body is pushed as a mode-0700 temporary
+file owned by the target uid and run as `/bin/bash -l <file>`, removed on every path. **Review
+correction:** an intermediate stdin (`bash -s`) design changed the script's own stdin semantics
+(`read` consumed script text) — rejected; the temp-file design keeps stdin at EOF exactly as `-c`
+did (live: `read=[]`, 210 KiB script runs, `ps` shows only the temp path, no leftover files).
+
+### S.4 #69 — restart-required container config
+
+**Assessment — the issue's blanket list is partly wrong.** Live LXD 5.21.11 and provider source
+show `raw.apparmor` **is** hot-applied (the profile is reloaded inside the live-update loop; a new
+deny rule took effect immediately), while `raw.lxc`, `raw.idmap`, `security.privileged`,
+`security.idmap.*`, `security.syscalls.*`/`security.seccomp`/`raw.seccomp`, `security.nesting`,
+`environment.*`, `limits.kernel.*` and `linux.sysctl.*` are accepted on a running container but only
+applied at the next start (live: `volatile.idmap.next` pending and `/proc/self/uid_map` unchanged
+before restart, identity-mapped after). `linux.kernel_modules` is live-loaded by both providers and
+is not restart-required.
+
+**Decision/shipped.** Option A with the verified classification: a changed restart-required key on a
+running container sets `power_transition: "restart"`, plan text prints a `Transitions:` block and a
+warning naming the keys, and apply performs stop → PUT → start (existing executor path). Hot keys
+(`raw.apparmor`, `limits.*`, `boot.*`, `user.*`, …) never restart; unclassified `raw.`/`security.`/
+`linux.` keys get an advisory (“may require restart”) but never a guessed restart. A daemon-recorded
+pending idmap change on a config-converged instance warns instead of restarting an otherwise noop
+step. Verified live: `security.privileged` change → restart → effective; isolated `raw.apparmor`
+change → no restart and the rule is effective.
+
+### S.5 #70 — remote list JSON
+
+**Assessment.** Reproduced exactly: `remote list --format json` wrote the config document directly
+and `runWithContext` then appended the envelope, producing two concatenated documents. The issue’s
+audit requirement was also correct and initially missed: `remote add/remove/set-default/set-project`
+wrote human text to stdout in JSON mode, and the interactive prompt went to stdout.
+
+**Decision/shipped.** The registry rides in additive envelope fields
+`remotes{name:{address,provider,project,protocol,default,server_fingerprint}}` + `default_remote`
+(one document, `command: "list"`); prompts go to stderr; mutations emit a `results[]` entry instead
+of text in JSON mode. A regression test drives `run()` (not `rootCmd.Execute`) and asserts one
+document followed by `io.EOF`; a second test covers every remote verb.
+
+### S.6 #71 — plan fail-open and plan/apply binding
+
+**Assessment.** Confirmed: `fetchLiveSnapshots` and `fetchImageAliases` errors were discarded, so a
+reached-but-failing provider planned every instance as create with exit 0; the offline fallback was
+also triggered by implicit targeting (`LXM_REMOTE`, `LXM_PROVIDER`, a non-local `default_remote`),
+so the fail-open survived documented inputs (verified). The issue permits either a fail-closed
+default or an unambiguous offline distinction; review consensus favoured fail-closed.
+
+**Decision/shipped.** Plan/diff fail closed with `PROVIDER_ERROR` (exit 4) when a provider is
+reached but live state (instances, image aliases, referenced storage pools, ETags) cannot be read,
+and when no provider is reachable without declared targeting; `--offline` is the explicit,
+unambiguous opt-in (`plan.offline: true` + deterministic warning + text banner). Plan digest:
+SHA-256 over the canonical executable plan (`lxm/plan-digest/v1`) including `plan.targeting` and
+excluding volatile fields; `plan`/`diff` print it and expose `plan.sha256`, and
+`apply --expect-plan-sha256` aborts (exit 4, no mutation) on mismatch and (exit 2) on malformed
+input. Live-verified: deterministic digests, mismatch aborts before creation, manifest drift changes
+the digest, correct digest applies. Per-pool volume and ETag read errors now propagate.
+
+### S.7 #72 — container filesystem disks
+
+**Assessment — confirmed live.** LXD attaches `content_type: filesystem` custom volumes to
+containers (write/read, online grow, readonly second attach, detach/reattach persistence), while
+block custom volumes are rejected (`Custom block volumes cannot be used on containers`); lxm rejected
+all container disks at validation. `shift` is not a usable knob for custom volumes on the provider.
+
+**Decision/shipped.** Container disks accept filesystem custom volumes (`path` required, `bus`
+forbidden; managed `<inst>-<name>` with `size`/`pool` or external `source`); block mode stays VM-only
+with an actionable error. Managed volumes are `content_type=filesystem`; devices carry no `io.bus`;
+disk paths join the container tmpfs-shadow advisory; plan/apply create, grow and detach as for VMs.
+Review-driven data-safety fix: `status: absent` (and removal) **detaches only** — reconcile paths
+never delete a storage volume (STORAGE-SPEC §7.5), and an orphan advisory points at `lxm disk gc`;
+this also fixed a pre-existing contradiction where the planner emitted a delete volume op.
+Live-verified: create, noop, online grow, detach keeping the volume, and recreate (image change)
+preserving data. The live gate also exposed and fixed a pre-existing recreate bug: in-place rebuild
+now stops a running instance first (providers require a stopped instance) and starts it per the
+plan’s transition.
+
+### S.8 #73 — doctor provider awareness and AppArmor advisory
+
+**Assessment.** Confirmed the hardcoded LXD wording and the LXD-only group check; AppArmor is not
+reported by either provider’s server environment. This host is Linux 7.0 + AppArmor enabled but
+LXD 5.21.11, and a live probe did **not** reproduce the intra-container signal/`/proc` EACCES, so the
+advisory is gated narrowly (Incus 6.0.x only) to avoid false positives.
+
+**Decision/shipped.** Provider-aware socket line (`[OK] Incus/LXD socket reachable`) and group
+check (`incus-admin` on Incus, `lxd` on LXD, honest SKIP for remote/unknown). Incus 6.0.x + Linux
+`>= 7.0` + AppArmor-enabled emits `[WARN]` with the scoped `config.raw.apparmor` mitigation
+(`signal peer=@{profile_name}//&unconfined`, `ptrace (read) peer=@{profile_name}//&unconfined`) and
+counts container manifests lacking `raw.apparmor`; remote endpoints report `[INFO]` (AppArmor
+unknowable); LXD, older kernels, fixed Incus versions and disabled AppArmor are silent.
+`--format json` now emits `checks[]` and `warnings[]`; exit stays 0.
+
+### S.9 #74 — remote trust and credentials
+
+**Assessment.** Confirmed: non-interactive `remote add` silently TOFU-trusted the discovered
+certificate; one shared 10-year client pair was used for every remote; `RemoteEntry` already had
+`client_certificate`/`client_key` fields but the resolver ignored them; no pinning, expiry or
+rotation surface existed. Security review additionally found: a blanket non-TTY fail-closed would
+break scripted UNIX-socket remotes (scoped to HTTPS), `--insecure` was accepted together with
+`--token` (token capture by a MITM), and per-remote certificate generation had to happen *before*
+token enrollment; name-to-path use needed traversal validation.
+
+**Decision/shipped.** HTTPS `remote add` fails closed in non-interactive mode without an explicit
+trust decision (`--server-fingerprint` pin, `--accept-certificate`, or `--insecure`); a fingerprint
+mismatch exits 4 before anything is saved; `--insecure` is mutually exclusive with pinning/accepting
+and with `--token`. Per-remote ECDSA P-384 pairs (`--per-remote-cert`, 0600, validated names,
+`--cert-validity` 1–3650 days, explicit `--client-cert/--client-key`) are honored by the resolver,
+which also refuses group/other-readable keys; `remote cert-status` reports expiry (advisory, JSON
+`remote_certificates[]`), and `remote rotate-cert` performs **two-phase online re-enrollment with
+the still-trusted old pair**, copying `restricted`/`projects`/`name` so a restricted credential
+cannot silently become full-admin, swapping the local pair only after server acceptance with `.bak`
+backups. Rotating the shared pair is deliberately refused (it would break every remote at once);
+re-adding with `--per-remote-cert` is the supported migration. Covered by httptest mTLS enrollment
+tests (restricted/projects preserved); a live remote-node gate remains for an environment with a
+second daemon.
+
+### S.10 #75 — network_policy.egress_allow
+
+**Assessment.** Confirmed absent. Live bridge-ACL experiment showed LXD bridge ACLs are stateful
+(the generated chain starts with `ct state established,related accept`; OVN maps allow to
+allow-related), so one egress allow rule suffices — no ingress counterpart. Security review added
+two validation requirements: reject wildcard/over-broad destinations (a `/1` pair would bypass a
+`/0`-only check) and warn when the link-local/cloud-metadata range is admitted.
+
+**Decision/shipped.** `network_policy.egress_allow` mirrors `ingress_allow`: `from` group,
+explicit IPv4 `destination`, optional `protocol` (tcp/udp, default tcp) and `ports`; canonicalization
+and dedupe, deterministic ordering, inheritance/merge. Validation rejects unknown groups, wildcards
+and prefixes shorter than `/8`, overlaps with managed vswitch subnets, and duplicates; warns for
+link-local/metadata destinations, destinations inside the internal CIDR set, and rules aimed at
+`internet: true` vswitches (ineffective because the internal rejects outrank the allow). Compilation
+emits one egress allow per `internet: false` vswitch of the group; removal flips `tightened: true`.
+Live-verified: allowed port reachable (HTTP 200), other port and `8.8.8.8` refused, removal revokes,
+idempotent re-plan noop. OVN path is source-verified (no OVN chassis here).
+
+### S.11 Review record and disposition
+
+Two independent adversarial reviews were run on the remediation plan; every P0/P1 was adjudicated
+and the accepted items are implemented (rejected alternatives are noted).
+
+| Review finding | Severity | Disposition |
+|---|---|---|
+| #68 stdin delivery let scripts consume their own stdin (P0) | P0 | Accepted — replaced with an in-guest 0700 temp file; live-verified |
+| #74 fail-closed must be HTTPS-only (scripted UNIX remotes) | P1 | Accepted — scoped |
+| #74 rotation must re-enroll online and copy restricted/projects; refuse shared rotation | P1 | Accepted — implemented as two-phase re-enrollment, shared refused |
+| #74 `--insecure` + `--token` must be refused | P1 | Accepted |
+| #70 audit: other remote verbs wrote text before the envelope | P1 | Accepted — JSON mutations now structured, prompts on stderr |
+| #71 implicit targeting (`LXM_REMOTE`, default remote) survived the fail-open | P1 | Accepted — targeting predicate fixed, then superseded by fail-closed default |
+| #71 digest must include targeting / not drop security-relevant fields | P1 | Accepted — `plan.targeting` included; only volatile fields excluded |
+| #71 `--wait`/`--force` made plan and apply digests incomparable | P1 | Accepted — wait/recipe-preview annotations excluded; tests added |
+| #69 classification was missing start-only families (`environment.*`, `limits.kernel.*`, `linux.sysctl.*`, seccomp) | P1 | Accepted — classification extended; unknown keys advisory-only |
+| #74 per-remote certs must be generated before token enrollment | P1 | Accepted |
+| #74 remote name used as cert path without validation | P1 | Accepted — validated |
+| #71 per-pool volume/ETag errors still swallowed | P1 | Accepted — now fatal |
+| #72 `status: absent` deleted managed volumes (contradicts STORAGE-SPEC §7.5) | P1 | Accepted — detach-only + orphan advisory; spec already said never-delete |
+| #67 symlink file read lacked type info (silent target materialization) | P1 | Accepted — `FileInfo.Type` + refuse symlink/directory pulls |
+| #69 restart blast radius needs release notes | P1 | Accepted — release notes record the new restart semantics |
+| #75 `/1` pair bypasses wildcard rejection; metadata range | P2 | Accepted — prefix `< /8` rejected, link-local warning |
+| #66 use atomic `ImagesPost.Aliases` | P2 | Rejected — live evidence: aliases in the publish request create an orphan image on collision; publish-then-alias is the safe order |
+| #71 keep lenient alias-probe behaviour | — | Accepted session: alias probe failure is non-fatal (documented) but now warns instead of being silent; instance inventory is fatal |
+| #74 resolve-time key-mode fail-closed | P2 | Accepted at add/rotate time and resolve time (clear error) |
+| #67 `--create-dirs` via exec mkdir | P2 | Rejected — provider directory API is idempotent, mode-honouring and provider-agnostic |
+
+### S.12 Verification performed and limits
+
+**Performed.** `gofmt -l`, `go vet ./...`, full `go test ./...` (green), race tests on touched
+packages, docs-example compile gate, offline plan gates, `mkdocs build --strict`, and live LXD
+5.21.11 gates for: file round trip; script delivery (210 KiB, stdin EOF, no argv leakage); restart
+semantics (`security.privileged`, `raw.apparmor`, pending idmap); container disk lifecycle; egress
+allow/deny/revocation/idempotence; plan digest determinism and apply binding; remote list single
+document; doctor provider/group/JSON surfaces and the negative AppArmor case. Earlier the same
+session exercised the egress ACL and container-volume premises directly against the daemon.
+**Not performed / limits.** No Incus daemon (Incus-specific behaviour is source-verified against
+the pinned SDK and fetched `lxc/incus` sources); no KVM (VM paths unit/fake only); no OVN/OVS daemon
+(OVN rule shape source-verified); no second remote node (rotation covered by an httptest mTLS
+server, not a live Incus/LXD remote); no live `image publish`/`image delete` mutation on the shared
+lab store (dry-run/refusal paths only). These gaps are recorded rather than claimed as verified.
+
+### S.13 Behaviour changes and release notes (v1.14.0)
+
+* **Restarts are now part of apply:** changing a restart-required container `config:` key on a
+  running container schedules a stop/start. Review the `Transitions:` block before applying.
+* **Plan/diff fail closed:** a plan without a reachable provider (and without `--offline`) exits 4;
+  pass `--offline` for daemon-less authoring previews. CI/docs gates were updated accordingly.
+* **Non-interactive `remote add` fails closed** for HTTPS endpoints unless
+  `--server-fingerprint`/`--accept-certificate`/`--insecure` is passed. Scripted UNIX-socket adds are
+  unchanged.
+* **`--env` is no longer CSV-split** in `lxm script`/`lxm run`; repeat the flag for multiple values
+  (a value such as `--env OPTS=a=1,b=2` now stays one variable).
+* **`status: absent` disks detach only** — storage volumes are never deleted by reconcile paths; use
+  `lxm disk gc` to reclaim orphans.
+* **Image publish requires a stopped instance** unless `--stop`/`--force-stop` is passed; the
+  instance is left stopped (retained behaviour of the provider publish).
+* **New commands/flags:** `lxm file push|pull`, `lxm image publish|delete`,
+  `lxm remote cert-status|rotate-cert`, `lxm remote add --server-fingerprint/--per-remote-cert/
+  --client-cert/--client-key/--cert-validity`, `lxm plan|diff --offline`,
+  `lxm apply --expect-plan-sha256`.

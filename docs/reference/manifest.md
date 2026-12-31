@@ -581,6 +581,38 @@ config:
   Use least privilege and keep manifests reviewed; it is not a tenant boundary — use `volumes:` for
   mount-scope admission.
 
+**Restart-required keys (issue #69).** Every key below is accepted by the provider on a running
+container but only takes full live effect at the next start. Changing one on a running container
+must not leave a "converged" `0 noop` plan that lies, so lxm classifies them and schedules the
+restart as part of the plan:
+
+| Key / family | Why the live effect waits for a restart |
+| :-- | :-- |
+| `raw.lxc` | Re-validated on update, but applied to the container config generated at start. |
+| `raw.idmap`, `security.privileged`, `security.idmap.*` | The idmap is regenerated at start; the daemon records the pending map in `volatile.idmap.next` while the running namespace keeps the old map. |
+| `raw.seccomp`, `security.seccomp`, `security.syscalls.*` | The seccomp policy is generated at start. |
+| `security.nesting` | Adds start-time mount entries (`dev/.lxc/{proc,sys}`); the AppArmor-profile part is reloaded live, but the runtime effect is incomplete until restart. |
+| `environment.*` | Written into the container's LXC config at init; running processes keep the previous environment. |
+| `limits.kernel.*` | Rlimits are written at start (`lxc.prlimit.*`). |
+| `linux.sysctl.*` | Sysctls are applied to the container namespace at start. |
+
+**Hot-applied (deliberately *not* restart-required):** `raw.apparmor` (both providers reload the
+container AppArmor profile in their live-update loop), `security.devlxd`, `security.guestapi`,
+`security.protection.*`, `security.tags`, `limits.*`, `boot.*`, and `user.*`. Other
+`raw.*`/`security.*`/`linux.*` keys that lxm has not classified add an advisory warning — lxm does
+not guess a restart for them.
+
+**Plan and apply behaviour.** A restart-required change on a **running container** produces an
+`update` step with `power_transition: "restart"` plus the warning
+`instance "x": config <keys> requires a container restart to take effect; plan schedules a restart`.
+Text mode prints a `Transitions:` block (`restart <instance>`); `apply` stops the running instance,
+PUTs the update with a fresh ETag, then starts it, and reports
+`results[].power_transition: "restart"` in JSON. A provider-recorded pending idmap change
+(`volatile.idmap.next` differs from
+`volatile.idmap.current`) on an otherwise config-converged running container adds a warning that a
+restart is pending but lxm cannot restart a config-converged instance in place. See the
+[restart-required troubleshooting entry](../troubleshooting.md#config-change-needs-a-restart-issue-69).
+
 ---
 
 ## Networks
@@ -825,6 +857,11 @@ network_policy:
       source: 100.99.45.41/32
       protocol: tcp
       ports: ["22", "3000-3999"]
+  egress_allow:              # scoped external egress from a group (issue #75)
+    - from: isolated
+      destination: 192.0.2.10/32
+      protocol: tcp
+      ports: ["443", "3128"]
 ```
 
 * `allow` entries referencing a group with no vswitches fail with exit 3.
@@ -844,8 +881,34 @@ network_policy:
 | `protocol` | string | `"tcp"` | `"tcp"` or `"udp"`. |
 | `ports` | []string | — | LXD ACL destination ports: single ports, `a-b` ranges, comma lists; canonicalized/sorted/deduped, 1–65535, range `start < end`; omitted/empty ⇒ all ports. |
 
+`egress_allow` is the outbound counterpart of `ingress_allow` (issue #75): it lets a group's
+instances reach specific **external** IPv4 destinations even though the group's ACL has a
+default-reject egress action. It is meant for `internet: false` groups; on an `internet: true`
+group the rule is accepted but reported as ineffective (all egress is already allowed).
+
+| Field | Type | Default | Rules |
+| :-- | :-- | :-- | :-- |
+| `from` | string | — (required) | Source group with ≥1 present vswitch; unknown group ⇒ exit 3. The rule is compiled into every vswitch of that group. |
+| `destination` | string | — (required) | Explicit IPv4 CIDR, canonicalized with `net/netip` to the masked prefix. A bare address ⇒ exit 3 (message suggests `/32`); hostnames/zones/IPv6/4-in-6 ⇒ exit 3; wildcard `0.0.0.0/0` or a prefix shorter than `/8` ⇒ exit 3 (use `internet: true` for unrestricted egress). A destination overlapping a managed vswitch subnet ⇒ exit 3 (use a group-to-group `allow`); one inside the internal CIDR set ⇒ plan warning. |
+| `protocol` | string | `"tcp"` | `"tcp"` or `"udp"`. |
+| `ports` | []string | — | Same canonicalization as `ingress_allow`: single ports, `a-b` ranges, comma lists; sorted/deduplicated; 1–65535; a range must have `start < end`; omitted/empty ⇒ all ports. |
+
+* **Compilation.** One egress allow rule per vswitch of the `from` group (rule **G12**), with
+  `source` = that vswitch's subnet. No ingress counterpart is generated: LXD bridge ACLs are
+  stateful (`ct state established,related accept` precedes all rules) and OVN maps `allow` to
+  allow-related, so reply traffic needs no separate rule.
+* Duplicate rules (same `from`/`destination`/`protocol`/`ports` after normalization) are rejected
+  with exit `3`; identical rules declared in several manifests are deduplicated.
+* Removing or narrowing a rule produces an `update_acl` plan step; when no remaining rule covers
+  the removed traffic the step is marked `tightened: true` and `apply` emits the conntrack warning.
+  New connections are refused after apply; established flows persist until conntrack expiry. See
+  [Conntrack lifecycle](conntrack-lifecycle.md).
+* Link-local/cloud-metadata destinations (overlapping `169.254.0.0/16`) are rejected; rules aimed at an
+  `internet: true` group add deterministic plan warnings.
+
 * `network_policy` is a whole-object inheritance field: a leaf declaring any `network_policy`
-  replaces the inherited base object, so keep `allow`/`ingress_allow` together in the same layer.
+  replaces the inherited base object, so keep `allow`/`ingress_allow`/`egress_allow` together in
+  the same layer.
 * `host_access: true` on a grouped **bridge** vswitch adds an ingress allow from its gateway
   (`<ipv4>/32`) to the vswitch subnet so the LXD host can reach instances under the default-reject
   ACL. It is bridge-only; OVN is rejected in v1.
@@ -861,31 +924,36 @@ the `parent:` join pattern, and the caveats.
 
 ## Data disks (`disks`)
 
-Additional storage-pool volumes attached to **virtual machines** (VM-only in v1 — declaring `disks:`
-on a `type: container` fails with `exit 3`). Each disk is one of four combinations of two
-orthogonal axes:
+Additional storage-pool custom volumes attached to **virtual machines and containers** (issue #72).
+Each disk is one of four combinations of two orthogonal axes:
 
 * **Mode** — filesystem (guest-mounted) vs block (raw device) — selected by `path` presence.
+  **Block mode is VM-only**: a container can only attach a filesystem custom volume at a path, so a
+  container disk must declare `path` and must not declare `bus`.
 * **Ownership** — lxm-managed (lxm provisions the volume) vs external (a pre-existing custom volume)
   — selected by `source` presence.
 
 ```yaml
 disks:
-  - name: data                    # filesystem (managed)
+  # Container filesystem volume (managed): attaches as <instance>-<name>
+  - name: data
     size: 100GiB                  # required (managed); forbidden when source set
-    path: /var/lib/postgresql     # presence ⇒ filesystem mode
+    path: /var/lib/postgresql     # required on a container; presence ⇒ filesystem mode
 
-  - name: wal                     # block (managed)
-    size: 20GiB
-    bus: nvme                     # block-only; default "virtio-scsi"
-
-  - name: shared-fs               # filesystem (external)
-    source: web-root-vol          # pre-existing custom volume
+  # Container filesystem volume (external)
+  - name: web-root
+    source: web-root-vol          # pre-existing filesystem custom volume
     pool: fast-pool
     path: /srv/www
     readonly: true
 
-  - name: shared-block            # block (external)
+  # VM block device (managed)
+  - name: wal
+    size: 20GiB                   # path omitted ⇒ block mode (VM only)
+    bus: nvme                     # block-only; default "virtio-scsi"
+
+  # VM block device (external)
+  - name: shared-block
     source: ceph-osd-vol
     pool: fast-pool
 ```
@@ -895,16 +963,32 @@ disks:
 | `name` | string | — (required) | `^[a-z][a-z0-9-]{0,30}$`; not `root`. LXD device key `disk-<name>`. |
 | `size` | string | — | `#ByteSize`. **Required** when `source` unset (managed). **Forbidden** when `source` set (external). |
 | `pool` | string | `"default"` | Storage pool name. |
-| `path` | string | — | Guest mount path. **Presence ⇒ filesystem mode**; absence ⇒ block mode. |
+| `path` | string | — | Guest mount path. **Presence ⇒ filesystem mode**; absence ⇒ block mode. **Required on a container**; block mode on a container is exit `3`: `disk "data" of instance "x": block-mode disks require type: virtual-machine (a container can only attach a filesystem custom volume at a path)`. |
 | `source` | string | — | Pre-existing custom volume name in `pool`. **Presence ⇒ external ownership**. |
 | `readonly` | bool | `false` | Maps to device `readonly: "true"`. |
-| `bus` | string | `"virtio-scsi"` | `"virtio-scsi" \| "virtio-blk" \| "nvme"` → `io.bus`. **Block mode only**; rejected with `path`. The default `virtio-scsi` is LXD's own bus default and is omitted from the device map. |
+| `bus` | string | `"virtio-scsi"` | `"virtio-scsi" \| "virtio-blk" \| "nvme"` → `io.bus`. **Block mode only** (rejected with `path`, and on containers: `bus is only supported for block-mode VM disks (containers attach filesystem volumes at a path)`). The default `virtio-scsi` is LXD's own bus default and is omitted from the device map. |
 
-Managed volumes are named `<instance>-<name>`; their `size` is managed via the storage-volume API
-(`size` never appears on the LXD device map). External volumes are probed at plan time — a missing
-external volume fails with `exit 4`. Growing a managed volume is an online update (no restart);
-shrinking is rejected at plan time (`exit 3`). Removing a disk from the manifest detaches the device
-only — lxm never deletes storage volumes.
+Managed volumes are named `<instance>-<name>` and created with `content_type=filesystem` for a
+container disk (`block` for a VM block disk), carrying `user.lxm.managed=true`. Their `size` is
+managed via the storage-volume API (`size` never appears on the LXD device map). External volumes
+are probed at plan time — a missing external volume fails with `exit 4`. Growing a managed volume is
+an online update (no restart); shrinking is rejected at plan time (`exit 3`). A filesystem ⇄ block
+mode switch cannot be reconciled in place (exit `3`): remove the disk and re-provision the volume.
+
+**Lifecycle.** Removing a disk from the manifest, or declaring `status: absent`, detaches the device
+only — lxm **never deletes storage volumes in a reconcile path**, because they hold persistent data
+(the point of a container filesystem volume); a `status: absent` managed volume is reported as
+`… is detached but not deleted (lxm never deletes storage volumes); run 'lxm disk gc' to reclaim
+it`. `lxm disk gc` is the explicit reclamation command. Recreating an instance (for example an
+`image` change) keeps its managed volumes: plan/apply only issue idempotent create/grow operations,
+never deletes, so the data survives the rebuild. `attach: false` keeps a managed volume provisioned
+without attaching it.
+
+Container disk destinations are subject to the same container-managed tmpfs shadow warning as
+mounts (issue #63/#72): `plan`/`apply`/`diff` warn when `disks[].path` is at or under `/run`,
+`/var/run`, `/run/lock`, `/var/lock`, `/dev`, `/dev/shm`, `/dev/pts`, `/proc`, `/sys`, or `/tmp`,
+because the container init may mount a fresh tmpfs over the parent and hide the volume.
+Prefer `/opt/...`, `/var/lib/...`, or `/etc/lxm/...`.
 
 See `STORAGE-SPEC.md` (repository root) for the authoritative feature specification.
 
@@ -1443,9 +1527,13 @@ ssh_keys:
 | Device name/type/path/source/uid/gid invalid, duplicate device name/path, device path colliding with a mount destination, devices on a VM, or unknown device field | `exit 3` |
 | `config:` key is lxm-managed/reserved (`user.lxm.*`, `volatile.*`, `image.*`, limits/boot/cloud-init keys) or empty | `exit 3` |
 | `remove.devices`/`remove.volumes` matching nothing | `exit 3` |
-| `disks:` on a `type: container` | `exit 3` |
+| Block-mode disk (no `path`) or `bus` on a `type: container` | `exit 3` |
 | Managed disk (`disks`) without `size`, or external disk (`source`) with `size` | `exit 3` |
 | Disk `bus` set in filesystem mode (`path`) | `exit 3` |
+| Disk shrink, or a filesystem ⇄ block mode switch on an existing disk | `exit 3` |
+| `network_policy.egress_allow` destination not an explicit IPv4 CIDR, wildcard/prefix shorter than `/8`, unknown `from` group, or destination overlapping a managed vswitch subnet | `exit 3` |
+| Duplicate normalized `network_policy.egress_allow` rule | `exit 3` |
+| Restart-required `config:` key changed on a running container | plan schedules a restart (`exit 0`, warning + `power_transition: "restart"`) |
 | Invalid Unix-socket endpoint (relative, non-clean, abstract `@`, >107 bytes, non-`unix:` scheme) | `exit 3` |
 | Duplicate socket name, duplicate host-side socket path, or duplicate instance-side listen path | `exit 3` |
 | Socket `uid`/`gid` out of range, or `mode` outside `0000`–`0777` | `exit 3` |

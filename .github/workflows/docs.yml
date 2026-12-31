@@ -67,7 +67,7 @@ jobs:
           # Every non-interactive command prints a "Usage:" line; the reference
           # page must contain it byte-for-byte. `ssh` disables flag parsing so
           # its --help never prints a usage line; it is checked manually below.
-          for cmd in apply plan diff list status init run script snapshot rollback shell include compile doctor completion; do
+          for cmd in apply plan diff list status init run script snapshot rollback shell include compile doctor completion file; do
             usage="$(./lxm "$cmd" --help 2>&1 | sed -n '/^Usage:/{n;p;}' || true)"
             if [ -z "$usage" ]; then
               echo "::error::no Usage line from 'lxm $cmd --help'" >&2
@@ -79,6 +79,29 @@ jobs:
               fail=1
             fi
           done
+          # Nested subcommands have their own Usage lines (issue #66/#67/#74).
+          while IFS= read -r cmdline; do
+            [ -z "$cmdline" ] && continue
+            read -r -a parts <<< "$cmdline"
+            usage="$(./lxm "${parts[@]}" --help 2>&1 | sed -n '/^Usage:/{n;p;}' || true)"
+            if [ -z "$usage" ]; then
+              echo "::error::no Usage line from 'lxm $cmdline --help'" >&2
+              fail=1
+              continue
+            fi
+            if ! grep -qF -- "$usage" "$doc"; then
+              echo "::error::$doc is missing the usage line: $usage" >&2
+              fail=1
+            fi
+          done <<'CMDS'
+file push
+file pull
+image publish
+image delete
+remote add
+remote cert-status
+remote rotate-cert
+CMDS
           if ! grep -qF -- "  lxm ssh <name> [ssh_args...]" "$doc"; then
             echo "::error::$doc is missing the ssh usage line" >&2
             fail=1

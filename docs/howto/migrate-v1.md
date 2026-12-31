@@ -19,8 +19,8 @@ lxm treats any manifest **without** a `schema:` field as `lxm/config/v1`. It sti
 ```text
 $ lxm doctor --skip-remote .
 Running lxm doctor diagnostic checks...
-[SKIP] Remote LXD socket check skipped
-[OK] lxd group membership
+[SKIP] Remote provider socket check skipped
+[SKIP] Provider group membership (provider type unknown)
 [OK] Kernel idmapped mounts support
 Warning: Un-migrated config (missing schema: lxm/config/v2): legacy.yaml
 ```

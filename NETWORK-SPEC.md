@@ -27,7 +27,9 @@ default does not manage the LXD network objects themselves. This feature adds:
      network),
    - networks that communicate mutually,
    - network groups: intra-group allow, inter-group deny by default, with explicit selective
-     allowances between groups.
+     allowances between groups,
+   - scoped external grants: explicit external IPv4 CIDRs/ports admitted inbound
+     (`ingress_allow`) or outbound from an `internet: false` group (`egress_allow`, issue #75).
 
 ### 1.1 Why "vswitches"
 
@@ -65,7 +67,7 @@ Constraints were verified against the LXD 6.x reference documentation:
 | C2 | ACL groups and network selectors (`@internal`/`@external`) are **not supported on bridges** (OVN-only). | Compilation uses only concrete CIDR subjects. "Internet" is an `allow` to `0.0.0.0/0` plus higher-priority explicit `reject` rules for internal CIDRs (C3). |
 | C3 | Rule priority is **action-based**, not list-order: `drop` > `reject` > `allow` > default action (default `reject`). | Explicit `reject` rules deterministically outrank any `allow` regardless of specificity. This is the enforcement backbone — and the reason subtraction must be done by **CIDR decomposition**, not list removal (§5.2). |
 | C4 | LXD baseline network service rules are added **before** ACL rules and cannot be blocked by them. | DHCP/DNS from instances to the vswitch gateway (`.1`) is guaranteed. `lxm` generates no service rules and cannot break them. |
-| C5 | `allow` rules are **stateful** (the `allow-stateless` variant is the explicit opt-out; documented in Incus, same lineage — the LXD docs do not state this explicitly). | One-way policies depend on this. Verified on real LXD 6.9 (gate T1, §13). |
+| C5 | `allow` rules are **stateful** in both directions (the `allow-stateless` variant is the explicit opt-out; documented in Incus, same lineage — the LXD docs do not state this explicitly). Bridge ACLs prepend `ct state established,related accept` to the shared chain; OVN maps `allow` to `allow-related` (LXD nftables ACL templates and `acl_ovn.go`; the same evidence is recorded in the G12 compiler comment, `internal/network/compile.go`). | One-way policies and **scoped egress grants** depend on this: return traffic needs no ingress rule (R5/R13). Verified on real LXD 6.9 (gate T1, §13) and LXD 5.21.11 for external egress (gate T12, §13). |
 | C6 | With the `iptables` firewall driver, IP-range subjects (a–b form) are unsupported. | Only CIDR subjects are generated. (The backend is chosen daemon-side and is not API-observable per network; CIDR-only rules make the backend choice irrelevant.) |
 | C7 | ACLs are available for bridge and OVN networks (`network_acl` API extension, LXD ≥ 4.10). | Prerequisite gate + `lxm doctor` bridge-ACL probe (§8.4). |
 | C8 | LXD validates `security.acls` references at network create/update time — referencing a missing ACL is an API error. | Execution ordering: ACLs must exist before the vswitches that reference them (§8.3). |
@@ -75,9 +77,12 @@ Constraints were verified against the LXD 6.x reference documentation:
 > **Version pinning.** C1–C8 were verified against LXD 6.9; C9 was verified on LXD 5.21.9 as part
 > of the issue-#14 evidence and is exercised by the host_access feature; C10 was verified against
 > the Incus v7.3.0 daemon source and upstream cluster docs, and is encoded by the repo's cluster
-> mock. The `network_acl` extension's 4.10 floor reflects its **OVN** origin; **bridge** ACL support
-> arrived in a later LXD release. The authoritative capability check is the `lxm doctor` probe,
-> which creates and deletes a throwaway bridge ACL for real (§8.4).
+> mock. Scoped external egress (`egress_allow`, issue #75) is live-verified on LXD 5.21.11
+> (bridge ACLs) and source-verified for OVN (`allow` → `allow-related`, direction via
+> `inport`/`outport`) but not live-tested on an OVN chassis (§13, T12). The `network_acl`
+> extension's 4.10 floor reflects its **OVN** origin; **bridge** ACL support arrived in a later LXD
+> release. The authoritative capability check is the `lxm doctor` probe, which creates and deletes
+> a throwaway bridge ACL for real (§8.4).
 
 ## 3. Manifest Schema
 
@@ -127,6 +132,11 @@ network_policy:
       source: 100.99.45.41/32 # explicit IPv4 CIDR; no hostnames
       protocol: tcp
       ports: ["22", "3000-3999"]
+  egress_allow:               # scoped external destinations for internet: false groups
+    - from: quarantine
+      destination: 192.0.2.10/32  # explicit IPv4 CIDR; wildcard/over-broad rejected
+      protocol: tcp
+      ports: ["3128"]         # optional; omitted = all ports
 ```
 
 ### 3.1 `vswitches` field reference
@@ -141,7 +151,7 @@ network_policy:
 | `ipv6` | string | `"none"` | v1: only `"none"` (IPv6 policy compilation is deferred — accepting a CIDR without compiling policy for it would be a silent security hole). |
 | `nat` | bool | `true` | → `ipv4.nat`. |
 | `group` | string | — | Optional group membership. Absence ⇒ managed for addressing only (no ACLs). Removing `group` later detaches the ACL (§8.2). |
-| `internet` | bool | `true` | Only meaningful with `group`. `true` ⇒ egress to the internet allowed. `false` ⇒ fully internal group (internet-bound egress rejected). |
+| `internet` | bool | `true` | Only meaningful with `group`. `true` ⇒ egress to the internet allowed. `false` ⇒ fully internal group (internet-bound egress rejected) — `egress_allow` is the declarative exception mechanism for explicit external destinations on such groups. |
 | `mtu` | int | — | Optional MTU override (maps to `bridge.mtu` on OVN; must be ∈ [576, 65535]). |
 | `host_access` | bool | `false` | Bridge-only opt-in: emit ingress `allow source=<gateway>/32 destination=<subnet>` so the LXD host is not blocked by the ACL default-reject (R11/G10). Requires `group`; rejected on `type: ovn` (host traffic traverses the OVN logical router; use a bridge, or leave the OVN vswitch ungrouped and manage its ACL manually in v1). |
 | `config` | map[string]string | — | Optional backend-specific passthrough options (managed keys take strict precedence). Passthrough keys are reconciled additively on create and update: keys declared in `config` set or update live provider network options, while omitted keys are preserved (to delete an unmanaged passthrough key, use `lxc/incus network unset`). On adopted networks, manifest passthrough keys overwrite existing live values. |
@@ -175,6 +185,11 @@ network_policy:
       source: <ipv4-cidr>      # required; canonical IPv4 CIDR (netip), no hostnames/zones/4-in-6
       protocol: tcp            # "tcp" (default) | "udp"
       ports: ["22", "3000-3999"] # optional; omitted = all ports
+  egress_allow:                # optional; group -> scoped external destination (issue #75)
+    - from: <group>            # required; a group with ≥1 vswitch
+      destination: <ipv4-cidr> # required; canonical IPv4 CIDR, prefix length ≥ /8
+      protocol: tcp            # "tcp" (default) | "udp"
+      ports: ["443", "3128"]   # optional; omitted = all ports
 ```
 
 `ingress_allow` fields:
@@ -186,21 +201,51 @@ network_policy:
 | `protocol` | string | `"tcp"` | `"tcp"` \| `"udp"`. |
 | `ports` | []string | — | Optional LXD ACL destination-port syntax: single ports, `a-b` ranges, and comma-separated lists. Canonicalized (leading zeros removed), sorted, and deduplicated; values must be 1–65535 and a range must have `start < end` (use a single port for equal endpoints). Omitted/empty ⇒ all ports. |
 
+`egress_allow` fields (issue #75 — scoped external egress from a group, the symmetric counterpart
+of `ingress_allow`):
+
+| Field | Type | Default | Rules |
+| :-- | :-- | :-- | :-- |
+| `from` | string | — (required) | Source group; must have ≥1 vswitch (unknown ⇒ exit 3: `network_policy.egress_allow: group "<name>" has no vswitches assigned`). The rule is compiled into every vswitch of that group whose `internet` is `false`. |
+| `destination` | string | — (required) | Explicit IPv4 CIDR, canonicalized with `net/netip` to the masked prefix. Bare addresses (`use <addr>/32`), hostnames, zones, 4-in-6 literals and IPv6 are rejected; `0.0.0.0/0` is rejected with a pointer to `internet: true`; **every prefix shorter than `/8` is rejected** (the message names the prefix length) so the `/1` + `/1` decomposition trick cannot re-open the internet. A destination overlapping any declared vswitch subnet is rejected with a pointer to a group-to-group `allow:` (managed peers are reached by policy, not by external CIDR grants). A destination overlapping `169.254.0.0/16` (cloud metadata/link-local) is **rejected**: an isolation feature must not be able to re-open metadata endpoints. Destinations inside operator `internal_cidrs` are allowed but warned (the issue's corporate/tailnet use case). |
+| `protocol` | string | `"tcp"` | `"tcp"` \| `"udp"`. Materialized when empty (the issue's "required if ports set" is a premise correction: `ingress_allow` behaves identically). |
+| `ports` | []string | — | Same LXD ACL destination-port syntax and canonicalization as `ingress_allow` (§3.2): single ports, `a-b` ranges and comma lists; leading zeros removed, sorted, deduplicated; 1–65535; `start < end`. Omitted/empty ⇒ all ports. Duplicate normalized rules within one manifest ⇒ exit 3. |
+
 Ingress grants are **ingress-only**: they admit new flows from `source` to the target group's
 instances on the selected protocol/ports and do not create egress allowances or change
-`internal_cidrs` / G7/G8 behavior. Removal revokes new flows on the next apply (established
-conntrack entries persist, §9). Duplicate normalized rules within one manifest are rejected; the
-same rule declared identically in multiple fleet manifests dedups silently.
+`internal_cidrs` / G7/G8 behavior. Scoped external **egress** is the separate `egress_allow`
+(R13): it admits new flows *from* a group's subnet to an external destination on the selected
+protocol/ports, only on `internet: false` vswitches, and needs no ingress counterpart (C5).
+Removal of either grant revokes new flows on the next apply (established conntrack entries persist,
+§9). Duplicate normalized rules within one manifest are rejected; the same rule declared identically
+in multiple fleet manifests dedups silently.
 
-Like `allow`, `ingress_allow` participates in **whole-object `network_policy` inheritance**: a
-leaf declaring any `network_policy` object replaces the inherited base object wholesale. Declare
-`allow` and `ingress_allow` in the same layer (typically `_base.yaml`).
+`egress_allow` fleet-time warnings (deterministic, attributed to the declaring file; none of them
+abort the plan):
+
+* **`internet: true` group is ineffective** — for a vswitch with the G7 wildcard allow, an egress
+  grant is subsumed: `network_policy.egress_allow: group "<g>" has internet: true, so all egress is
+  already allowed; the rule for <destination> has no effect (egress_allow is for internet: false
+  groups)`. The compiler skips the rule on every `internet: true` vswitch of the group; in a mixed
+  group it is still emitted on the `internet: false` vswitches (the warning only fires when *all*
+  of the group's vswitches are `internet: true`).
+* **Link-local / cloud metadata** — a destination overlapping `169.254.0.0/16` (e.g.
+  `169.254.169.254/32`) is **rejected** (exit 3): `… overlaps the link-local/cloud-metadata range
+  (169.254.0.0/16); egress_allow must not re-open metadata endpoints — declare a specific routable
+  service CIDR instead`.
+* **Internal-set destination** — a destination inside the canonical internal CIDR set (defaults ∪
+  `internal_cidrs` ∪ managed subnets): `… is inside the internal CIDR set; prefer a group-to-group
+  allow when the destination is a managed network`.
+
+Like `allow`, `ingress_allow` and `egress_allow` participate in **whole-object `network_policy`
+inheritance**: a leaf declaring any `network_policy` object replaces the inherited base object
+wholesale. Declare all three lists in the same layer (typically `_base.yaml`).
 
 * `network_policy` is a **scalar object within a single manifest tree**: presence-wins
   whole-value replacement in inheritance (no field-level merge, no `remove`/`replace` directives).
   The "additive" language on `internal_cidrs` refers to the locked default internal set, not to
-  inheritance. Across sibling manifests the `allow`, `ingress_allow`, and `internal_cidrs` lists
-  are **unioned and deduplicated** (§7).
+  inheritance. Across sibling manifests the `allow`, `ingress_allow`, `egress_allow`, and
+  `internal_cidrs` lists are **unioned and deduplicated** (§7).
 * `from == to` is legal but redundant (intra-group is already allowed); flagged by a plan warning.
 * An entry referencing an unknown group ⇒ exit 3:
   `network_policy: group "<name>" has no vswitches assigned`.
@@ -208,7 +253,7 @@ leaf declaring any `network_policy` object replaces the inherited base object wh
   `(from, to)` pair with a **differing** `direction` ⇒ exit 3.
 * `internal_cidrs` entries must be valid CIDRs; duplicates dedup silently.
 
-## 4. Policy Semantics (R1–R12)
+## 4. Policy Semantics (R1–R13)
 
 For traffic **crossing a vswitch boundary** (leaving one vswitch toward another network or the
 outside; see C1 for the intra-vswitch caveat), with `allow` stateful (C5, verified):
@@ -227,6 +272,7 @@ outside; see C1 for the intra-vswitch caveat), with `allow` stateful (C5, verifi
 | R10 | Multi-NIC bypass (invariant + warning) | An instance with NICs on vswitches from ≥2 distinct groups can forward traffic between them if guest IP forwarding is enabled (the policy filters vswitch boundaries, not guest routing). `lxm plan` warns: `instance "<n>" NICs span network groups [<g1>, <g2>]; guest routing may bypass network_policy`. Preventing this is out of scope for v1. |
 | R11 | Host access | A grouped **bridge** vswitch with `host_access: true` admits ingress from its own gateway address (`<ipv4>/32`) to its subnet (G10). Without it, the host is subject to the default ingress reject (verified empirically on LXD 5.21.9); DHCP/DNS remain baseline-allowed (C4). This does not widen inter-group or internet access. OVN is rejected in v1 (the host source traverses the logical router). |
 | R12 | External ingress grant | `network_policy.ingress_allow` emits ingress `allow` rules on every vswitch of the target group, matching an explicit external IPv4 CIDR and optional protocol/ports (G11). Unmatched ingress still hits the reject default; removing a grant revokes new flows at the next apply. |
+| R13 | Scoped external egress grant | `network_policy.egress_allow` emits egress `allow` rules on every `internet: false` vswitch of the `from` group, with `source = <that vswitch's subnet>`, `destination = <rule CIDR>` and optional protocol/destination ports (G12). Unmatched egress still hits the reject default; the grant is stateful (C5), so **no ingress counterpart is generated**. It is ineffective (and warned about) on `internet: true` groups, whose G7 wildcard already admits all egress and whose G8 rejects outrank CIDR allows. Removing a grant revokes new flows at the next apply (`update_acl`, `tightened: true`). |
 
 ## 5. Compilation to LXD Network ACLs (deterministic)
 
@@ -264,11 +310,16 @@ All generators are formulated from the ACL being compiled — vswitch `V` in gro
 | G9 | egress | **reject** | `S_V` | `<resolver>/32` (ports `1-52,54-65535` TCP/UDP, ICMP4) | **OVN only**: port guards restricting carved resolver access strictly to DNS (port 53) |
 | G10 | ingress | allow | `V.gateway/32` | `S_V` | `host_access: true` on a **bridge** vswitch (R11) |
 | G11 | ingress | allow | `R.source` ∀ R ∈ `ingress_allow`, R.to = `G_V` | `S_V` | external ingress grants (R12); optional `protocol` + `destination_port` from the rule |
+| G12 | egress | allow | `S_V` | `R.destination` ∀ R ∈ `egress_allow`, R.from = `G_V` | scoped external egress grants (R13), **only when V has `internet: false`**; optional `protocol` + `destination_port` from the rule |
 
 `PermittedEgress(V)` = the union of destination subnets produced by G1, G3, G4 (all ≠ `S_V`).
 
 No other rules are generated; everything unmatched hits the reject defaults. G10/G11 are
-ingress-only and do not change the G7/G8 egress model. Deterministic ordering within each ACL:
+ingress-only and do not change the G7/G8 egress model. G12 is egress-only and is generated only on
+`internet: false` vswitches (a mixed group gets it on its `internet: false` vswitches only); it
+needs no ingress mirror because ACL allows are stateful (C5). The rule is compiled before dedupe and
+the deterministic sort, so declaration order across fleet manifests cannot affect the ACL.
+Deterministic ordering within each ACL:
 `(direction, action, source, destination, protocol, destination_port, icmp_type)`, then deduplicated.
 
 ### 5.2 Internal set, decomposition & host protection
@@ -349,6 +400,14 @@ Given the §3 manifest (`vms` 10.30.0.0/24, `containers` 10.40.0.0/24, `services
   `100.99.45.41/32 → 10.60.0.0/24 dport 22,3000-3999` to `lxm-labbr0` only (G11); every other
   source or port still hits the default reject. Removing the rule makes the next plan an
   `update_acl` with `ingress.removed` and `tightened: true`.
+* **Scoped external egress on quarantine** — `egress_allow: [{from: quarantine,
+  destination: 192.0.2.10/32, protocol: tcp, ports: ["3128"]}]` adds one egress allow
+  `10.60.0.0/24 → 192.0.2.10/32 tcp dport 3128` to `lxm-labbr0` (G12). Because the ACL's default
+  egress action is `reject` (R6), every other external destination/port stays refused; the return
+  leg is admitted by the stateful `ct state established,related accept` path (C5), so no ingress
+  rule is emitted. Removing the rule makes the next plan an `update_acl` with `egress.removed` and
+  `tightened: true`. On a group whose vswitches are `internet: true` the rule is skipped and the
+  plan warns it has no effect.
 
 ## 6. Instance NIC Integration
 
@@ -381,13 +440,16 @@ Given the §3 manifest (`vms` 10.30.0.0/24, `containers` 10.40.0.0/24, `services
   each leaf, which carries a copy. Dedup-on-identical is what makes the recommended `_base.yaml`
   placement work. **Within a single merged tree**, identical redeclarations are likewise allowed
   (deduplicated); only the fleet union reports conflicts, with both file paths.
-* **`network_policy` across sibling manifests**: `allow` entries, `ingress_allow` grants, and
-  `internal_cidrs` are unioned and deduplicated. A conflicting `(from, to)` pair (differing
-  `direction`) ⇒ exit 3:
+* **`network_policy` across sibling manifests**: `allow` entries, `ingress_allow` grants,
+  `egress_allow` grants, and `internal_cidrs` are unioned and deduplicated. A conflicting
+  `(from, to)` pair (differing `direction`) ⇒ exit 3:
   `network_policy: conflicting declarations for "<from>" → "<to>" (both vs egress) in "<fileA>" and "<fileB>"`.
   Identical normalized ingress rules dedup; semantically distinct protocol/port grants are all
-  retained. Target-group existence, source/target-subnet overlap, and wildcard warnings are
-  validated fleet-wide at union time (after all manifests are loaded).
+  retained. Identical normalized egress rules dedup; a duplicate rule **within one manifest** is
+  exit 3 (`network_policy.egress_allow[i]: duplicate rule for group …`), while identical rules
+  across manifests dedup. Target-group existence, source/target-subnet overlap, wildcard /
+  over-broad / metadata / internal-set warnings are validated fleet-wide at union time (after all
+  manifests are loaded).
 * **Selector-scope invariant**: when `-g`/`--name` filters which instances are applied, `vswitches`
   and `network_policy` are still compiled against the **entire loaded manifest set**, not the
   filtered subset — otherwise peer vswitches would vanish from the group registry and produce
@@ -414,14 +476,14 @@ type NetworkStep struct {
     Changed   bool
     Diff      []FieldDiff        // `rules` count summary + ingress.added/removed, egress.added/removed
     Tightened bool               // update_acl removes/narrows allows (§9)
-    ACLPost   *api.NetworkACLsPost
-    ACLPut    *api.NetworkACLPut
-    NetPost   *api.NetworksPost
-    NetPut    *api.NetworkPut
+    ACLPost   *provider.NetworkACLCreateRequest
+    ACLPut    *provider.NetworkACLUpdateRequest
+    NetPost   *provider.NetworkCreateRequest
+    NetPut    *provider.NetworkUpdateRequest
     Member    string               // segment routing home when vswitches[].member is set (issue #45);
                                    // informational only — the provider call stays cluster-wide (§8.7)
     StageMembers []string          // create_vswitch, clustered bridge: members staged pending (§8.6)
-    ClusterWide  map[string]string // create_vswitch, clustered bridge: config committed targetless (§8.6)
+    ClusterWide  map[string]string // json commit_config; create_vswitch, clustered bridge: config committed targetless (§8.6)
     MemberConfig map[string]string // member-specific staging subset (empty for today's fields, §8.6)
 }
 ```
@@ -706,7 +768,10 @@ ride the kernel's conntrack `established,related` accept path, which sits ahead 
 * **Old flows outlive tightened policy.** A connection permitted before a tightening keeps flowing
   until its conntrack entry expires (kernel default for established TCP:
   `nf_conntrack_tcp_timeout_established` = **432000 s ≈ 5 days**). New connections are rejected
-  immediately. **Verified on real LXD 6.9.**
+  immediately. **Verified on real LXD 6.9.** This applies to both directions and therefore to
+  `ingress_allow` and `egress_allow` removal alike: revoking a scoped egress grant blocks new
+  outbound flows on the next apply while pre-existing flows keep riding `established,related`
+  (verified for egress on LXD 5.21.11, §13 T12).
 * **`lxm` never flushes conntrack in v1.** Flushing requires host-root `conntrack`/`nft` and has
   blast radius beyond lxm-managed objects (Docker, other bridges, host sockets share the table); it
   would violate the tool's least-privilege posture.
@@ -728,7 +793,9 @@ Full user documentation: `docs/reference/conntrack-lifecycle.md`.
 * `lxm plan/apply --format json`: `network_steps` renders inside the `plan` object (additive).
   `create_acl` steps carry a `rules` count summary; `update_acl` steps carry a `rules` count plus
   per-rule `ingress.added`/`ingress.removed`/`egress.added`/`egress.removed` entries, so
-  host-access and ingress-grant changes are visible without diffing the full `acl_put` payload.
+  host-access, ingress-grant and `egress_allow` changes are visible without diffing the full
+  `acl_put` payload. Removing an `egress_allow` rule yields `egress.removed` and sets
+  `tightened: true` (same `allowsRemoved` rule as ingress, §9).
   `apply` adds a top-level `network_results: [{name, kind, changed, ok, duration_ms}]` alongside
   `results`, so a network-phase failure is machine-distinguishable from an instance-phase failure.
   A failed network step also appears in `errors` with the failing object's name in the `name` field
@@ -740,23 +807,29 @@ Full user documentation: `docs/reference/conntrack-lifecycle.md`.
   envelope's `network_results` records the failing step and its `PROVIDER_ERROR` (exit 4) surfaces in
   the top-level `errors` array.
 
-## 11. LXD Service Surface (`internal/lxd`)
+## 11. Provider Service Surface (`internal/provider`)
+
+The provider-agnostic `NetworkService` (implemented by the LXD, Incus and fake drivers) — no SDK
+types cross the interface boundary:
 
 ```go
 type NetworkService interface {
-    GetNetworks() ([]api.Network, error)
-    GetNetwork(name string) (*api.Network, string, error)
-    CreateNetwork(net api.NetworksPost) error
-    UpdateNetwork(name string, net api.NetworkPut, etag string) error
-    GetNetworkACLs() ([]api.NetworkACL, error)
-    GetNetworkACL(name string) (*api.NetworkACL, string, error)
-    CreateNetworkACL(acl api.NetworkACLsPost) error
-    UpdateNetworkACL(name string, acl api.NetworkACLPut, etag string) error
-    DeleteNetworkACL(name string) error
+    GetNetworks(ctx context.Context) ([]Network, error)
+    GetNetwork(ctx context.Context, name string) (*Network, string, error)
+    CreateNetwork(ctx context.Context, net NetworkCreateRequest) error
+    UpdateNetwork(ctx context.Context, name string, net NetworkUpdateRequest, etag string) error
+    DeleteNetwork(ctx context.Context, name string) error
+    GetNetworkACLs(ctx context.Context) ([]NetworkACL, error)
+    GetNetworkACL(ctx context.Context, name string) (*NetworkACL, string, error)
+    CreateNetworkACL(ctx context.Context, acl NetworkACLCreateRequest) error
+    UpdateNetworkACL(ctx context.Context, name string, acl NetworkACLUpdateRequest, etag string) error
+    DeleteNetworkACL(ctx context.Context, name string) error
 }
 ```
 
-In-memory fakes back the same interface for unit/integration tests.
+`provider.NetworkACLRule` carries `Action`/`Source`/`Destination`/`Protocol`/`SourcePort`/
+`DestinationPort`/`ICMPType`/`ICMPCode`/`State`/`Description`; the compiler emits CIDR-only subjects
+(§5). In-memory fakes (`internal/provider/fake`) back the same interface for unit/integration tests.
 
 ## 12. Implementation Notes
 
@@ -767,8 +840,13 @@ In-memory fakes back the same interface for unit/integration tests.
 **Go structs (`internal/config`)** — `VSwitchConfig` (`Name`, `Type`, `Driver`, `IPv4`, `IPv6`,
 `NAT *bool`, `Group`, `Internet *bool`, `HostAccess bool`; `NAT`/`Internet` nil defaults to `true`),
 `NetworkPolicyRule` (`From`, `To`, `Direction`; empty = `both`), `IngressAllowRule` (`To`,
-`Source`, `Protocol`, `Ports`), `NetworkPolicy` (`InternalCIDRs`, `Allow`, `IngressAllow`), added
-to `Config` as `VSwitches []VSwitchConfig` and `NetworkPolicy *NetworkPolicy`.
+`Source`, `Protocol`, `Ports`), `EgressAllowRule` (`From`, `Destination`, `Protocol`, `Ports`;
+issue #75), `NetworkPolicy` (`InternalCIDRs`, `Allow`, `IngressAllow`, `EgressAllow`), added to
+`Config` as `VSwitches []VSwitchConfig` and `NetworkPolicy *NetworkPolicy`. Both grant lists are
+canonicalized in `LoadConfig` by pure `NormalizeIngressAllow` / `NormalizeEgressAllow` helpers
+(`internal/config/network_policy_egress.go`), which materialize defaults, reject invalid/duplicate
+rules, and produce the deterministic form the compiler consumes; `EgressAllow` rules are sorted
+(group, destination, protocol, ports) so the fleet union and golden ACLs are order-independent.
 
 **Merge semantics (`MergeConfigs`)** — `VSwitches`: list-concat within an include chain (like
 `Mounts`/`Networks`); `NetworkPolicy`: whole-value presence-wins replacement within a tree;
@@ -776,17 +854,22 @@ to `Config` as `VSwitches []VSwitchConfig` and `NetworkPolicy *NetworkPolicy`.
 "unmanage by omission"). Defaults (`type: bridge`, `driver: native`, `ipv6: none`, `nat`/`internet`
 true, `direction: both`) are materialized at load so the strict resolved schema round-trips.
 
-**CUE (`internal/config/schemas/v2.cue`)** — `#VSwitchObjAuthoring`/`#VSwitchObjResolved` and
-`#PolicyRuleAuthoring`; `vswitches`/`network_policy` added to both `#LXM_AUTHORING` and
-`#LXM_RESOLVED`. The authoring regex for `ipv4` is deliberately coarse; all numeric checks
-(first-usable-host, `/8`–`/29`, overlap, group resolution) are Go-side post-merge.
+**CUE (`internal/config/schemas/v2.cue`)** — `#VSwitchObjAuthoring`/`#VSwitchObjResolved`,
+`#PolicyRuleAuthoring`, `#IngressAllowObjAuthoring`/`#IngressAllowObjResolved` and
+`#EgressAllowObjAuthoring`/`#EgressAllowObjResolved`; `vswitches`/`network_policy` added to both
+`#LXM_AUTHORING` and `#LXM_RESOLVED`. The authoring regexes for `ipv4`/`destination` are
+deliberately coarse; all numeric checks (first-usable-host, `/8`–`/29`, CIDR/loopback/policy
+validation, group resolution) are Go-side post-merge.
 
 **Go-side post-merge validation (exit 3)** — `ipv4` first-usable-host + mask bounds; duplicate
 names (deduplicated identically, conflicts deferred to the fleet union with attribution);
 overlapping subnets; `internet: false` without `group`; valid `internal_cidrs`;
 `host_access` requires a group and is bridge-only; `ingress_allow` source/protocol/ports
 canonicalization, duplicate-rule rejection, target-group existence, source/target-subnet
-overlap, and wildcard warnings.
+overlap, and wildcard warnings; `egress_allow` destination/protocol/ports canonicalization,
+wildcard and sub-`/8` rejection, duplicate-rule rejection, `from`-group existence,
+destination/managed-subnet overlap (exit 3), and the metadata/internal-set/`internet: true`
+ineffective warnings (§3.2).
 
 ## 13. Verification & Test Plan
 
@@ -800,10 +883,16 @@ clustered two-phase staging (key-classification split, per-member staging exclud
 cluster-wide/`user.*` key — enforced by a mock reproducing the Incus member-specific rejection —
 plan surface, OVN exemption, discovery-failure tolerance);
 executor ordering/phase-abort/`network_results`; host-access/ingress-grant compiler golden rules;
-`ingress_allow` canonicalization/validation matrix; ACL rule-level plan diffs and
-create/update/remove idempotency; CLI end-to-end envelope `network_steps`/`network_results`
-(including `ingress.added`/`ingress.removed` diffs), extension gate, NIC-subnet exit 3,
-live-state listing error exit 4, vswitch-less no-false-warning. **Member-homed segments
+`ingress_allow` canonicalization/validation matrix; `egress_allow` canonicalization/validation
+matrix (bare address, wildcard, sub-`/8`, IPv6/4-in-6, port grammar, per-manifest duplicate
+rejection, cross-manifest dedupe, group existence, managed-subnet overlap, metadata/internal-set/
+`internet: true` warnings); G12 golden rules on `internet: false` vswitches (multi-rule ordering,
+`internet: true` vswitches skipped, OVN rule shape, no egress rules when omitted, no ingress
+counterpart); ACL rule-level plan diffs
+and create/update/remove/`tightened` idempotency for ingress and egress grants; CLI end-to-end
+envelope `network_steps`/`network_results` (including `ingress.added`/`ingress.removed`/
+`egress.added`/`egress.removed` diffs), extension gate, NIC-subnet exit 3, live-state listing
+error exit 4, vswitch-less no-false-warning. **Member-homed segments
 (issue #45):** `member`/`via` config/CUE/union validation (including conflicts and `via` without
 `member`), derivation math (cluster URL vs explicit ssh target vs `via`), explicit-entry precedence
 with warning, single-member-cluster skip, offline-plan warning, standalone/OVN/unknown-member exit
@@ -832,7 +921,15 @@ with the repository):
 | **T7-OVN** host gateway port protection | **PASS** — host gateway SSH access rejected by G9 non-DNS port guards |
 | **WAN egress** | **PASS** — 0% packet loss on 1.1.1.1 egress ping |
 | **T10 host_access / T11 ingress_allow** | **PASS on LXD 6.10.1 (bridge)** — baseline grouped bridge: host ping 100% loss and SSH `Connection refused`; after `host_access: true`, host SSH banner + ping 0% loss; after `ingress_allow` `100.99.45.41/32 tcp/22`, the same tailnet-source client received the SSH banner while the gateway path remained allowed; removal produced `update_acl` with `tightened: true` and revoked both (SSH refused, ping 100% loss); re-plan was a no-op. Incus and OVN host access were not live-tested (OVN host access is rejected by design). |
+| **T12 scoped external egress (`egress_allow`, issue #75)** | **PASS on LXD 5.21.11 (bridge)** — on an `internet: false` group, one `egress_allow` rule to an external destination on the declared protocol/port admitted the flow end-to-end (host listener answered HTTP 200, return traffic included via the stateful `established,related` path); another port on the same destination and an unrelated external destination were refused by the default egress reject; removing the rule produced an `update_acl` step with `egress.removed` and `tightened: true` and revoked new connections; a re-plan was a no-op. **OVN/Incus: not live-verified here** (no OVN chassis / Incus daemon in this environment); the rule shape is source-verified as equivalent (`allow` → `allow-related`, direction via `inport`/`outport`), leaving "no live OVN gate" as the residual risk. |
 | **Member-homed segment routing (#45)** | **Unit + command-level verified; live multi-host cluster gate pending.** Derivation, precedence, single-member, placement and re-home rejection are covered by tests; the route half is exercised on a real kernel by `make -C simulation test-host-routes` (TESTING.md §2.1). No live two-member cluster was available in CI, so derived routes across real members remain a manual pre-release gate. |
+
+**Residual limitations (v1).** Both grant families (`ingress_allow` and `egress_allow`) are
+**IPv4-only**: sources/destinations must be explicit IPv4 CIDRs (no hostnames, zones, bare
+addresses, 4-in-6 or IPv6), and neither family models per-rule logging. `egress_allow` is
+meaningful only for `internet: false` groups (on `internet: true` the rule is skipped with an
+"ineffective" warning), and its OVN parity is source-verified only — a real OVN chassis gate
+remains a manual pre-release item (§14 item 8/10).
 
 ## 14. Locked Decisions & Open Questions
 
@@ -852,16 +949,30 @@ with the repository):
 7. **`host_access` is bridge-only in v1.** OVN host traffic traverses the logical router and the
    gateway-`/32` source model does not apply without live verification; config validation rejects it
    with a clear error rather than emitting a possibly-ineffective rule.
-8. **`ingress_allow` is IPv4-only in v1 and ingress-only.** Sources are explicit CIDRs (no
-   hostnames/zones/4-in-6); wildcard `0.0.0.0/0` warns; sources overlapping the target vswitch
-   subnet are rejected because intra-switch traffic is unfiltered (C1). The feature does not
-   model guest-initiated egress grants or per-rule logging. Live evidence is bridge-based
-   (issue #14, LXD 5.21.9); the same rule model is compiled for OVN ACLs but OVN is not
-   live-verified in v1.
+8. **`ingress_allow` and `egress_allow` are IPv4-only in v1.** Sources/destinations are explicit
+   CIDRs (no hostnames/zones/bare addresses/4-in-6). The two families keep their deliberate
+   asymmetry: an ingress wildcard `0.0.0.0/0` is allowed with a warning, while `egress_allow`
+   rejects it and every prefix shorter than `/8` (the `/1` + `/1` decomposition of `0.0.0.0/0`
+   cannot re-open the internet); ingress sources overlapping the target vswitch subnet are
+   rejected because intra-switch traffic is unfiltered (C1), while egress destinations overlapping
+   *any* managed vswitch subnet are rejected with a pointer to a group-to-group `allow` and
+   internal-set destinations are warning-only and `169.254.0.0/16` destinations are rejected.
+   Egress grants are meaningful only
+   on `internet: false` groups: on `internet: true` the G7 wildcard already admits all egress and
+   the G8 rejects outrank CIDR allows, so the rule is skipped with a deterministic "no effect"
+   warning (a warning, not an error — the configuration may be transitional). Neither family models
+   per-rule logging. Live evidence is bridge-based (ingress: issue #14 on LXD 5.21.9, re-run on
+   6.10.1; egress: issue #75 on LXD 5.21.11); the same rule model is compiled for OVN ACLs but OVN
+   is not live-verified in v1.
 9. **Plan ACL diffs are rule-level.** `update_acl` steps carry additive
    `ingress.added`/`ingress.removed`/`egress.added`/`egress.removed` `FieldDiff` entries alongside the
    existing `rules` count summary; this is additive to `lxm/plan/v1` and keeps grant changes
    visible without comparing raw ACL payloads.
+10. **`egress_allow` is egress-only, stateful, and has no ingress mirror.** Return traffic rides the
+    ACL's stateful accept path (C5); the compiler emits no counterpart rule. Destinations inside
+    `internal_cidrs` are allowed (the corporate/tailnet use case) rather than rejected; only
+    managed-vswitch subnets are refused as destinations. OVN parity is source-verified, not live
+    (§2, §13 T12).
 
 **Mask bounds `/8`–`/29` (locked).** `/8` is the floor (a large supernet costs nothing
 correctness-wise because the compiler decomposes CIDRs); `/29` is the ceiling. Caveat: `/8`

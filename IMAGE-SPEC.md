@@ -158,10 +158,160 @@ Reference it offline as: image: local:lab-ubuntu
   the built-in remotes (or `--remote-url`); the default local alias is `<remote>/<alias>` for
   containers and `<remote>/<alias>/vm` for VMs — the same canonical name a `remote:alias` fetch would
   have produced (§4.2), so a later switch to `local:` is a drop-in.
+* The store is also writable from a configured instance and the resulting images are deletable:
+  `lxm image publish` / `lxm image delete` (issue #66) — see §2.6 for the ordering, alias,
+  property/compression, idempotence and cascade contracts.
 
 The intended airgapped lifecycle is therefore: import on a connected host that can reach the
 provider, then run every manifest with `local:` references. See
 [`docs/howto/airgapped-images.md`](docs/howto/airgapped-images.md).
+
+### 2.6 Publishing and deleting provider-local images (issue #66)
+
+Seeding a store from a simplestreams remote covers airgapped clusters. Golden-image workflows also
+need the other direction: turn a configured instance back into a provider-local image, and delete
+the superseded image afterwards — on the same daemon/project the next `apply` targets, with
+machine-readable output. Two commands do that:
+
+```console
+$ lxm --remote prod --project fleet image publish web-01 --alias golden/web
+Published instance "web-01" as image d34b6f14d2b9 (container/x86_64)
+Alias "golden/web" -> d34b6f14d2b9 (created)
+
+$ lxm image delete golden/web --force    # aliased image: --force required
+Deleted image d34b6f14d2b9 (container/x86_64)
+Cascaded aliases: golden/web
+```
+
+`lxm image publish <instance> [flags]`:
+
+| Flag | Description |
+| :-- | :-- |
+| `--alias <name>` | Alias to create or repoint; repeatable (`StringArrayVar`). Names may contain `/` (the canonical `remote/alias` form used by `image import`) but not `:` or control characters; empty and duplicate names are exit `2`. Aliases are written in sorted order. |
+| `--replace-alias` | Repoint an existing alias to the published image. Without it, an existing alias is a usage error (exit `2`) detected **before** publishing; the previous target is named in the message. Requires at least one `--alias` (exit `2`). |
+| `--description <text>` | Stored as the image property `description` (neither provider has an image description field). Also used as the alias description for a newly created alias, or for an explicitly repointed alias when the flag is given; without it a repointed alias keeps its previous description. Overrides `--property description=…`. |
+| `--property key=value` | Image property; repeatable. A value may be empty; a missing `=` or empty key is exit `2`. Standard keys: `os`, `release`, `variant`. Properties are image metadata visible to image consumers — not a secret channel. |
+| `--compression <algo>` | `none`, `gzip`, `xz` or `zstd` (trimmed/lowercased). Requires the provider's `image_compression_algorithm` extension (exit `4` when absent). Omitted ⇒ daemon default. |
+| `--stop` | Gracefully stop a running instance before publishing. The instance is **left stopped** (a warning says so). |
+| `--force-stop` | Force-stop a running instance before publishing; mutually exclusive with `--stop` (exit `2` when both are given). Also leaves the instance stopped. |
+| `--dry-run` | Global flag. Preview only: no stop, no publish, no alias write. The alias preflight still lists existing aliases; nothing is mutated. |
+
+`lxm image delete <fingerprint|prefix|alias> [flags]`:
+
+| Flag | Description |
+| :-- | :-- |
+| `<ref>` | Full fingerprint, unique fingerprint prefix, or exact alias name (the alias target is resolved). An optional `local:` prefix is stripped. |
+| `--force` | Global flag. Required when the image still has aliases, or is the base image (`volatile.base_image`, full fingerprint or unambiguous prefix) of an existing instance. Refusal is exit `2` and names every alias and instance that would be affected; with `--force` the command reports the alias cascade and instance usage. |
+| `--dry-run` | Resolves and previews the deletion (including any alias cascade / instance usage) without deleting; `--force` is not required for a preview. |
+
+**Safety ordering (locked).** Publishing is two provider operations, not one atomic operation:
+
+1. `GetInstance`. A not-found instance is exit `5`; other lookup errors are classified by the
+   provider (exit `4`).
+2. Every flag is validated (exit `2`) before any mutation: alias names, `--stop`/`--force-stop`
+   exclusivity, `--replace-alias` requires `--alias`, `--property` syntax, and the `--compression`
+   allowlist + extension gate.
+3. A running instance is refused unless `--stop`/`--force-stop` (exit `2`, actionable). The stop is
+   performed, then the instance is re-read and must report `Stopped` (otherwise exit `4`,
+   "refusing to publish"); the instance is left stopped.
+4. Alias preflight over `GetImageAliases`: an existing alias without `--replace-alias` is exit `2`
+   before the publish — no image is created, the old alias is untouched.
+5. `--dry-run` returns here.
+6. `PublishImage` is called **without aliases**. The fingerprint comes from the completed
+   create-image operation's `Metadata["fingerprint"]`; the image is then read back to populate
+   type/architecture/properties. A missing fingerprint, failed operation, or read-back failure is
+   exit `4`.
+7. Only then are aliases written, in sorted order, via a `GetImageAlias` →
+   `CreateImageAlias`/ETag-checked `UpdateImageAlias`. An alias failure exits `4` with the
+   **published fingerprint in the error and a warning** so callers can clean up — the image is
+   never auto-deleted (it may be a pre-existing image another alias depends on).
+8. `images[]` reports the post-alias view.
+
+Ordering consequence: the stop (step 3) precedes the alias preflight (step 4), so a `--stop`
+invocation that then hits an alias collision leaves the instance stopped even though the command
+exits `2`. `--dry-run` performs neither the stop nor the publish.
+
+**No `Aliases` in the publish request (deliberate).** Both SDKs expose `ImagesPost.Aliases`
+(`image_create_aliases`), but the command does not use it. Keeping publication and alias writes as
+two separately-failing operations is what makes the preflight guarantee enforceable (an existing
+alias without `--replace-alias` aborts *before* the image exists), lets a repoint be a single
+ETag-checked write that detects a concurrent operator instead of silently winning, gives one
+uniform create/repoint path for both providers, and keeps failure attribution unambiguous: either
+"the publish failed and no alias was touched" or "the image exists and alias N failed". The alias
+step still cannot damage the previous golden image — it is a single server-side write.
+
+**Fingerprint-from-operation-metadata.** `PublishImage` waits for the create-image operation and
+reads `metadata["fingerprint"]` — the same contract the provider CLIs rely on (LXD even serialises
+instance publishes under its `imagePublishLock`). There is no before/after image-list diff and no
+guessed fingerprint: absence of the metadata key fails closed with exit `4`. The fingerprint is the
+image identity; **aliases never participate in it**.
+
+**Idempotence.** Re-publishing the same unchanged stopped instance with the same flags *normally*
+yields the same fingerprint, and the command reports `changed: false` when the fingerprint already
+existed before the invocation **and** no alias write actually changed a target/description. The
+provider may also fold instance metadata (for example image creation data or volatile instance
+attributes) into the image identity, so a re-publish can produce a new fingerprint even with
+identical flags; `changed` is always computed from the fingerprint the daemon actually produced,
+never from an assumption. When the daemon refuses to create an image that already exists, the
+operation metadata still names the existing fingerprint and the publish is reported as the
+idempotent success it is. `changed` is
+`true` when the image is new, or when at least one alias was created/repointed/re-described. A
+fingerprint is content+metadata-derived by the daemon: image `properties` are part of the image's
+metadata (`ImageMetadata.properties`) and the compression algorithm changes the encoded archive, so
+**changing `--property`/`--description`/`--compression` can publish a different fingerprint**
+(`changed: true`) — only the alias set is guaranteed not to affect the fingerprint. The test fake
+(the shipped oracle) derives its deterministic fingerprint from instance + properties + compression
+for exactly that reason.
+
+**Alias semantics.** An absent alias is created with the published image's type and the requested
+description. An existing alias is repointed only under `--replace-alias`; the update is ETag-checked,
+so a concurrent repoint surfaces as exit `4` rather than last-writer-wins. An existing alias keeps
+its description unless `--description` is given. The post-alias `images[].aliases` view includes the
+requested aliases plus any unrelated pre-existing alias that already targets the same fingerprint.
+
+**Delete resolution.** Exact full fingerprint first, then a unique fingerprint prefix, then an
+exact alias name (resolved to its target; an alias pointing at a missing image is exit `5`).
+An ambiguous prefix is exit `2` and lists the candidates; an unknown reference is exit `5`.
+The provider daemon has no "image in use" guard and cascades aliases with the image, so the CLI adds
+the two gates: aliases ⇒ `--force`, instance base image ⇒ `--force`. Deletion never stops or breaks
+a running instance, but a later recreate/rebuild that needs the image will fail. A failed instance
+usage probe (listing instances) is a warning, not a gate.
+
+Delete warnings (text `Warning:` lines and `warnings[]`):
+
+* aliases on a forced delete — `image still referenced by aliases: <a, b> (removed with --force)`;
+  on a dry run the suffix is `(--force would remove them with the image)`.
+* instance base-image usage — `image is the base image of instances: <names>; they keep running,
+  but recreate/rebuild will need the image again`.
+* a failed usage probe — `could not check whether image <short> is the base image of an instance:
+  <error>`.
+
+**Targeting and scope.** Both commands honour `--provider/--remote/--project`; the publish/delete
+happens on that daemon and project. `--target` is accepted like every global flag, but images live
+in the daemon's store, not in a cluster member, so it does not change the operation. Project image
+visibility follows the provider's project settings (e.g. LXD/Incus `features.images`), and a
+published image exposes the instance's **entire root filesystem** as a persistent image — publish a
+purpose-built instance deliberately. `--dry-run` never mutates.
+
+**Exit codes.** `0` success/dry-run · `2` bad flags, running instance without a stop choice,
+existing alias without `--replace-alias`, `--replace-alias` without `--alias`, unforced
+aliased/in-use delete, ambiguous fingerprint prefix · `4` provider failure (publish/alias/delete,
+missing fingerprint metadata, absent compression extension) · `5` publish instance or delete
+reference not found. No new codes.
+
+**JSON.** Both commands stay inside the single `lxm/result/v1` envelope: `results[]` carries one
+item (`action` `published`/`would-publish`/`deleted`/`would-delete`, `changed`, `ok`), and
+`images[]` carries the post-alias (publish) or deleted-with-cascade (delete) `ImageInfo`. A publish
+dry run reports `images: []` (the fingerprint is unknown). See
+[`SPEC_RESULT.md`](SPEC_RESULT.md) §"Additive Fields for Issues #66–#75".
+
+**Verification.** Command-level behaviour is covered by `cmd/lxm/image_publish_test.go` against the
+fake driver (publish-before-alias ordering, failed-publish alias preservation, alias-collision
+preflight, description preservation on repoint, compression/property validation, running
+refusal/stop paths, idempotent republish, alias-failure fingerprint reporting, dry-run, delete by
+fingerprint/prefix/alias/`local:`, `--force` gates, ambiguous prefix, JSON shape). The live LXD
+verification performed here was read-only/dry-run; a **live publish/delete mutation gate was not
+run** in this environment. [`TESTING.md`](TESTING.md) tracks that pre-release gate.
 
 ---
 
@@ -484,7 +634,10 @@ config error (exit 3)**:
 not cached locally`.
 
 ### 7.6 Never delete fetched images
-lxm never deletes images or aliases, in any path. Fetched images persist for reuse.
+The fetch/cache lifecycle never deletes images or aliases: `plan`/`apply` only add them, and a
+fetched image persists for reuse. Deletion is only ever the explicit, gated
+`lxm image delete <ref> --force` verb (issue #66, §2.6) — it is never invoked implicitly by a plan,
+an apply, or a failed publish (a published-but-unaliased image is reported and left in place).
 
 ### 7.7 Idempotency & concurrency
 Fetch is idempotent. LXD's `CreateImage` pull adopts an existing identical image rather than
@@ -499,19 +652,43 @@ legitimate base concern).
 
 ---
 
-## 8. LXD Service Extensions (`internal/lxd`)
+## 8. Provider Service Extensions (`internal/provider`)
 
-`ImageService` on the same connection, mirroring `NetworkService`/`StorageService`:
+`ImageService` is provider-agnostic (defined in `internal/provider/driver.go` and implemented by the
+LXD, Incus and fake drivers), mirroring `NetworkService`/`StorageService`:
 
 ```go
 type ImageService interface {
-    GetImages() ([]api.Image, error)
-    GetImageAliases() ([]api.ImageAliasesEntry, error)
+    GetImages(ctx context.Context) ([]Image, error)
+    GetImageAliases(ctx context.Context) ([]ImageAlias, error)
     CopyRemoteImage(ctx context.Context, remoteURL, alias, imageType, localAlias string) error
+    // PublishImage turns a stopped instance into a local image. Aliases are
+    // deliberately not part of the request (IMAGE-SPEC §2.6): they are written
+    // only after the publish succeeds so a failed publish can never touch the
+    // previous golden-image alias.
+    PublishImage(ctx context.Context, req ImagePublishRequest) (*Image, error)
+    // SetImageAlias creates an alias or repoints an existing one; a duplicate
+    // name without Replace returns ErrImageAliasExists. The bool reports
+    // whether anything changed.
+    SetImageAlias(ctx context.Context, req ImageAliasRequest) (ImageAlias, bool, error)
+    // DeleteImage deletes a local image by full fingerprint; the daemon
+    // cascades aliases, which the command layer reports.
+    DeleteImage(ctx context.Context, fingerprint string) error
 }
 ```
 
-`CopyRemoteImage` builds a simplestreams pull and awaits it:
+`PublishImage` builds `ImagesPost{Source: {Type: "instance", Name: …}, Properties,
+CompressionAlgorithm}` and passes a nil `ImageCreateArgs` (the non-nil upload form requires a
+metadata file), waits the create-image operation, extracts `Metadata["fingerprint"]`, then reads the
+image back with `GetImage` to populate type/architecture/properties. `SetImageAlias` is a
+`GetImageAlias` → `CreateImageAlias` on 404 / `ErrImageAliasExists` when present without
+`Replace` / ETag-checked `UpdateImageAlias` otherwise; it returns `changed: false` when the target
+**and** description already match. `DeleteImage` waits the delete operation. A failed publish
+operation is reported as-is (the fingerprint is only read from a completed operation), the command
+never passes aliases in the publish request, and it never auto-deletes an image on a publish or
+alias failure (§2.6).
+
+`CopyRemoteImage` builds a simplestreams pull and awaits it (unchanged):
 
 ```go
 op, err := s.client.CreateImage(api.ImagesPost{
@@ -531,19 +708,35 @@ if err != nil { return err }
 return waitOpContext(ctx, op)
 ```
 
-The LXD daemon performs the simplestreams download, arch/variant selection, and alias creation — the
+The daemon performs the simplestreams download, arch/variant selection, and alias creation — the
 same mechanism as `lxc image copy`. No client-side `ConnectSimpleStreams` is required in v1.
 
-The fake server gains an in-memory image store (name → `api.Image`) and alias set. `CopyRemoteImage`
-records the request and seeds the canonical alias (so idempotency tests assert a second apply
-no-ops); a duplicate alias returns LXD's real `Alias already exists: <name>` error, which the
-executor tolerates (§7.7).
+The fake driver implements the whole interface with an in-memory image store and alias set.
+`CopyRemoteImage` records the request and seeds the canonical alias (so idempotency tests assert a
+second apply no-ops); a duplicate alias returns LXD's real `Alias already exists: <name>` error,
+which the executor tolerates (§7.7).
 
-The command layer type-asserts `svc` to `lxd.ImageService` to build the local-alias inventory
-(`fetchImageAliases`), exactly as it does `lxd.StorageService` today. `ImageService` is **also** a
-member of `apply.Services` (§9). A failed inventory probe is **fatal at apply** (exit 4, like
-`fetchLiveSnapshots`) so it cannot silently turn every cached remote image into a redundant
-simplestreams pull; `plan`/`diff` stay lenient (offline-capable) and degrade to an empty inventory.
+`ImageService` is embedded in `provider.Driver`, so `apply.Services` (= `provider.Driver`, §9)
+exposes it. The plan/apply path builds the local-alias inventory from `GetImageAliases`
+(`fetchImageAliases`). With a provider connection a failed inventory probe is **fail-closed**
+(exit 4, like `fetchLiveSnapshots`): an empty inventory would plan a redundant simplestreams pull
+for every cached remote image. Only an explicit `--offline` preview degrades to an empty inventory.
+
+**Provider file surfaces (issue #67, same plumbing wave).** `InstanceService` gained the write/read
+pair used by `lxm file push|pull` (so file transfer never shells out to `incus`/`lxc`):
+
+```go
+// InstanceService
+WriteInstanceFile(ctx context.Context, name, path string, content io.Reader,
+    opts InstanceFileWriteOptions) error
+ReadInstanceFile(ctx context.Context, name, path string) (io.ReadCloser, FileInfo, error)
+```
+
+`WriteInstanceFile` can create a file, directory or symlink and carries explicit mode/uid/gid plus
+the provider-capability `ModifyExisting` request; `ReadInstanceFile` returns the provider-reported
+`FileInfo{Mode, UID, GID, Type}` (`"file"`/`"directory"`/`"symlink"`). `CreateInstanceFile` remains
+the file-only wrapper used by recipes and apply. The image commands do not use these methods; they
+are listed here because the #66/#67 provider-interface wave introduced them together.
 
 ---
 
@@ -577,10 +770,34 @@ simplestreams pull; `plan`/`diff` stay lenient (offline-capable) and degrade to 
 
 * **Plan/diff output**: fetch is a structured `image_ops` entry on the step (plus the usual `image`
   FieldDiff). No envelope change.
+* **`lxm image publish`** (issue #66): `images[]` is the post-alias `ImageInfo` for the published
+  fingerprint (requested aliases plus any unrelated alias already targeting it, `os`/`release` from
+  the image properties); `results[]` carries one
+  `{container: <instance>, type, action: "published", changed, ok: true}` item. `changed` is `false`
+  only when the fingerprint already existed before the invocation and no alias target/description
+  changed. A stop performed by the command adds the warning
+  `instance "<x>" was stopped to publish and is left stopped`; a repoint adds
+  `alias "<a>" repointed from <old> to <new>`. When the publish succeeds but an alias write fails,
+  the envelope is exit `4` and still reports `images[]` with the published fingerprint plus a
+  `warnings[]` entry so callers can clean up (the image is never auto-deleted). `--dry-run` uses
+  `action: "would-publish"` with `images: []` (the fingerprint is unknown).
+* **`lxm image delete`** (issue #66): `images[]` reports the deleted image with the aliases the
+  daemon cascaded with it; `results[]` carries
+  `{container: <ref>, action: "deleted", changed: true, ok: true}`. Forced alias cascades and
+  instance base-image usage add warnings (see §2.6 for the exact texts); a failed instance-usage
+  probe adds an advisory warning instead of aborting. `--dry-run` uses `action: "would-delete"`,
+  reports the resolved image, and never mutates.
 * **Exit codes**:
   * unknown remote / invalid URL / conflicting `image_remotes` / fetch-disabled miss ⇒ **3**
     (`CONFIG_ERROR`).
   * remote alias missing, no `<type>` image, network failure, LXD pull error ⇒ **4** (`PROVIDER_ERROR`);
     transient network errors are marked retryable.
   * local-alias/fingerprint miss at create ⇒ **4** (unchanged LXD error).
+  * `image publish`/`image delete`: usage errors (including an existing alias without
+    `--replace-alias`, a running instance without `--stop`/`--force-stop`, an unforced
+    aliased/in-use delete, and an ambiguous fingerprint prefix) ⇒ **2**; publish/alias/delete
+    provider failures (including a missing operation-metadata fingerprint and an absent compression
+    extension) ⇒ **4**; a missing publish instance or delete reference ⇒ **5**. The JSON error
+    envelope for these commands reports `retryable: false` (the ETag-conflict text is preserved in
+    the message, but image commands do not propagate the executor's retryable flag).
   * No new exit codes.

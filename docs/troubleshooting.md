@@ -21,18 +21,20 @@ $ echo $?
 ```text
 $ lxm doctor --skip-remote docs/examples/
 Running lxm doctor diagnostic checks...
-[SKIP] Remote LXD socket check skipped
-[OK] lxd group membership
+[SKIP] Remote provider socket check skipped
+[SKIP] Provider group membership (provider type unknown)
 [OK] Kernel idmapped mounts support
+[WARN] KVM hardware virtualization (permission denied)
 [OK] All discovered configs migrated to lxm/config/v2
+Warning: /dev/kvm is present but not accessible — add your user to the kvm group: sudo usermod -aG kvm $USER (then log in again)
 ```
 
 Warnings do not change the exit code. Reading the lines:
 
 | Line | Meaning | If it fails |
 |---|---|---|
-| `[OK] LXD socket reachable` | lxm can talk to the LXD daemon | LXD is not running or `LXD_SOCKET` points at the wrong socket (see [LXD unreachable](#lxd-unreachable)) |
-| `[OK] lxd group membership` | your user can talk to the daemon | add yourself to the `lxd` group (`sudo usermod -aG lxd "$USER"`) and log out/in |
+| `[OK] LXD socket reachable` / `[OK] Incus socket reachable` | lxm can talk to the resolved provider daemon (issue #73 names it) | LXD/Incus is not running or `LXD_SOCKET`/`INCUS_SOCKET` points at the wrong socket (see [LXD unreachable](#lxd-unreachable)) |
+| `[OK] lxd group membership` / `[OK] incus-admin group membership` | your user can talk to the daemon (the group follows the resolved provider) | add yourself to `lxd` or `incus-admin` (`sudo usermod -aG lxd "$USER"`) and log out/in |
 | `[OK] Kernel idmapped mounts support` | host mounts can use idmapping | kernel too old (pre-5.12) for idmapped mounts; older kernels are affected |
 | `[OK] All discovered configs migrated to lxm/config/v2` | every manifest in the target directory declares `schema: lxm/config/v2` | see [Un-migrated manifests](#un-migrated-manifests) below |
 
@@ -754,6 +756,134 @@ stale override manually, then apply. See
 
 **Also:** routes are kernel state, not daemon state — a reboot clears them. Re-run `lxm apply` from
 your normal convergence automation.
+
+### Incus 6.0.x on Linux 7 AppArmor EACCES (issue #73)
+
+**Symptoms.** On an Incus 6.0.x server running a Linux 7+ kernel with AppArmor enabled, processes
+inside containers fail with `EACCES` on operations that check a peer's security label —
+`signal(2)`/`kill(2)` between container processes, `ptrace(2)`/debuggers, some init systems, and
+same-UID `/proc` inspection. The audit log shows AppArmor denials naming a **stacked** label such as
+`@{profile_name}//&unconfined`.
+
+**Cause.** Incus 6.0.x generates container profiles whose peer checks do not match the kernel 7
+stacked-label format, so a legitimate in-container peer check is denied.
+
+**Diagnose.** `lxm doctor` detects the provider/kernel/AppArmor combination and prints
+`[WARN] Incus 6.0.x on Linux 7.0+ AppArmor label stacking` plus an advisory warning; the warning also
+counts container manifests under the scanned directory that declare no `raw.apparmor`. On a remote
+endpoint, where AppArmor cannot be inspected, the same combination prints
+`[INFO] Incus 6.0.x on Linux 7.0+ may need scoped raw.apparmor rules (AppArmor state cannot be
+verified on a remote endpoint)`.
+
+**Fix.** Add the scoped peer rules to the affected container manifests (`raw.apparmor` is
+hot-applied, so no restart is needed):
+
+```yaml
+config:
+  raw.apparmor: "signal peer=@{profile_name}//&unconfined,\n    ptrace (read) peer=@{profile_name}//&unconfined,"
+```
+
+Apply the manifest change, then re-verify the failing workload and `lxm doctor`. The advisory is
+exit-code-neutral (`0`); it never fires for LXD, kernels before 7.0, AppArmor-disabled hosts, or
+Incus 6.1+.
+
+### Config change needs a restart (issue #69)
+
+**Symptoms.** You change a provider `config:` key such as `raw.idmap`, `security.nesting`,
+`security.syscalls.*`, `environment.*`, `limits.kernel.*`, or `linux.sysctl.*` on a **running**
+container. `apply` reports success, but the running container still behaves the old way (old idmap,
+missing kernel limit, old environment) until it is restarted. `plan` may print a `Transitions:`
+block and the warning
+`instance "x": config <keys> requires a container restart to take effect; plan schedules a restart`.
+
+**Cause.** These keys are accepted by the daemon but only applied when the container starts. Older
+lxm versions updated the config and then planned `0 noop`, silently claiming convergence.
+
+**Fix.** lxm now schedules the restart as part of the plan: `apply` **stops the running instance,
+PUTs the update with a fresh ETag, then starts it**, and reports
+`results[].power_transition: "restart"` in JSON. Re-plan afterwards — the plan is `noop` only when
+the declared runtime configuration is genuinely in effect. If `plan` instead warns that the provider
+reports a pending idmap change (`volatile.idmap.next` differs from `volatile.idmap.current`) on an
+already config-converged container, lxm cannot restart it in place: restart it once with
+`incus restart <name>` (or `lxc restart <name>`). An unknown `raw.*`/`security.*`/`linux.*` key that
+lxm has not classified adds an advisory warning — if the provider applies it only at start, restart
+the instance yourself. See
+[Manifest reference — Provider config](reference/manifest.md#provider-config-passthrough-config).
+
+### Plan digest mismatch (issue #71)
+
+**Symptoms.** `lxm apply --expect-plan-sha256 <hex>` exits `4` with
+
+```text
+Error: plan digest mismatch: the reviewed plan is <reviewed> but the current state plans <current>; the fleet or manifests drifted since review — re-run 'lxm plan' and re-approve before applying
+```
+
+**Cause.** Something changed what `apply` would **do**: manifests were edited, live state drifted
+into a different action, or the reviewed digest was produced with different targeting
+(`--remote`/`--project`/`--target`/`--provider`) or different plan-changing flags (for example
+`--prune`). The digest deliberately ignores volatile content — live ETags, warnings, `--wait`
+policy, recipe preview annotations, offline marking — so harmless metadata drift does not trip it.
+
+**Fix.** Re-run `lxm plan` with the **same targeting** as the apply, review the new preview and its
+`Plan SHA-256: <hex>` line (JSON: `plan.sha256`), then apply with the new digest. A malformed digest
+(wrong length/non-hex) is exit `2`; a digest that was never printed by `plan` will always mismatch.
+If `plan`/`diff` instead exit `4` with `no provider is reachable … pass --offline`, the command
+refused to plan an unreadable fleet: fix the connection (or pass `--offline` for an authoring
+preview), then review a **live** plan before applying.
+
+### File push warns about permissions or fails on a missing parent (issue #67)
+
+**Symptoms.** A push prints a warning that the provider does not support changing the permissions of
+an existing file (the `instances_files_modify_permissions` extension is absent), so
+`--mode/--uid/--gid` apply only when the guest file is created, or exits `4` with
+`writing <instance>:<path>: …; re-run with --create-dirs (-p) to create missing parent directories`.
+
+**Cause.** Incus cannot change an existing guest file's mode/uid/gid through the file API (LXD 5.21+
+advertises the `instances_files_modify_permissions` extension and can). The provider file API also
+does not create missing parent directories implicitly, and push is an in-place write with no
+temp+rename primitive.
+
+**Fix.** For attributes on an existing file, delete/recreate the file (or push to a new path) so the
+creation-time attributes apply, or use a provider that advertises the modify extension. For a missing
+parent, re-run with `--create-dirs`/`-p` (it creates the chain through the provider directory API,
+mode `0755`, never by exec'ing `mkdir` in the guest). `file pull` to stdout (`-`) rejects
+`--format json` (exit `2`) because the raw bytes and the envelope cannot share stdout; directory and
+symlink pulls are exit `2` — pull the individual regular file instead. See
+[CLI reference — `lxm file`](reference/cli.md#lxm-file).
+
+### Image publish refuses a running instance (issue #66)
+
+**Symptoms.** `lxm image publish <instance>` exits `2` with
+`instance "x" is running; pass --stop to stop it gracefully or --force-stop to force it before
+publishing (the instance is left stopped)`.
+
+**Cause.** A container/VM cannot be published while running. Both stop flags are explicit choices
+because the instance is **left stopped** afterwards; they are mutually exclusive.
+
+**Fix.** Preview with `--dry-run`, then re-run with `--stop` (graceful) or `--force-stop`. Publish is
+ordered so a failure cannot corrupt the previous golden image: the image is written by fingerprint
+first, and aliases are only written after the publish succeeds. An existing alias still requires
+`--replace-alias` (exit `2` *before* the publish, naming the current target), and a publish that
+succeeds but fails to set an alias exits `4` while reporting the published fingerprint for cleanup
+(`lxm image delete <fingerprint> --force`). Images are cluster-wide in LXD/Incus, so `--target` does
+not scope them — `--remote`/`--project` do.
+
+### Non-interactive remote add fails closed (issue #74)
+
+**Symptoms.** A scripted `lxm remote add <name> <https-url>` exits `2` with
+
+```text
+Error: refusing to trust an unverified server certificate in non-interactive mode; pass --server-fingerprint <sha256> to pin the expected certificate, --accept-certificate to explicitly trust the discovered one, or --insecure (not recommended)
+```
+
+**Cause.** stdin is not a terminal and no explicit trust decision was supplied. Silent
+trust-on-first-use in CI is exactly how a man-in-the-middle certificate gets enrolled.
+
+**Fix.** Pass `--server-fingerprint <sha256>` (recommended; plain or colon-separated hex, any case)
+or `--accept-certificate`/`-y`. A fingerprint that does not match the served certificate exits `4`
+with `server certificate fingerprint mismatch: expected …, got …` and saves nothing. `--insecure`
+cannot be combined with `--server-fingerprint`, `--accept-certificate`, or `--token` (exit `2`).
+See [Securing remote trust](howto/remote-trust.md).
 
 ## Next steps
 

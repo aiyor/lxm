@@ -1,0 +1,14 @@
+schema: lxm/config/v2
+name: storage-demo
+status: present
+image: ubuntu:24.04
+disks:
+  - name: data
+    size: 20GiB
+    path: /var/lib/app
+  - name: cache
+    size: 5GiB
+    path: /opt/app/cache
+
+sudo: false
+inject_ssh_keys: false

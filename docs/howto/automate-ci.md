@@ -140,6 +140,39 @@ jq -r '.results[] | select((.recipes_run // []) | length > 0) | "\(.container): 
 lxm apply config/ --dry-run
 ```
 
+### Bind the apply to the reviewed plan
+
+`lxm plan` ends with a deterministic `Plan SHA-256: <hex>` line (JSON: `plan.sha256`). Pass that
+digest to `apply --expect-plan-sha256` and the apply recomputes the digest of its **fresh** plan,
+aborting with exit `4` before the confirmation gate and before any mutation when the manifests or
+live state changed what it would do:
+
+```bash
+sha=$(lxm plan config/ --format json | jq -r '.plan.sha256')
+lxm plan config/ > plan.txt            # the preview a human reviews
+
+# ... review plan.txt, then apply exactly the reviewed plan ...
+lxm apply config/ --expect-plan-sha256 "$sha" --yes
+```
+
+The digest binds the mutations `apply` would perform plus the resolved targeting plane
+(`--provider`/`--remote`/`--project`/`--target`) and deliberately ignores volatile content — live
+ETags, warnings, the `--wait` policy, recipe preview annotations, offline marking — so unrelated
+metadata drift does not trip the gate while any real plan change does. A mismatch names both digests
+and exits `4` with no mutation; a malformed digest is exit `2`. Re-run the plan with the same
+targeting and re-approve.
+
+### Daemon-less runners: `plan --offline`
+
+`plan` and `diff` read live state by default and **fail closed** (exit `4`) when a provider was
+reached but its inventory cannot be read — a half-read fleet is never planned as "everything is
+create". On a CI runner with no provider socket, pass `--offline` to compute a manifests-only
+preview: JSON carries `plan.offline: true`, `warnings[]` carries the deterministic
+`offline plan: live provider state was not read …` notice, and the exit code stays `0`. Because
+`plan.offline` is excluded from the digest, an offline plan and a live plan that agree on the
+mutations produce the same digest — but an offline plan cannot see live drift, so review a live plan
+whenever a provider is reachable.
+
 ### Pre-approve destructive plans with `--yes`
 
 `apply` asks for confirmation on stderr before executing a plan that deletes or recreates objects:
@@ -229,6 +262,9 @@ Adjust the release version to the one you install.
 | Envelope is `null` when a command fails | An exit path did not emit JSON | Check the command wrote to stdout; usage errors from cobra may not emit an envelope. |
 | `retryable: true` on an apply error | ETag drift (external change) | Re-run `plan` then `apply` in the same job. |
 | `apply cancelled; the plan was not executed` (exit `1`) | The destructive-plan prompt was answered with anything but `y`/`yes` (Enter and EOF also cancel) | Re-run and answer `y`, or pass `--yes` / `LXM_AUTO_APPROVE=1` when the plan is intended. |
+| `plan digest mismatch: the reviewed plan is … but the current state plans …` (exit `4`) | Manifests or live state changed what apply would do (or the digest was produced with different targeting/flags) | Re-run `plan` with the same targeting, review it, apply with the new `plan.sha256`. |
+| `no provider is reachable (…); pass --offline to compute a daemon-less preview` (exit `4`) | `plan`/`diff` failed closed instead of pretending an unreadable fleet is empty | Fix the provider connection, or pass `--offline` for an authoring preview (never as a live drift check). |
+| `.plan.offline` is `true` unexpectedly | The command ran with `--offline` | Remove `--offline` when the runner has a provider socket; check `--remote`/`--provider`. |
 
 ## Next steps
 
