@@ -80,8 +80,8 @@ jobs:
             fi
           done
           # Nested subcommands have their own Usage lines (issue #66/#67/#74).
-          while IFS= read -r cmdline; do
-            [ -z "$cmdline" ] && continue
+          nested_cmds=("file push" "file pull" "image publish" "image delete" "remote add" "remote cert-status" "remote rotate-cert")
+          for cmdline in "${nested_cmds[@]}"; do
             read -r -a parts <<< "$cmdline"
             usage="$(./lxm "${parts[@]}" --help 2>&1 | sed -n '/^Usage:/{n;p;}' || true)"
             if [ -z "$usage" ]; then
@@ -93,15 +93,7 @@ jobs:
               echo "::error::$doc is missing the usage line: $usage" >&2
               fail=1
             fi
-          done <<'CMDS'
-file push
-file pull
-image publish
-image delete
-remote add
-remote cert-status
-remote rotate-cert
-CMDS
+          done
           if ! grep -qF -- "  lxm ssh <name> [ssh_args...]" "$doc"; then
             echo "::error::$doc is missing the ssh usage line" >&2
             fail=1
