@@ -48,3 +48,21 @@ disks:
 		t.Fatalf("compile of a container filesystem disk returned %d: %s", code, stderr.String())
 	}
 }
+
+// TestRun_Compile_BaseManifestProbedAlone pins the round-2 fix: a base: true
+// manifest compiles individually (docs CI runs exactly that command) even
+// though it is not standalone-loadable.
+func TestRun_Compile_BaseManifestProbedAlone(t *testing.T) {
+	dir := t.TempDir()
+	base := filepath.Join(dir, "_base.yaml")
+	if err := os.WriteFile(base, []byte(`schema: lxm/config/v2
+base: true
+image: local:ubuntu/24.04
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"compile", base}, &stdout, &stderr, fake.New()); code != 0 {
+		t.Fatalf("compile of a base manifest returned %d: %s", code, stderr.String())
+	}
+}
