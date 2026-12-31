@@ -499,7 +499,8 @@ func (r *defaultReconciler) Compute(manifest *config.Config, live map[string]*In
 		}
 		step.InstancePut = putPayload
 
-		if powerStateChanged {
+		switch {
+		case powerStateChanged:
 			if desiredState == "running" {
 				step.PowerTransition = "start"
 			} else {
@@ -508,16 +509,16 @@ func (r *defaultReconciler) Compute(manifest *config.Config, live map[string]*In
 			step.Diff = append(step.Diff, FieldDiff{
 				Field: "state", Old: liveState, New: desiredState,
 			})
-		} else if liveState == "running" && (hasVMConfigDiff(diffs) || hasDiskRestartDiff(diffs)) {
+		case liveState == "running" && (hasVMConfigDiff(diffs) || hasDiskRestartDiff(diffs)):
 			step.PowerTransition = "restart"
-		} else if liveState == "running" && isContainerManifest(manifest) && hasContainerConfigRestartDiff(diffs) {
+		case liveState == "running" && isContainerManifest(manifest) && hasContainerConfigRestartDiff(diffs):
 			// Restart-required container config: the daemon accepts the update
 			// but only applies these keys at the next start (issue #69). Make
 			// the restart part of the plan so a following `0 noop` plan really
 			// means the declared runtime configuration is in effect.
 			step.PowerTransition = "restart"
 			plan.Warnings = append(plan.Warnings, restartRequiredConfigWarning(manifest.Name, RestartRequiredContainerConfigKeys(diffs)))
-		} else if liveState == "running" && isContainerManifest(manifest) {
+		case liveState == "running" && isContainerManifest(manifest):
 			if riskKeys := unclassifiedRestartRiskConfigKeys(diffs); len(riskKeys) > 0 {
 				plan.Warnings = append(plan.Warnings, fmt.Sprintf(
 					"instance %q: config %s is not classified as hot-applied or restart-required by lxm; "+

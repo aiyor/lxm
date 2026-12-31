@@ -61,7 +61,6 @@ func doctorProviderName(prov provider.ProviderType) string {
 // not start with two numeric components.
 func parseMajorMinor(version string) (major, minor int, ok bool) {
 	version = strings.TrimPrefix(strings.TrimSpace(version), "v")
-	major, minor, ok = 0, 0, false
 	parts := strings.SplitN(version, ".", 3)
 	if len(parts) < 2 {
 		return 0, 0, false

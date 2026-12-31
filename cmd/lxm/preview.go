@@ -55,7 +55,7 @@ func preparePreviewLiveState(ctx context.Context, getSvc serviceGetter, configs 
 		// only through the explicit --offline opt-in. Silently planning an
 		// unreachable provider as an empty fleet made CI mistrust impossible.
 		return nil, &exitError{code: 4, err: fmt.Errorf(
-			"no provider is reachable (%v); pass --offline to compute a daemon-less preview from manifests only",
+			"no provider is reachable; pass --offline to compute a daemon-less preview from manifests only: %w",
 			err)}
 	}
 	if svc == nil {

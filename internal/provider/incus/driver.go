@@ -951,6 +951,7 @@ func (d *Driver) ReadInstanceFile(ctx context.Context, name string, path string)
 	info := provider.FileInfo{}
 	if resp != nil {
 		info = provider.FileInfo{
+			//nolint:gosec // G115: the provider file API reports trusted permission bits (bounded to 0777)
 			Mode: os.FileMode(resp.Mode),
 			UID:  resp.UID,
 			GID:  resp.GID,
