@@ -35,6 +35,10 @@ var (
 	lastCommandResults  []output.ResultItem
 	lastImageResults    []output.ImageInfo
 	lastOvsResults      []output.OVSResult
+	lastRemoteList      map[string]output.RemoteInfo
+	lastDefaultRemote   string
+	lastRemoteCerts     []output.RemoteCertInfo
+	lastDoctorChecks    []output.DoctorCheck
 )
 
 type exitError struct {
@@ -71,6 +75,10 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 	lastCommandResults = nil
 	lastImageResults = nil
 	lastOvsResults = nil
+	lastRemoteList = nil
+	lastDefaultRemote = ""
+	lastRemoteCerts = nil
+	lastDoctorChecks = nil
 
 	var opts *cmdOptions
 
@@ -176,7 +184,13 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 					"stop":     lastComputedPlan.Summary.Stop,
 					"noop":     lastComputedPlan.Summary.Noop,
 				},
-				Steps: lastComputedPlan.Steps,
+				Steps:   lastComputedPlan.Steps,
+				SHA256:  lastComputedPlan.SHA256,
+				Offline: lastComputedPlan.Offline,
+				Force:   lastComputedPlan.Force,
+			}
+			if lastComputedPlan.Targeting != nil {
+				env.Plan.Targeting = lastComputedPlan.Targeting
 			}
 			// summary_details is additive: emit it only when the plan has a
 			// network or raw-OVS plane or recipe work to report, so
@@ -205,13 +219,14 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 		if lastApplyReport != nil {
 			for _, r := range lastApplyReport.Results {
 				env.Results = append(env.Results, output.ResultItem{
-					Container:      r.Container,
-					Action:         r.Action,
-					Changed:        r.Changed,
-					OK:             r.OK,
-					DurationMS:     r.DurationMS,
-					RecipesRun:     r.RecipesRun,
-					RecipesSkipped: r.RecipesSkipped,
+					Container:       r.Container,
+					Action:          r.Action,
+					Changed:         r.Changed,
+					OK:              r.OK,
+					DurationMS:      r.DurationMS,
+					RecipesRun:      r.RecipesRun,
+					RecipesSkipped:  r.RecipesSkipped,
+					PowerTransition: r.PowerTransition,
 				})
 			}
 			for _, n := range lastApplyReport.NetworkResults {
@@ -242,6 +257,20 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 		}
 		env.Images = append(env.Images, lastImageResults...)
 		env.OVSResults = append(env.OVSResults, lastOvsResults...)
+		// Remote registry (issue #70): `remote list` used to encode the config
+		// document directly to stdout before this envelope was emitted,
+		// producing two concatenated JSON documents. The data now rides in the
+		// envelope's additive remotes/default_remote fields instead.
+		if len(lastRemoteList) > 0 {
+			env.Remotes = lastRemoteList
+			env.DefaultRemote = lastDefaultRemote
+		}
+		if len(lastRemoteCerts) > 0 {
+			env.RemoteCertificates = lastRemoteCerts
+		}
+		if len(lastDoctorChecks) > 0 {
+			env.Checks = lastDoctorChecks
+		}
 
 		if lastComputedPlan != nil && len(lastComputedPlan.Warnings) > 0 {
 			env.Warnings = append(env.Warnings, lastComputedPlan.Warnings...)

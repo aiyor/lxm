@@ -100,6 +100,8 @@ nav:
       - Automating in CI: howto/automate-ci.md
       - Migrating from lxm v1: howto/migrate-v1.md
       - Diagnosing with doctor: howto/diagnose-with-doctor.md
+      - Securing remote trust: howto/remote-trust.md
+      - Attaching storage volumes: howto/storage-volumes.md
       - Interactive Shell & SSH: howto/interact-shell-ssh.md
       - Running Scripts: howto/run-scripts.md
       - Running on an Airgapped Cluster: howto/airgapped-images.md

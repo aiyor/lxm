@@ -622,8 +622,8 @@ scripts:
 
 	var executedScripts []string
 	driver.ExecInstanceFunc = func(name string, cmd []string, uid uint32, env map[string]string) (provider.ExecResult, error) {
-		if len(cmd) >= 4 {
-			executedScripts = append(executedScripts, cmd[3])
+		if body, ok := fakeRecipeScriptBody(driver, name, cmd); ok {
+			executedScripts = append(executedScripts, body)
 		}
 		return provider.ExecResult{ExitCode: 0}, nil
 	}
@@ -683,9 +683,16 @@ scripts:
 		var createdPath string
 		var createdContent string
 		driver.CreateInstanceFileFunc = func(name, path string, content io.Reader, mode int, uid, gid int64) error {
-			createdPath = path
 			data, _ := io.ReadAll(content)
-			createdContent = string(data)
+			if strings.HasPrefix(path, "/etc/sudoers.d/") {
+				createdPath = path
+				createdContent = string(data)
+				return nil
+			}
+			if driver.Files[name] == nil {
+				driver.Files[name] = make(map[string][]byte)
+			}
+			driver.Files[name][path] = data
 			return nil
 		}
 
@@ -732,7 +739,15 @@ scripts:
 
 		var createdPath string
 		driver.CreateInstanceFileFunc = func(name, path string, content io.Reader, mode int, uid, gid int64) error {
-			createdPath = path
+			data, _ := io.ReadAll(content)
+			if strings.HasPrefix(path, "/etc/sudoers.d/") {
+				createdPath = path
+				return nil
+			}
+			if driver.Files[name] == nil {
+				driver.Files[name] = make(map[string][]byte)
+			}
+			driver.Files[name][path] = data
 			return nil
 		}
 

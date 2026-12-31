@@ -191,9 +191,11 @@ sequence, key table, and plan/apply surface are specified in
 ### 3.7 Network Policy (`network_policy` / fleet-scoped)
 
 `network_policy:` is a group-based traffic policy compiled deterministically into LXD network ACLs
-(`lxm-<vswitch>`, `reject` default). Fleet-scoped; `allow` entries, `ingress_allow` grants, and
-`internal_cidrs` are unioned and deduplicated across manifests (identical dedup; conflicting
-`(from,to)` with differing `direction` ⇒ exit 3).
+(`lxm-<vswitch>`, `reject` default). Fleet-scoped; `allow` entries, `ingress_allow`/`egress_allow`
+grants, and `internal_cidrs` are unioned and deduplicated across manifests
+(identical dedup; conflicting `(from,to)` with differing `direction` ⇒ exit 3). The feature-level
+policy semantics and ACL compilation live in [`NETWORK-SPEC.md`](NETWORK-SPEC.md) §3.2/§4/§5
+(R13/G12).
 
 ```yaml
 network_policy:
@@ -208,6 +210,11 @@ network_policy:
       source: 100.99.45.41/32  # required; explicit IPv4 CIDR
       protocol: tcp            # "tcp" (default) | "udp"
       ports: ["22", "3000-3999"] # optional; omitted = all ports
+  egress_allow:                # issue #75: scoped external egress for internet: false groups
+    - from: isolated-workers   # required; source group
+      destination: 192.0.2.10/32 # required; explicit IPv4 CIDR, prefix length ≥ /8
+      protocol: tcp            # "tcp" (default) | "udp"
+      ports: ["443", "3128"]   # optional; omitted = all ports
 ```
 
 `allow` entries reference network groups (from `vswitches[].group`):
@@ -227,13 +234,26 @@ network_policy:
 | `protocol` | string | `"tcp"` | `"tcp"` \| `"udp"`. |
 | `ports` | []string | — | Optional LXD ACL destination ports: single ports, `a-b` ranges, comma lists; canonicalized/sorted/deduped, 1–65535, range `start < end`; omitted/empty ⇒ all ports. |
 
+`egress_allow` entries (issue #75) admit scoped external egress from a group — the symmetric
+counterpart of `ingress_allow`, meaningful for `internet: false` groups:
+
+| Field | Type | Default | Rules |
+| :-- | :-- | :-- | :-- |
+| `from` | string | — (required) | Source group with ≥1 present vswitch; unknown group ⇒ exit 3. Compiled into every `internet: false` vswitch of the group (an `internet: true` crowd is warned as ineffective). |
+| `destination` | string | — (required) | Explicit IPv4 CIDR, canonicalized (`net/netip`, masked). Bare addresses/hostnames/zones/4-in-6/IPv6 ⇒ exit 3. `0.0.0.0/0` ⇒ exit 3 pointing at `internet: true`; **every prefix shorter than `/8` ⇒ exit 3** (no `/1`+`/1` bypass). A destination overlapping any declared vswitch subnet ⇒ exit 3 (use a group-to-group `allow`). A destination inside the locked internal/link-local set is allowed but warned. |
+| `protocol` | string | `"tcp"` | `"tcp"` \| `"udp"`. |
+| `ports` | []string | — | Same ACL destination-port syntax/canonicalization as `ingress_allow`; omitted/empty ⇒ all ports. |
+
 Rules: `from == to` is a no-op (intra-group is already allowed; plan warning); `internal_cidrs`
 entries must be valid CIDRs, are additive to the locked default internal set (RFC1918 supernets,
 `100.64/10`, loopback, link-local) that `internet: true` groups may not reach, and duplicates dedup
-silently. `ingress_allow` compiles to ingress-only allows on every vswitch of `to` (G11); duplicate
-normalized rules within one manifest ⇒ exit 3, identical rules across fleet manifests dedup.
-`network_policy` is a whole-object inheritance field: a leaf that declares any `network_policy`
-replaces the base object, so keep `allow`/`ingress_allow` together in the same layer.
+silently. `ingress_allow` compiles to ingress-only allows on every vswitch of `to` (G11);
+`egress_allow` compiles to egress-only allows on every `internet: false` vswitch of `from` (G12),
+with **no ingress counterpart** because ACL allows are stateful (NETWORK-SPEC C5/R13). Duplicate
+normalized rules within one manifest ⇒ exit 3 for both grant lists; identical rules across fleet
+manifests dedup silently. `network_policy` is a whole-object inheritance field: a leaf that declares
+any `network_policy` replaces the base object, so keep `allow`/`ingress_allow`/`egress_allow`
+together in the same layer.
 
 ### 3.8 List Directives (`remove` and `replace`)
 List fields (`mounts`, `networks`, `recipes`, `disks`, `ports`, `sockets`, `devices`) concatenate
@@ -292,7 +312,7 @@ replace:
 * **`volumes` merge**: key-wise overlay-wins within an include chain, like `image_remotes`;
   `remove.volumes` deletes by name (a missing name is exit 3).
 
-### 3.9 Data Disks (`disks` / VM-only)
+### 3.9 Data Disks (`disks` / containers & VMs)
 
 > This section is the **canonical manifest-schema reference** for `disks:` (it mirrors the CUE
 > schemas in `internal/config/schemas/v2.cue`). The feature-level spec — the mode × ownership
@@ -300,10 +320,11 @@ replace:
 > lives in [`STORAGE-SPEC.md`](STORAGE-SPEC.md). Keep the two schema tables in sync when either
 > changes.
 
-`disks:` attaches **additional storage-pool volumes** to virtual machines. It is **instance-scoped**
-(declared on the leaf manifest, inherited like other lists) and **VM-only in v1** (declaring it on a
-`type: container` is a compile error, exit 3). Each disk is one of four combinations of two
-orthogonal axes:
+`disks:` attaches **additional storage-pool custom volumes** to containers and virtual machines. It
+is **instance-scoped** (declared on the leaf manifest, inherited like other lists). Containers
+support **filesystem volumes only** (a container can attach a filesystem custom volume at a path;
+`path` is required and `bus` is forbidden). Virtual machines support both filesystem and block
+mode. Each disk is one of four combinations of two orthogonal axes:
 
 * **Mode** — filesystem (guest-mounted) vs block (raw device) — selected by `path` presence.
 * **Ownership** — lxm-managed (lxm provisions the volume) vs external (a pre-existing custom volume)
@@ -317,11 +338,11 @@ type: vm
 disks:
   - name: data                    # filesystem (managed)
     size: 100GiB                  # required (managed); forbidden when source set
-    path: /var/lib/postgresql     # presence ⇒ filesystem mode
+    path: /var/lib/postgresql     # presence ⇒ filesystem mode; required on a container
 
   - name: wal                     # block (managed)
     size: 20GiB
-    bus: nvme                     # block-only; default "virtio-scsi"
+    bus: nvme                     # block-only (VM-only); default "virtio-scsi"
 
   - name: shared-fs               # filesystem (external)
     source: web-root-vol          # pre-existing custom volume
@@ -334,29 +355,66 @@ disks:
     pool: fast-pool
 ```
 
+A container attaches only the filesystem rows:
+
+```yaml
+name: archive-01
+type: container
+disks:
+  - name: data                    # filesystem (managed): <instance>-<name> volume
+    size: 50GiB
+    path: /var/lib/archive        # required
+  - name: assets                  # filesystem (external)
+    source: shared-assets
+    path: /srv/assets
+    readonly: true
+```
+
 | Field | Type | Default | Rules |
 | :-- | :-- | :-- | :-- |
 | `name` | string | — (required) | `=~"^[a-z][a-z0-9-]{0,30}$"`, must not be `root`. Primary identity; LXD device key `disk-<name>`. |
+| `status` | string | `"present"` | `"present"` \| `"absent"`. `absent` declares removal of the device and detaches only — lxm never deletes the volume (STORAGE-SPEC §7.5); the `path`/`bus` container guards are skipped for `absent`. `attach` is forbidden with `absent`. |
+| `attach` | bool | `true` | `false` keeps the disk declared (a managed volume is still provisioned) but does not attach the device. |
 | `size` | string | — | `#ByteSize` (same grammar as `limits.disk`). **Required** when `source` is unset (managed). **Forbidden** when `source` is set (external). Never written to the device map. |
 | `pool` | string | `"default"` | Storage pool name. |
-| `path` | string | — | Guest mount path (`#CleanMountPath`). **Presence selects filesystem mode**; absence selects block mode. Allowed with or without `source`. |
+| `path` | string | — | Guest mount path (`#CleanMountPath`). **Presence selects filesystem mode**; absence selects block mode. Allowed with or without `source`. **Required on a container** (exit 3: block mode is VM-only). |
 | `source` | string | — | Name of a pre-existing custom storage volume in `pool`. **Presence selects external ownership**; absence selects lxm-managed (volume `<instance>-<name>`). Mutually exclusive with `size`. |
 | `readonly` | bool | `false` | Maps to device `readonly: "true"`. |
-| `bus` | string | `"virtio-scsi"` | `"virtio-scsi" \| "virtio-blk" \| "nvme"` → device `io.bus`. **Block mode only**; rejected when `path` is set. The default `virtio-scsi` is LXD's own bus default and is omitted from the device map (`io.bus` is emitted only for non-default buses). |
+| `bus` | string | `"virtio-scsi"` | `"virtio-scsi"` \| `"virtio-blk"` \| `"nvme"` → device `io.bus`. **Block mode only**; rejected when `path` is set and **rejected on containers**. The default `virtio-scsi` is LXD's own bus default and is omitted from the device map (`io.bus` is emitted only for non-default buses). |
 
 Mode × ownership matrix (see [`STORAGE-SPEC.md`](STORAGE-SPEC.md) §3 for the full device shape):
 
-| Mode | `source` | `path` | `size` | Volume content type |
-| :-- | :-- | :-- | :-- | :-- |
-| FS (managed) | derived `<inst>-<name>` | set | required | `filesystem` |
-| FS (external) | set | set | forbidden | `filesystem` |
-| Block (managed) | derived `<inst>-<name>` | — | required | `block` |
-| Block (external) | set | — | forbidden | `block` |
+| Mode | `source` | `path` | `size` | Volume content type | Container? |
+| :-- | :-- | :-- | :-- | :-- | :-- |
+| FS (managed) | derived `<inst>-<name>` | set | required | `filesystem` | yes |
+| FS (external) | set | set | forbidden | `filesystem` | yes |
+| Block (managed) | derived `<inst>-<name>` | — | required | `block` | no — exit 3 |
+| Block (external) | set | — | forbidden | `block` | no — exit 3 |
 
 Post-merge validation (`ValidatePostMerge`): `name` required, `!= "root"`, unique within `disks`;
 the union of `mounts[].path` and filesystem `disks[].path` (cleaned) has no duplicate mount paths
 (exit 3). Size rules: `size` with `source` is forbidden by CUE; `size` required for managed disks
 (`source` unset) is enforced Go-side in `LoadConfig` normalization.
+
+Container normalization/guards (`status: present` entries, exit 3): a container disk with no
+`path` fails with
+`disk "<name>" of instance "<inst>": block-mode disks require type: virtual-machine (a container can only attach a filesystem custom volume at a path)`;
+a container disk with `bus` fails with
+`disk "<name>" of instance "<inst>": bus is only supported for block-mode VM disks (containers attach filesystem volumes at a path)`.
+Both guards are Go-side (type normalization runs before resolved CUE validation). `status: absent`
+entries skip them.
+
+**Lifecycle (locked, STORAGE-SPEC §7).** Growing a managed volume is online (no restart); shrinking
+and a filesystem ⇄ block switch are exit 3. Removing a disk — or `status: absent` — **detaches the
+device only**: a managed volume is kept and reported as an orphan
+(`… is detached but not deleted (lxm never deletes storage volumes); run 'lxm disk gc' to reclaim it`),
+and `lxm disk gc` is the explicit reclamation path. Managed container volumes are
+`content_type=filesystem` and carry `user.lxm.managed=true` (the GC/marker guard). Instance recreate
+keeps managed volumes (create/grow ops only, never delete), so their data survives the rebuild.
+`disks:` has **no `shift:` key** — custom volumes are idmapped by the provider automatically for
+exclusive unprivileged attachment (a shared volume needs the external pre-step
+`security.shifted=true`). Container disk paths also participate in the issue-#63 tmpfs shadow
+advisory (`/run`, `/var/run`, `/tmp`, … — STORAGE-SPEC §7.7).
 
 ### 3.10 Image References & Remotes (`image` / `image_remotes` / fleet-scoped)
 
@@ -382,6 +440,10 @@ image: 8d3c…d7c             # fingerprint
 image: local:8d3c…d7c       # explicit provider-local: never fetched (airgapped)
 image: local:lab-ubuntu     # explicit provider-local alias (seeded with lxm image import)
 ```
+
+The provider-local store is maintained with `lxm image list|import` (seeding) and, since issue #66,
+`lxm image publish|delete` (publish a stopped instance as a local image / delete a superseded one).
+See [IMAGE-SPEC §2.5–§2.6](IMAGE-SPEC.md).
 
 The `remote:alias` form is resolved and fetched; the fetched image is tagged in the local LXD store
 with a deterministic, **type-qualified** local alias — `ubuntu/22.04` for containers,
@@ -1047,6 +1109,60 @@ config:
 * **Security.** This is an escape hatch: it can grant provider privileges (nesting, raw LXC snippets,
   device cgroups). Use it deliberately, prefer least privilege, and keep the fleet manifests under
   review; it is not a tenant boundary (see `volumes:` for mount-scope admission).
+
+#### Restart-required keys (issue #69)
+
+Provider config keys differ in *when* the provider applies them. On a **running container**, lxm
+classifies every changed `config:` key (issue #69) instead of guessing:
+
+| Class | Keys | Plan treatment |
+| :-- | :-- | :-- |
+| **Restart-required** (effect only at container start) | `raw.lxc`, `raw.idmap`, `raw.seccomp`, `security.privileged`, `security.nesting`, `security.seccomp`, `security.idmap.*`, `security.syscalls.*`, `environment.*`, `limits.kernel.*`, `linux.sysctl.*` | `step.power_transition = "restart"` + a deterministic warning naming the keys. |
+| **Hot-applied / metadata** (no restart) | `raw.apparmor`, `limits.*` (cgroup limits; `limits.kernel.*` is restart-required and matched above), `boot.*`, `user.*`, `security.devlxd`, `security.guestapi`, `security.protection.*`, `security.tags` | normal in-place `update`; no restart, no advisory. |
+| **Unclassified** other `raw.*` / `security.*` / `linux.*` keys | — | advisory warning only; lxm never guesses a restart. |
+
+Evidence for the classification:
+
+* `raw.idmap` / `security.privileged` / `security.idmap.*`: the idmap is regenerated at start. The
+  daemon records the pending map in `volatile.idmap.next` while the running namespace keeps the old
+  map (verified live on LXD 5.21.11: `/proc/self/uid_map` unchanged before restart, identity-mapped
+  after).
+* `security.syscalls.*` / `security.seccomp` / `raw.seccomp`: the seccomp policy is generated at
+  start. `raw.lxc` is validated on update but only applied to the container config generated at
+  start. `security.nesting` adds start-time mount entries (`dev/.lxc/{proc,sys}`); its AppArmor
+  portion is reloaded live, but the runtime effect is not complete without a restart.
+* `environment.*` is written into the container's LXC config at start; the exec API takes its
+  environment from the caller, so running processes keep the old set.
+  `limits.kernel.*` rlimits and `linux.sysctl.*` sysctls are applied at start.
+* `raw.apparmor` is **hot-applied**: both providers reload the container AppArmor profile inside
+  their live-update loop (verified live on LXD 5.21.11 — a new deny rule took effect immediately),
+  so restarting for it would be a false positive. `limits.*` (cgroup), `boot.*`, `user.*` and
+  `security.tags` are live-applied or pure metadata.
+
+Mechanics:
+
+* **Plan.** A running container whose diffs include a restart-required key gets
+  `power_transition: "restart"` and the warning
+  `instance "<x>": config <keys> requires a container restart to take effect; plan schedules a restart`.
+  `plan`/`diff` text print a deterministic `Transitions:` block (`Transitions: N step(s)` followed by
+  `  restart <instance>` / `  start|stop <instance>` lines); `--format json` carries the same
+  `power_transition` on the step. `--quiet-warnings` hides only the text warning lines; JSON always
+  carries both `power_transition` and `warnings[]`.
+* **An unclassified** changed key in the `raw.` / `security.` / `linux.` families gets the advisory
+  `instance "<x>": config <keys> is not classified as hot-applied or restart-required by lxm; if the
+  provider applies it only at container start, restart the instance for it to take effect` — never
+  an automatic restart.
+* **Converged config with a pending idmap change.** If the desired config already matches but the
+  daemon reports `volatile.idmap.next != volatile.idmap.current` (e.g. changed out of band), the
+  instance is otherwise a noop, so plan warns instead of restarting: lxm cannot restart a
+  config-converged instance in place.
+* **Apply.** For `power_transition: "restart"` apply performs **stop → PUT → start** (fresh ETag
+  after the stop); the result item carries `power_transition` so machine callers can see the
+  restart. A start failure surfaces as `PROVIDER_ERROR` with the instance state; there is no
+  rollback (documented).
+* **Precedence.** Stopped containers get no restart — the config applies on the next normal start.
+  An explicit `state: stopped` (or `apply --no-start`) wins over the restart trigger. VM restart
+  triggers (VM hypervisor config keys and disk `path`/`pool`/`source`/`bus` changes) are unchanged.
 
 ---
 

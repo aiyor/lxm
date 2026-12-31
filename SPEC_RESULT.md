@@ -54,7 +54,12 @@
 * `route_results` (`array`, additive): List of host-route step result items (`RouteResult`) from
   `apply` for `host_routes:` fleets and member-homed vswitch segments (issue #46; see
   §"Host-Route Additive Fields").
-* `images` (`array`, additive): Provider-local image inventory (`ImageInfo`) from `lxm image list`.
+* `images` (`array`, additive): Provider-local image inventory (`ImageInfo`) from `lxm image list`,
+  and the published image from `lxm image publish` (post-alias view).
+* `remotes` / `default_remote` (additive, issue #70): the registry rendered by `lxm remote list`.
+* `remote_certificates` (`array`, additive, issue #74): client-certificate expiry facts from
+  `lxm remote cert-status`.
+* `checks` (`array`, additive, issue #73): `{status, message}` diagnostic lines from `lxm doctor`.
 * `warnings` (`array`): List of warning message strings emitted during execution.
 * `errors` (`array`): List of error objects (`ErrorInfo`) when `exit_code != 0`.
 * `exit_code` (`int`): Categorized numeric process exit code (0–8).
@@ -401,6 +406,60 @@ Fleets that declare `ovs:` (issue #26) extend the plan and result blocks:
 * **`images`** (`array`, `omitempty` of `ImageInfo`): `{fingerprint, type?, architecture?, aliases?,
   os?, release?}` — the provider's own image store. Every listed fingerprint/alias is usable as
   `image: local:<ref>` with no fetch (see [`IMAGE-SPEC.md`](IMAGE-SPEC.md) §2.5).
+
+### Additive Fields for Issues #66–#75
+
+These fields are additive to `lxm/result/v1`; omitted unless the owning command ran, so existing
+consumers see byte-identical JSON.
+
+* **`plan.targeting`** (`object`, `omitempty`, issue #71): `{provider, remote, project, target}` —
+  the provider plane the plan and digest were computed against; included in `sha256`.
+* **`plan.force`** (`bool`, `omitempty`, issue #71): `true` when the plan was computed with `--force`.
+  It is part of `sha256`, so a digest reviewed from a plain `plan` is rejected by
+  `apply --force` (and vice versa): run `plan --force` to review a forced apply.
+* **`plan.sha256`** (`string`, `omitempty`, issue #71): deterministic SHA-256 of the plan's
+  executable content (`lxm/plan-digest/v1`). `lxm apply --expect-plan-sha256 <hex>` compares the
+  fresh plan's digest before mutating and aborts with `PROVIDER_ERROR` (exit 4) on mismatch or
+  `USAGE_ERROR` (exit 2) on a malformed digest. Excluded from the digest: `steps[].etag`,
+  `steps[].config_base_dir`, the manifest path, warnings/checks, `plan.offline`/`plan.sha256`
+  itself, `steps[].wait`/`wait_policy` (apply's `--wait` does not change mutations), and the
+  recipe-preview annotations `action`/`reason`/`changed` (force is bound via `plan.force`, so a
+  forced apply must be reviewed with `plan --force`). `apply --expect-plan-sha256` combined with
+  `--no-start` is refused with `USAGE_ERROR` (exit 2): a reviewed plan cannot express the
+  post-apply power suppression. `diff` prints a single-instance-plane digest only (not a fleet
+  digest).
+  `plan.targeting{provider,remote,project,target}` **is** included, so a digest reviewed against one
+  plane cannot authorize another.
+* **`plan.offline`** (`bool`, `omitempty`, issue #71): `true` only for the explicit
+  `--offline` preview. A preview without `--offline` fails closed (exit 4) when no provider is
+  reachable; a connected provider that cannot return live state is also exit 4 — never a silently
+  empty fleet. Offline previews always carry a deterministic `warnings[]` entry.
+* **`results[].stdout` / `results[].stderr` / `results[].command_exit_code`** (`string`/`string`/
+  `int`, additive, issue #68): per-instance output and exit status for `lxm script` and `lxm run`,
+  including failure results (`command_exit_code` omitted when 0). Output is not truncated.
+* **`results[].path` / `results[].size`** (`string`/`int64`, additive, issue #67): guest path and
+  transferred byte count for `lxm file push|pull` (`action: pushed|pulled`, or `would-*` on
+  `--dry-run`).
+* **`results[].power_transition`** (`string`, additive, issues #69): mirrors the plan step's
+  `start|stop|restart`, so apply results show when a restart-required container `config:` change
+  caused a restart.
+* **`plan_steps[].power_transition = "restart"`** (issue #69): scheduled when a running container's
+  restart-required `config:` key changes (see `SPEC_MANIFEST.md` §config); the plan warning names the
+  keys. A daemon-recorded pending idmap change (`volatile.idmap.next != current`) with a converged
+  config adds a warning instead, because lxm does not restart an otherwise noop instance.
+* **`remote_certificates[]`** (issue #74): `{remote, certificate, key?, source:
+  per-remote|shared, common_name?, not_before?, not_after?, days_remaining, expired,
+  server_fingerprint?}` from `lxm remote cert-status`. Exit stays 0 for expired/expiring
+  certificates (advisory); warnings name expired remotes.
+* **`checks[]`** (issue #73): `{status: OK|WARN|SKIP|INFO, message}` from `lxm doctor`. Doctor
+  warnings also flow through `warnings[]`.
+* **`remotes`/`default_remote`** (issue #70): `{address, provider?, project?, protocol?, default?,
+  server_fingerprint?}` keyed by remote name; replaces the former raw config document so
+  `lxm remote list --format json` is exactly one JSON document. `remote add/remove/set-default/
+  set-project` emit one `results[]` entry instead of human text in JSON mode.
+* **`images[]` for publish** (issue #66): the published image's post-alias view
+  `{fingerprint, type, architecture, aliases, os?, release?}`; publish results use
+  `action: published` (or `would-publish`).
 
 ---
 

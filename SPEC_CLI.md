@@ -8,7 +8,7 @@ categorization, and structured result envelope formatting. Human-facing messages
 noun **instance**; type-aware wording (`container` / `virtual machine`) is used only where the live
 instance type has actually been fetched (readiness diagnostics).
 
-The binary registers 22 subcommands plus the auto-generated `help` command (this tree is a verbatim
+The binary registers 23 subcommands plus the auto-generated `help` command (this tree is a verbatim
 copy of `lxm --help`):
 
 ```
@@ -19,8 +19,9 @@ lxm
 ├── diff        Show Plan scoped to a single instance
 ├── disk        Manage storage disks and custom volumes
 ├── doctor      Run fleet and host diagnostic checks
+├── file        Transfer single files between the local host and an instance
 ├── help        Help about any command
-├── image       Inspect and seed the provider's local image store
+├── image       Inspect, seed, publish and delete provider-local images
 ├── include     Add an include directive to all configs in a directory
 ├── init        Scaffold a new fleet directory with base config and template manifests
 ├── list        List fleet inventory (managed instances and live state)
@@ -140,13 +141,37 @@ lxm plan <file|dir> [--name N] [--prune] [--format json|text]
   * `--name`: Filter instance name by pattern.
   * `--prune`: Include delete steps for orphaned instances in directory targets.
   * `--format`: Output format (`text` or `json`).
+  * `--offline` (issues #71): compute the preview from manifests only; no provider is contacted and
+    the plan is marked `plan.offline: true`.
   * `--force` (global): preview the forced recipe re-run that `apply --force` would execute; every
     declared recipe is marked `run_recipe` with `reason: force` (forget/reorder actions untouched)
     and `summary_details.recipes_to_run` counts the previewed runs.
 * **Exit Codes**: `0` (success), `2` (single-file `--prune`, usage error, or a declared
   provider/remote/target/project that cannot be resolved), `3` (config error, conflicting fleet
   targeting, missing/unreadable recipe file, recipe key collision), `4` (provider extension gate
-  failure), `5` (empty match or missing file).
+  failure, no provider reachable without `--offline`, or a reached provider that cannot return live
+  state), `5` (empty match or missing file).
+
+**Live state is fail-closed (issue #71).** Once a provider connection exists, a failure to read the
+live instance inventory, image-alias inventory or a referenced storage pool is
+`PROVIDER_ERROR` (exit `4`) — a half-read fleet is never planned as “everything is create”. With no
+declared targeting (`--remote/--provider/--project/--target`, manifest targeting, `LXM_REMOTE`/
+`LXM_PROVIDER`/`LXM_PROJECT`/`LXM_TARGET`, or a non-local default remote in `remotes.yaml`) an
+unreachable daemon is also exit `4` with a hint to pass `--offline`; the explicit `--offline`
+preview remains available and is marked `plan.offline` with a deterministic warning.
+
+**Plan digest (issue #71).** `plan`/`diff` print `Plan SHA-256: <hex>` as the final text line and
+expose `plan.sha256` in JSON. The digest covers every executable plane (instance/network/OVS/route
+steps and their payloads) plus `plan.targeting`/`plan.force`, and excludes volatile fields (`etag`,
+`config_base_dir`, warnings/checks, `wait`/`wait_policy`, recipe-preview annotations) as documented
+in [`SPEC_RESULT.md`](SPEC_RESULT.md) §2. `lxm apply --expect-plan-sha256 <hex>` binds a reviewed
+plan to the apply that executes it.
+
+**Power transitions (issue #69).** When a running container's restart-required `config:` key changes,
+the step carries `power_transition: "restart"`, the text plan prints a `Transitions:` block, and a
+warning names the keys; apply performs stop → PUT → start. A daemon-recorded pending idmap change
+(`volatile.idmap.next != volatile.idmap.current`) with a converged config produces a warning instead
+(lxm never restarts an otherwise noop instance). See `SPEC_MANIFEST.md` §config for the key table.
 
 **Summary line.** The headline folds **every executable reconciliation plane** — instance steps,
 network steps (`vswitches:`/`network_policy:`), raw-OVS steps (`ovs:`), and fleet host-route steps
@@ -315,8 +340,17 @@ lxm apply <file|dir> [--name N] [--rename-to NAME] [--prune] [--no-start] [--job
   * `--name`: Filter instance name by pattern.
   * `--rename-to`: Override instance target name (single-file targets only).
   * `--prune`: Garbage-collect orphaned managed instances (directory targets only; exit `2` on single-file).
-  * `--no-start`: Do not start stopped instances after applying updates.
+  * `--no-start`: Do not start stopped instances after applying updates. It does **not** suppress a
+    restart-required restart: a running container whose restart-required `config:` key changes is
+    still stopped and started (the config change only takes effect on restart).
   * `--jobs`: Number of concurrent instance operations (default 5).
+  * `--expect-plan-sha256 <hex>` (issue #71): abort with `PROVIDER_ERROR` (exit `4`) before any
+    mutation unless the freshly computed plan's digest equals the reviewed one; a malformed digest
+    is `USAGE_ERROR` (exit `2`). The digest is printed/`plan.sha256`-carried by `plan`/`diff`.
+    `plan.targeting` and `plan.force` are hashed: review a forced apply with `plan --force` (a plain
+    plan's digest is rejected by `apply --force`), and `--expect-plan-sha256` is refused together
+    with `--no-start` (exit `2`) because a reviewed plan cannot express the post-apply power
+    suppression. `--rename-to` is apply-only and likewise cannot be bound.
   * `--yes`/`-y`, `--auto-approve`: approve a destructive plan without the interactive gate.
 
 **Mount-source validation (issue #53).** Mount sources are member-relative. `apply` validates them
@@ -405,6 +439,12 @@ Previews the reconciliation plan for a single target instance against a specific
 lxm diff <config-file> <instance> [flags]
 ```
 * **Arguments**: Exactly 2 arguments: the manifest file path and instance name.
+* **Flags**: `--offline` (issue #71, see `plan`); `diff` also prints `Plan SHA-256:` and a
+  `Transitions:` block, and fails closed on live-state read errors exactly like `plan`.
+  The `diff` digest covers the **single-instance plane only** (it is not the fleet plan), so it is
+  only accepted by `apply --expect-plan-sha256` when the apply plan is exactly that instance; use
+  `plan` for the review→apply binding. `apply`-only inputs that change post-apply behaviour outside
+  the plan (`--rename-to`, `--no-start`) are rejected or cannot match — documented in §4.3.
 * **Text output**: `Diff for instance <name> (action: <action>, changed: <bool>):` followed by one
   `  - <field>: old=<old> -> new=<new>` line per field diff, then the same `Recipes:` section as
   `plan` — printed even when the instance action is `noop`, because recipe drift is deliberately
@@ -473,12 +513,28 @@ lxm compile <target> [--in-place]
 * **Flags**: `--in-place`: Atomically rewrite source files with compiled v2 manifests.
 
 ### 4.8 `lxm doctor`
-Performs environment diagnostic checks (LXD socket reachability, `lxd` system group membership, `/proc/self/uid_map` kernel idmapped mounts existence, manifest schema migration status).
+Performs environment diagnostic checks (provider-aware socket reachability, provider host group
+membership, network-ACL/OVN/OVS capability probes, kernel idmapped mounts, KVM access, manifest
+schema migration status, and the Incus 6.0.x/Linux 7.0+ AppArmor advisory — issue #73).
 
 ```bash
 lxm doctor [target_dir] [--skip-remote] [--format json|text]
 ```
-* **Flags**: `--skip-remote`: Skip remote LXD socket reachability check.
+* **Flags**: `--skip-remote`: Skip remote/provider reachability checks.
+* **Provider-aware output**: the socket line names the connected provider (`[OK] Incus socket
+  reachable` / `[OK] LXD socket reachable`); the host group check uses `incus-admin` on Incus and
+  `lxd` on LXD, and reports `[SKIP]` with the reason for remote endpoints or unknown provider
+  types instead of a wrong warning.
+* **AppArmor advisory (issue #73)**: when the connected provider is Incus `6.0.x`, the daemon host
+  kernel is Linux `>= 7.0`, and AppArmor is enabled locally, doctor emits `[WARN] Incus 6.0.x on
+  Linux 7.0+ AppArmor label stacking` with the scoped `config.raw.apparmor` mitigation
+  (`signal peer=@{profile_name}//&unconfined`, `ptrace (read) peer=@{profile_name}//&unconfined`)
+  (`target_dir` is still used by the other checks). On a remote
+  endpoint the AppArmor state is unknowable, so the same version/kernel combination is reported as
+  `[INFO]`; LXD, kernels `< 7.0`, disallowed AppArmor, and fixed Incus versions are silent.
+* **Machine interface**: exit stays `0` (advisory). `--format json` emits the additive
+  `checks[]` (`{status, message}`) and `warnings[]` arrays while text keeps the historical
+  `[OK]/[WARN]/[SKIP]/[INFO]` lines.
 
 ### 4.9 `lxm shell` (Interactive Carve-Out)
 Opens an interactive TTY shell session inside a live instance via native provider websocket streaming.
@@ -529,7 +585,16 @@ lxm script <name> <path> [user] [--run-as USER] [--env KEY=VAL]
 * **Arguments**:
   * `run`: Exactly 2 arguments (`target` instance or fleet directory, and `script`).
   * `script`: 2 to 3 arguments (`name`, `path`, and optional positional `user`).
-* **Flags**: `--run-as USER` (default: `root`), `--env KEY=VAL` (repeatable environment variables map).
+* **Flags**: `--run-as USER` (default: `root`), `--env KEY=VAL` (repeatable environment variables
+  map; values keep their commas — the flag is not CSV-split, issue #68).
+* **Delivery & output (issue #68)**: the script body is pushed to a mode-0700 temporary file inside
+  the guest owned by the target user and executed as `/bin/bash -l <file>`; it is removed on every
+  exit path. The guest command line carries only the temporary path (no `MAX_ARG_STRLEN` limit — a
+  200 KiB script runs — and no script text in `/proc/<pid>/cmdline`), and the script's stdin keeps
+  the pre-existing EOF behaviour. `--format json` populates one `results[]` entry per instance with
+  the additive `stdout`, `stderr` and `command_exit_code` fields, including on failure; text mode
+  streams stdout as before. Output is not truncated. Exit codes: `0` success, `2` usage,
+  `3` invalid `--env`, `5` target not found, `6` script/exec failure.
 
 ### 4.14 `lxm completion`
 Generates shell autocompletion scripts for `bash`, `zsh`, `fish`, or `powershell`.
@@ -549,11 +614,14 @@ lxm include <config_dir> <include_file>
 Manages remote Incus and LXD daemon endpoints, trust token enrollment, and client mTLS credentials:
 
 ```bash
-# List configured remotes
+# List configured remotes (one lxm/result/v1 document in JSON mode — issue #70)
 lxm remote list [--format json|text]
 
 # Add a remote endpoint and enroll client mTLS certificate via trust token
-lxm remote add <name> <address> [--token <token>] [--provider incus|lxd] [--project <project>] [--insecure]
+lxm remote add <name> <address> [--token TOKEN] [--provider incus|lxd] [--project PROJECT]
+                              [--server-fingerprint SHA256] [--accept-certificate|-y] [--insecure]
+                              [--per-remote-cert] [--client-cert PATH --client-key PATH]
+                              [--cert-validity 365d]
 
 # Remove a remote configuration
 lxm remote remove <name>
@@ -563,7 +631,37 @@ lxm remote set-default <name>
 
 # Set default project for remote
 lxm remote set-project <name> <project>
+
+# Inspect client-certificate expiry and rotate a per-remote credential
+lxm remote cert-status [name]
+lxm remote rotate-cert <name> --force [--cert-validity 365d]
 ```
+
+**Trust and credentials (issue #74).**
+* An HTTPS `remote add` must make an explicit trust decision: interactive `yes/no`, a pinned
+  `--server-fingerprint` (plain or colon-separated SHA-256; mismatch is `PROVIDER_ERROR` exit `4`
+  and nothing is saved), `--accept-certificate`, or `--insecure`. Non-interactive invocations
+  without one of those flags **fail closed** (`USAGE_ERROR` exit `2`); UNIX-socket remotes are
+  unaffected.
+* `--insecure` cannot be combined with pinning/accepting, nor with `--token`
+  (`USAGE_ERROR`): a trust token must never travel over an unverified TLS connection.
+* The client certificate defaults to the shared `~/.config/lxm/client.{crt,key}` pair.
+  `--per-remote-cert` generates a dedicated 0600 ECDSA pair under `<config>/certs/<name>.{crt,key}`
+  (remote names are validated — no path traversal); `--client-cert/--client-key` reuse an existing
+  pair, and `--cert-validity` bounds generated lifetimes to 1–3650 days. The resolver uses the
+  per-remote pair when configured and refuses a key readable by group/other.
+* `remote cert-status` reports expiry per remote (text and additive
+  `remote_certificates[]` JSON; expiry is advisory, exit `0`). `remote rotate-cert` performs safe
+  two-phase rotation: the still-trusted old pair enrolls the replacement on the server, copying
+  `restricted`/`projects`/`name` so a restricted credential cannot silently become full-admin; only
+  then are the local files swapped, keeping `.bak.<unixts>` copies. It requires `--force` because it
+  replaces credential files, and validates the generated pair before enrolling/swapping. Remotes
+  using the shared pair are refused (rotating it would break every remote that shares it) — re-add
+  with `--per-remote-cert`. Rotation does **not** revoke the old certificate on the server: the
+  command prints the old fingerprint to remove, and `remote remove` leaves local key material in
+  place (it never deletes certificates). The server must trust the new certificate.
+* `remote list`/`add`/`remove`/`set-default`/`set-project` emit exactly one JSON document in JSON
+  mode (mutations report a `results[]` entry instead of human text).
 
 ### 4.17 `lxm disk`
 Manages storage disks and custom volumes:
@@ -590,7 +688,27 @@ Inspects and seeds the provider's local image store ([`IMAGE-SPEC.md`](IMAGE-SPE
 ```bash
 lxm image list [flags]
 lxm image import <remote:alias> [--alias NAME] [--type container|virtual-machine] [--remote-url URL]
+lxm image publish <instance> [--alias NAME]... [--replace-alias] [--description TEXT]
+                            [--property KEY=VALUE]... [--compression none|gzip|xz|zstd]
+                            [--stop|--force-stop]
+lxm image delete <fingerprint|prefix|alias> [--force]
 ```
+
+`image publish` (issue #66) publishes a stopped instance by fingerprint **first** and writes aliases
+only afterwards, so a failed publish never deletes or repoints the previous alias; `--alias` is
+repeatable, an existing alias requires `--replace-alias`, and repointing preserves its description
+unless `--description` is given. `--description` is stored as the image property `description`
+(providers have no image description field). `--stop`/`--force-stop` stop a running instance before
+publishing and leave it stopped. Publishing an unchanged stopped instance twice is idempotent when
+the daemon reproduces the fingerprint (`changed:false`); the fingerprint is content+metadata-derived,
+so `--property`/`--description`/`--compression` and provider-side metadata can produce a new
+fingerprint (`changed:true`). Only the alias set never participates in the fingerprint.
+`image delete` resolves a full fingerprint, a unique fingerprint prefix, an alias, or a `local:`
+reference; images with aliases or used as an instance base image require `--force` and the command
+reports every alias that disappears with them. Both commands support `--dry-run`; JSON stays a
+single document and publish/deletes populate `images[]` and `results[]`.
+
+See [`IMAGE-SPEC.md`](IMAGE-SPEC.md) §2.6 for the full contract.
 `image list` emits the additive `images` envelope array; `image import` pulls one simplestreams
 remote image into the provider-local store so airgapped clusters can use
 `image: local:<fingerprint|alias>`. Exit codes: `0` success, `3` non-remote/unknown remote,
@@ -669,6 +787,33 @@ routes from the network declaration (issue #45). See
   a manifest `target:` disagrees. Re-homing an existing segment is refused with remediation
   instructions because the connected route destroyed by the previous override is not restored
   automatically.
+
+---
+
+### 4.23 `lxm file`
+Transfers one file between the local host and an instance through the provider file API (issue
+#67). No `incus`/`lxc` CLI is invoked; `--provider/--remote/--project/--target` apply as for every
+other command.
+
+```bash
+lxm file push <local-path|-> <instance>:<remote-path> [--mode 0640] [--uid N] [--gid N] [--create-dirs|-p]
+lxm file pull <instance>:<remote-path> <local-path|-> [--create-dirs|-p]
+```
+* **Push**: `<local-path>` `-` reads stdin (spooled to a 0600 host temporary file, removed after).
+  `--mode` accepts octal `0000`–`0777` only (setuid/setgid/sticky cannot round-trip through the file
+  API); the default is the local file's mode (`0644` for stdin). `--uid/--gid` default `0` and apply
+  to newly created files; on providers advertising `instances_files_modify_permissions` (LXD) they
+  also apply to an existing file, otherwise a warning says they only apply on create (Incus).
+  `-p/--create-dirs` creates missing guest parents through the provider directory API (mode 0755).
+  The write overwrites an existing file in place (the file API has no atomic replace).
+* **Pull**: directory and symlink pulls are refused (`USAGE_ERROR` exit `2`) with the link target in
+  the message. A local destination is written to a temporary file in the destination directory and
+  renamed, so an interrupted pull never truncates an existing file; a newly created local file takes
+  the guest mode, an existing file keeps its mode. `-` writes only the raw bytes to stdout and is
+  rejected together with `--format json` (exit `2`, before any provider read).
+* **JSON**: one `results[]` entry `{container, action: pushed|pulled|would-push|would-pull, changed,
+  ok, path, size}`. Exit codes: `0` success, `2` usage/local error, `4` provider error or missing
+  guest file, `5` instance not found, `1` internal.
 
 ---
 

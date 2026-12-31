@@ -584,11 +584,22 @@ type IngressAllowRule struct {
 	Ports    []string `yaml:"ports,omitempty"`    // empty = all ports
 }
 
+// EgressAllowRule models one scoped external-egress allowance from a group
+// (issue #75), the symmetric counterpart of IngressAllowRule. It is meaningful
+// for internet: false groups; internet: true groups already allow all egress.
+type EgressAllowRule struct {
+	From        string   `yaml:"from"`
+	Destination string   `yaml:"destination"`
+	Protocol    string   `yaml:"protocol,omitempty"` // "" = "tcp"
+	Ports       []string `yaml:"ports,omitempty"`    // empty = all ports
+}
+
 // NetworkPolicy is a fleet-scoped, group-based traffic policy.
 type NetworkPolicy struct {
 	InternalCIDRs []string            `yaml:"internal_cidrs,omitempty"`
 	Allow         []NetworkPolicyRule `yaml:"allow"`
 	IngressAllow  []IngressAllowRule  `yaml:"ingress_allow,omitempty"`
+	EgressAllow   []EgressAllowRule   `yaml:"egress_allow,omitempty"`
 }
 
 // Recipes is the authoring surface for recipes. It normalizes string, root:,
@@ -1884,9 +1895,13 @@ func copyNetworkPolicy(p *NetworkPolicy) *NetworkPolicy {
 		InternalCIDRs: slices.Clone(p.InternalCIDRs),
 		Allow:         slices.Clone(p.Allow),
 		IngressAllow:  slices.Clone(p.IngressAllow),
+		EgressAllow:   slices.Clone(p.EgressAllow),
 	}
 	for i := range cp.IngressAllow {
 		cp.IngressAllow[i].Ports = slices.Clone(cp.IngressAllow[i].Ports)
+	}
+	for i := range cp.EgressAllow {
+		cp.EgressAllow[i].Ports = slices.Clone(cp.EgressAllow[i].Ports)
 	}
 	return cp
 }
@@ -2079,12 +2094,25 @@ func LoadConfig(configFile string) (*Config, error) {
 		}
 	}
 
-	// disks is VM-only in v1 (STORAGE-SPEC §8). Go-side rather than CUE-side
-	// because type normalization (vm → virtual-machine) happens before CUE
-	// resolved validation and a CUE cross-field guard on sibling top-level
+	// Container disks (issue #72): a container can attach a *filesystem* custom
+	// volume at a path, but block-mode devices remain VM-only (LXD/Incus reject
+	// "Custom block volumes cannot be used on containers"). Go-side rather than
+	// CUE-side because type normalization (vm → virtual-machine) happens before
+	// CUE resolved validation and a CUE cross-field guard on sibling top-level
 	// keys with defaults is brittle here.
 	if len(conf.Disks) > 0 && conf.Type == "container" {
-		return nil, fmt.Errorf(`field "disks" is only supported for type: virtual-machine (instance %q)`, conf.Name)
+		for i := range conf.Disks {
+			d := &conf.Disks[i]
+			if d.Status == "absent" {
+				continue
+			}
+			if d.Path == "" {
+				return nil, fmt.Errorf(`disk %q of instance %q: block-mode disks require type: virtual-machine (a container can only attach a filesystem custom volume at a path)`, d.Name, conf.Name)
+			}
+			if d.Bus != "" {
+				return nil, fmt.Errorf(`disk %q of instance %q: bus is only supported for block-mode VM disks (containers attach filesystem volumes at a path)`, d.Name, conf.Name)
+			}
+		}
 	}
 
 	if conf.Status != "absent" {
@@ -2259,6 +2287,9 @@ func LoadConfig(configFile string) (*Config, error) {
 			}
 		}
 		if err := normalizeIngressAllow(conf.NetworkPolicy); err != nil {
+			return nil, err
+		}
+		if err := normalizeEgressAllow(conf.NetworkPolicy); err != nil {
 			return nil, err
 		}
 	}

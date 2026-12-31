@@ -79,6 +79,16 @@ type IngressRule struct {
 	File     string
 }
 
+// EgressRule is a resolved scoped external-egress grant with attribution
+// (issue #75).
+type EgressRule struct {
+	From        string
+	Destination string
+	Protocol    string
+	Ports       []string
+	File        string
+}
+
 // Fleet is the fleet-scoped union of vswitches and network_policy across all
 // loaded manifests for an invocation (§7.2).
 type Fleet struct {
@@ -87,6 +97,7 @@ type Fleet struct {
 	ByGroup       map[string][]*VSwitch
 	Allow         []PolicyRule
 	IngressAllow  []IngressRule
+	EgressAllow   []EgressRule
 	InternalCIDRs []string // canonicalized internal set (defaults ∪ operator ∪ managed subnets)
 	Warnings      []string
 }
@@ -282,6 +293,48 @@ func Union(configs []*config.Config) (*Fleet, error) {
 		return cmp.Compare(strings.Join(a.Ports, ","), strings.Join(b.Ports, ","))
 	})
 
+	// 2c. Fleet-scoped egress grants (group -> external destination, issue #75).
+	egressIndex := make(map[string]EgressRule)
+	for _, conf := range configs {
+		if conf.NetworkPolicy == nil {
+			continue
+		}
+		file := conf.ConfigFile
+		if file == "" {
+			file = conf.ConfigBaseDir
+		}
+		rules, err := config.NormalizeEgressAllow(conf.NetworkPolicy.EgressAllow)
+		if err != nil {
+			if file != "" {
+				return nil, fmt.Errorf("manifest %q: %w", file, err)
+			}
+			return nil, err
+		}
+		for _, a := range rules {
+			key := a.From + "\x00" + a.Destination + "\x00" + a.Protocol + "\x00" + strings.Join(a.Ports, ",")
+			if _, ok := egressIndex[key]; ok {
+				continue
+			}
+			egressIndex[key] = EgressRule{From: a.From, Destination: a.Destination, Protocol: a.Protocol, Ports: a.Ports, File: file}
+		}
+	}
+	f.EgressAllow = make([]EgressRule, 0, len(egressIndex))
+	for _, r := range egressIndex {
+		f.EgressAllow = append(f.EgressAllow, r)
+	}
+	slices.SortFunc(f.EgressAllow, func(a, b EgressRule) int {
+		if c := cmp.Compare(a.From, b.From); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Destination, b.Destination); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Protocol, b.Protocol); c != 0 {
+			return c
+		}
+		return cmp.Compare(strings.Join(a.Ports, ","), strings.Join(b.Ports, ","))
+	})
+
 	// 3. Policy group resolution (exit 3 on unknown group).
 	for _, r := range f.Allow {
 		if len(f.ByGroup[r.From]) == 0 {
@@ -364,6 +417,52 @@ func Union(configs []*config.Config) (*Fleet, error) {
 		}
 	}
 
+	// 3c. Egress-grant validation (issue #75): group must exist, destination
+	// must be a real external network (never a managed vswitch subnet), and a
+	// rule aimed at an internet: true group is reported as ineffective.
+	for _, r := range f.EgressAllow {
+		targets := f.ByGroup[r.From]
+		if len(targets) == 0 {
+			return nil, fmt.Errorf("network_policy.egress_allow: group %q has no vswitches assigned%s", r.From, egressRuleOrigin(r))
+		}
+		destNet, err := ParseCIDR(r.Destination)
+		if err != nil {
+			return nil, fmt.Errorf("network_policy.egress_allow: invalid destination %q%s: %w", r.Destination, egressRuleOrigin(r), err)
+		}
+		for _, vs := range f.VSwitches {
+			if vs.Status == "absent" || vs.Subnet == nil {
+				continue
+			}
+			if overlaps(destNet, vs.Subnet) {
+				return nil, fmt.Errorf(
+					"network_policy.egress_allow: destination %s overlaps managed vswitch %q subnet %s; "+
+						"use a group-to-group allow for managed peers%s",
+					r.Destination, vs.Name, vs.Subnet.String(), egressRuleOrigin(r))
+			}
+		}
+		if cidrExistsWithin("169.254.0.0/16", r.Destination) {
+			f.Warnings = append(f.Warnings, fmt.Sprintf(
+				"network_policy.egress_allow: destination %s admits the link-local/cloud-metadata range "+
+					"(e.g. 169.254.169.254); confirm this is intentional%s",
+				r.Destination, egressRuleOrigin(r)))
+		}
+		allInternet := true
+		for _, vs := range targets {
+			if !vs.EffectiveInternet() {
+				allInternet = false
+				break
+			}
+		}
+		if allInternet {
+			f.Warnings = append(f.Warnings, fmt.Sprintf(
+				"network_policy.egress_allow: group %q has internet: true, so unrestricted egress is already allowed; "+
+					"the rule for %s is redundant for external destinations and cannot override the internal-set "+
+					"reject rules for internal destinations (use egress_allow on internet: false groups, and a "+
+					"group-to-group allow for managed peers)%s",
+				r.From, r.Destination, egressRuleOrigin(r)))
+		}
+	}
+
 	// 4. Operator internal_cidrs + managed subnets + defaults -> canonical set.
 	internalSet := slices.Clone(defaultInternalCIDRs)
 	internalSet = append(internalSet, f.managedSubnets()...)
@@ -388,7 +487,41 @@ func Union(configs []*config.Config) (*Fleet, error) {
 		}
 	}
 
+	// 5b. Egress grants aimed inside the internal set are usually a modelling
+	// mistake: prefer a group-to-group allow (warn; internet: false permits the
+	// destination explicitly, internet: true would be outranked by the internal
+	// reject rules).
+	for _, r := range f.EgressAllow {
+		if cidrCoveredBySlice(f.InternalCIDRs, r.Destination) {
+			f.Warnings = append(f.Warnings, fmt.Sprintf(
+				"network_policy.egress_allow: destination %s is inside the internal CIDR set; "+
+					"prefer a group-to-group allow when the destination is a managed network%s",
+				r.Destination, egressRuleOrigin(r)))
+		}
+	}
+
 	return f, nil
+}
+
+// cidrExistsWithin reports whether cidr overlaps the given containing CIDR.
+func cidrExistsWithin(super, cidr string) bool {
+	outer, err := ParseCIDR(super)
+	if err != nil {
+		return false
+	}
+	inner, err := ParseCIDR(cidr)
+	if err != nil {
+		return false
+	}
+	return overlaps(outer, inner)
+}
+
+// egressRuleOrigin renders manifest attribution for egress diagnostics.
+func egressRuleOrigin(r EgressRule) string {
+	if r.File == "" {
+		return ""
+	}
+	return fmt.Sprintf(" (declared in %q)", r.File)
 }
 
 // ingressRuleOrigin renders manifest attribution for ingress diagnostics.

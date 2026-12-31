@@ -100,6 +100,34 @@ func unixSocketPath(address string) string {
 	return ""
 }
 
+// clientCertificatePair resolves the client certificate/key paths for one
+// remote (issue #74): a per-remote pair when the entry configures one (both
+// paths required), else the shared ~/.config/lxm/client.{crt,key} pair. The
+// configured key must not be readable by group/other (it grants root-equivalent
+// provider access).
+func clientCertificatePair(remoteName string, entry RemoteEntry) (certPath, keyPath string, err error) {
+	certSet := entry.ClientCertificate != ""
+	keySet := entry.ClientKey != ""
+	if !certSet && !keySet {
+		certPath, keyPath, err := EnsureClientCertificate()
+		if err != nil {
+			return "", "", err
+		}
+		if _, err := ParseClientCertificate(certPath, keyPath); err != nil {
+			return "", "", fmt.Errorf("shared client certificate: %w", err)
+		}
+		return certPath, keyPath, nil
+	}
+	if certSet != keySet {
+		return "", "", fmt.Errorf("remote %q: client_certificate and client_key must be configured together", remoteName)
+	}
+	certPath, keyPath = entry.ClientCertificate, entry.ClientKey
+	if _, err := ParseClientCertificate(certPath, keyPath); err != nil {
+		return "", "", fmt.Errorf("remote %q: %w", remoteName, err)
+	}
+	return certPath, keyPath, nil
+}
+
 // ResolveDriver resolves and connects to the appropriate provider Driver based on options and config.
 func ResolveDriver(opts ResolveOptions) (provider.Driver, error) {
 	remoteName := opts.RemoteName
@@ -255,9 +283,9 @@ func ResolveDriver(opts ResolveOptions) (provider.Driver, error) {
 				serverCertPEM = pemBuf.String()
 			}
 
-			certPath, keyPath, err := EnsureClientCertificate()
+			certPath, keyPath, err := clientCertificatePair(remoteName, entry)
 			if err != nil {
-				return nil, fmt.Errorf("ensuring client certificates: %w", err)
+				return nil, err
 			}
 
 			clientCertPEM, err := os.ReadFile(certPath)

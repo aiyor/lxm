@@ -1,6 +1,6 @@
 # CLI Reference
 
-This page is the authoritative, user-facing reference for the `lxm` command line. It covers all 22 subcommands (plus the generated `help` command), their exact signatures, flags, arguments, and exit codes.
+This page is the authoritative, user-facing reference for the `lxm` command line. It covers all 23 subcommands (plus the generated `help` command), their exact signatures, flags, arguments, and exit codes.
 
 Every signature block below is a verbatim copy of `lxm <command> --help` output from the shipped binary. The docs CI workflow re-checks this page against the binary on every pull request, so it cannot drift.
 
@@ -16,8 +16,9 @@ lxm
 ├── diff        Show Plan scoped to a single instance
 ├── disk        Manage storage disks and custom volumes
 ├── doctor      Run fleet and host diagnostic checks
+├── file        Push and pull files to and from instances
 ├── help        Help about any command
-├── image       Inspect and seed the provider's local image store
+├── image       Inspect, seed, publish and delete provider-local images
 ├── include     Add an include directive to all configs in a directory
 ├── init        Scaffold a new fleet directory with base config and template manifests
 ├── list        List fleet inventory (managed instances and live state)
@@ -99,16 +100,17 @@ Usage:
 | Flag | Description |
 |---|---|
 | `--auto-approve` | Approve the plan without the interactive confirmation gate (alias of `--yes`) |
+| `--expect-plan-sha256 string` | Abort before mutating unless the fresh plan's SHA-256 matches this reviewed digest |
 | `-j, --jobs int` | Number of concurrent instance operations (default 5) |
 | `--name string` | Filter instance name by pattern |
-| `--no-start` | Do not start stopped instances after apply |
+| `--no-start` | Do not start stopped instances after apply; does not suppress a restart-required restart on a running container |
 | `--prune` | Garbage-collect orphaned managed instances (deletes instances with `user.lxm.managed=true` missing from target dir) |
 | `--rename-to string` | Rename instance (single-file target only) |
 | `-y, --yes` | Approve the plan without the interactive confirmation gate (destructive plans only) |
 
 **Arguments:** exactly one — a manifest file or a directory of manifests.
 
-**Exit codes:** `0` success · `1` internal or a cancelled confirmation prompt · `2` `--prune` on a single file, `--rename-to` on a directory · `3` config load/validation error, conflicting fleet targeting, a recipe plan error, or a host-route declaration/foreign-route conflict · `4` LXD/Incus error (including ETag conflicts), raw-OVS transport failure, or host-route transport/verification failure · `5` target not found or selector matches nothing · `6` recipe execution failed · `7` wait timeout · `8` a declared data-plane assertion failed after the mutation succeeded.
+**Exit codes:** `0` success · `1` internal or a cancelled confirmation prompt · `2` `--prune` on a single file, `--rename-to` on a directory, or a malformed `--expect-plan-sha256` · `3` config load/validation error, conflicting fleet targeting, a recipe plan error, or a host-route declaration/foreign-route conflict · `4` LXD/Incus error (including ETag conflicts), a plan-digest mismatch, raw-OVS transport failure, or host-route transport/verification failure · `5` target not found or selector matches nothing · `6` recipe execution failed · `7` wait timeout · `8` a declared data-plane assertion failed after the mutation succeeded.
 
 **Notes:**
 
@@ -139,6 +141,17 @@ Usage:
   host-route steps count as changes (observations do not) even though no route is executed.
   `; <H> host-route step(s)` reports the number of planned route steps (changed and observations),
   matching the `Host routes:` section of `lxm plan`.
+* **Plan-digest binding (issue #71).** Text output ends with `Plan SHA-256: <hex>` (also in a
+  `--dry-run`); `--format json` exposes it as `plan.sha256`. `--expect-plan-sha256 <hex>` computes
+  the digest of the **fresh** plan for this invocation and compares it before the confirmation gate
+  and before any mutation: a mismatch exits `4` with both digests and the advice
+  `the fleet or manifests drifted since review — re-run 'lxm plan' and re-approve before applying`,
+  leaving the fleet untouched. The comparison is case-insensitive; malformed hex is exit `2`. The
+  digest binds the mutations the plan would perform plus the targeting plane
+  (`provider`/`remote`/`project`/`target`) and deliberately excludes volatile content — live ETags,
+  absolute manifest/base paths, warnings, static checks, the `--wait` policy, recipe preview
+  annotations, `plan.offline`, and the digest itself — so a re-plan that still performs the same
+  work compares equal. `apply` never runs offline; use `plan --offline` for a daemon-less preview.
 * If the manifests declare `assertions:`, the live data-plane probes run after the fleet converges and are printed as `Data-plane checks:`. A failed `severity: error` check exits `8` (`ASSERTION_FAILED`) but does **not** roll back the applied changes — re-run `lxm verify` after fixing the topology/config.
 * Before executing a plan that deletes or recreates objects, `apply` asks for confirmation on stderr. The prompt names each destructive kind it found — instance `delete`/`recreate` outcomes, network `delete_vswitch` steps, raw-OVS `delete_bridge` steps, and host-route `delete_route` steps — e.g. `Plan will delete 2 object(s). Apply this plan? [y/N]: ` or `Plan will delete 1 object(s) and delete 2 host route(s). Apply this plan? [y/N]: `. Only `y`/`yes` (case-insensitive) proceeds; anything else — including just Enter or EOF — cancels with exit `1` before any object is touched. The prompt only appears when stdin is an interactive terminal, so pipelines never block. It is also skipped when `--dry-run` or `--format json` is in effect, and pre-approved with `--yes`/`-y`, `--auto-approve`, or `LXM_AUTO_APPROVE=1`.
 
@@ -201,6 +214,7 @@ Usage:
 |---|---|
 | `--format string` | Output format (text\|json) (default "text") |
 | `--name string` | Filter instance name |
+| `--offline` | Compute a daemon-less preview from manifests only (marks the plan offline) |
 | `--prune` | Garbage-collect orphaned managed instances (deletes instances with `user.lxm.managed=true` missing from target dir) |
 
 **Arguments:** exactly one — a manifest file or a directory of manifests.
@@ -208,12 +222,33 @@ Usage:
 **Exit codes:** `0` success · `2` `--prune` on a single file, invalid `--format`, or a declared
 remote/target that cannot be resolved · `3` config error (including conflicting fleet targeting,
 a missing/unreadable recipe file, a recipe-key collision, or a host-route declaration/foreign-route
-conflict) · `4` provider extension gate, or a host-route transport failure · `5` target not found or
-selector matches nothing.
+conflict) · `4` provider extension gate, a failed read of live provider state, or a host-route
+transport failure · `5` target not found or selector matches nothing.
 
 **Notes:**
 
-* `plan` never mutates state. If LXD is unreachable it plans against an empty live state rather than failing, so you can preview what a fresh host would create.
+* `plan` never mutates state. It reads live state by default and **fails closed** (issue #71): when
+  a provider connection was established but its inventory cannot be read, the command exits `4` and
+  prints no plan — a half-read inventory is never planned as "everything is create". When no
+  provider is reachable and no targeting was declared it also exits `4`, telling you to pass
+  `--offline`. `--offline` skips provider resolution entirely and computes the preview from
+  manifests only: JSON gets `plan.offline: true`, the `warnings[]` array and text mode get the
+  deterministic `offline plan: live provider state was not read …` notice, and the exit code stays
+  `0`. A declared `--remote/--provider/--project/--target` that cannot be resolved is still exit
+  `2` (never a silent offline fallback).
+* **Plan digest (issue #71).** Text output prints `Plan SHA-256: <hex>` as its final line; JSON
+  exposes `plan.sha256` (and `plan.offline` for an offline preview). Hand it to
+  `lxm apply --expect-plan-sha256` to bind a reviewed plan to the apply (see
+  [`lxm apply`](#lxm-apply)). The resolved provider plane (`provider`/`remote`/`project`/`target`)
+  is part of the digest, so a digest reviewed against one remote cannot authorize an apply against
+  another.
+* **Power transitions (issue #69).** When a planned `update` needs the instance to restart (a
+  restart-required container `config:` key, a VM hypervisor-config change, or a block-disk
+  re-attach), the step carries `power_transition: "restart"` and text mode prints a `Transitions:`
+  block, e.g. `Transitions: 1 step(s)` / `  restart web-01`. `start`/`stop` transitions (an
+  explicit `state:` change, or a create with `state: stopped`) are reported the same way. A
+  restart-required config change also adds a warning naming the keys. See
+  [Manifest reference — Provider config](manifest.md#provider-config-passthrough-config).
 * **Mount sources are member-relative (issue #53).** lxm checks a mount source on the lxm machine only
   when placement is provably local — a standalone local untargeted daemon, or a targeted invocation
   whose target the local daemon confirms is its own member (via an untargeted identity probe). For a
@@ -325,10 +360,12 @@ Usage:
 | Flag | Description |
 |---|---|
 | `--format string` | Output format (text\|json) (default "text") |
+| `--offline` | Compute a daemon-less preview from manifests only (marks the plan offline) |
 
 **Arguments:** exactly two — a manifest file path and the instance name.
 
-**Exit codes:** `0` success · `2` invalid `--format` · `3` config error.
+**Exit codes:** `0` success · `2` invalid `--format` · `3` config error · `4` a declared
+remote/target that cannot be resolved, or a failed read of live provider state.
 
 **Notes:** `diff` loads one manifest, applies it to the named instance, and prints the field-level
 differences for that instance's first step as
@@ -341,6 +378,10 @@ warning otherwise (issue #53). Volume scope violations are exit `3`; device chan
 already carries, including shadowed-mount warnings (issue #63), raw.qemu and port/socket advisories. Port diffs use `ports[<name>]` and
 `ports[<name>].listen|connect|proto|nat` field names; socket diffs use `sockets[<name>]` and
 `sockets[<name>].listen|connect|bind|uid|gid|mode`.
+`diff` reads live state like `plan` and fails closed on a provider read error (exit `4`); pass
+`--offline` for a daemon-less preview (`plan.offline: true` plus the offline warning). Text mode
+ends with `Plan SHA-256: <hex>`; JSON exposes `plan.sha256`, which
+`lxm apply --expect-plan-sha256` accepts.
 
 Example (text):
 
@@ -808,7 +849,29 @@ Usage:
 
 **Exit codes:** `0` success (warnings do not change the exit code) · `2` invalid `--format` · `4` Provider socket unreachable when `--skip-remote` is not set.
 
-**Notes:** checks provider socket reachability, the `network_acl` and `network_ovn` extensions (plus live, non-destructive throwaway probes for bridge ACL support and, only when a chassis is detected, OVN health), group membership (`lxd`/`incus-admin`), kernel idmapped-mount support, KVM hardware virtualization (`/dev/kvm`), and flags un-migrated manifests.
+**Notes:** checks provider socket reachability, the `network_acl` and `network_ovn` extensions (plus live, non-destructive throwaway probes for bridge ACL support and, only when a chassis is detected, OVN health), group membership (`lxd` for LXD, `incus-admin` for Incus), kernel idmapped-mount support, KVM hardware virtualization (`/dev/kvm`), and flags un-migrated manifests. The socket line names the resolved provider (`[OK] LXD socket reachable` / `[OK] Incus socket reachable`, issue #73), and a remote endpoint reports `[SKIP] Provider group membership (host-local check; this invocation targets a remote endpoint)` instead of a misleading warning.
+
+`--format json` populates the additive `checks[]` array with one object per line —
+`{"status": "OK"|"WARN"|"SKIP"|"INFO", "message": "…"}` — plus `warnings[]`; text output keeps the
+historical `[OK] …` line format byte-for-byte. Warnings and `SKIP`/`INFO` lines never change the
+exit code.
+
+**AppArmor advisory (issue #73).** When the connected provider is **Incus 6.0.x** on a **Linux 7+**
+host with AppArmor enabled, doctor prints
+`[WARN] Incus 6.0.x on Linux 7.0+ AppArmor label stacking` and a warning explaining that intra-container
+`signal(2)`/`ptrace(2)` peer checks can fail with `EACCES` because the container profile does not
+match the kernel's stacked labels (`@{profile_name}//&unconfined`), with the scoped mitigation:
+
+```yaml
+config:
+  raw.apparmor: "signal peer=@{profile_name}//&unconfined,\n    ptrace (read) peer=@{profile_name}//&unconfined,"
+```
+
+When the same provider/kernel combination is reached over a remote endpoint (AppArmor state cannot
+be inspected there), the line is downgraded to `[INFO] … (AppArmor state cannot be verified on a
+remote endpoint)`. The advisory never fires for LXD, kernels before 7.0, AppArmor-disabled hosts,
+or Incus 6.1+, and it never changes the exit code. See
+[Troubleshooting](../troubleshooting.md#incus-60x-on-linux-7-apparmor-eacces-issue-73).
 
 OVN support is reported as `[INFO] provider reports OVN support (compiled in; does not mean OVN is running)` — the extension proves the daemon was built with OVN, not that a chassis exists. The functional OVN probe only runs when there is positive chassis evidence (a live network of type `ovn`, or an active local `ovn-controller` when the provider is local) and an IPv4-bearing uplink bridge; otherwise doctor prints `[SKIP] provider OVN chassis capability (OVN not installed or no chassis detected)` and creates nothing.
 
@@ -836,7 +899,8 @@ Warning: /dev/kvm is present but not accessible — add your user to the kvm gro
 
 ## `lxm remote`
 
-Manage Incus and LXD remote endpoints and trust authentication in `~/.config/lxm/remotes.yaml`.
+Manage Incus and LXD remote endpoints, their trust material, and per-remote client certificates in
+`~/.config/lxm/remotes.yaml`.
 
 ```
 Usage:
@@ -844,29 +908,110 @@ Usage:
 
 Available Commands:
   add         Add a new remote server and enroll client trust certificate
+  cert-status Show client certificate paths and expiry for configured remotes
   list        List configured remote endpoints
   remove      Remove a remote endpoint from config
+  rotate-cert Rotate one remote's per-remote client certificate (server re-enrollment first)
   set-default Set the default remote for CLI operations
   set-project Set the default project for a remote endpoint
 ```
 
 ```
   lxm remote add <name> <address> [flags]
+  lxm remote cert-status [name] [flags]
   lxm remote list [flags]
   lxm remote remove <name> [flags]
+  lxm remote rotate-cert <name> [flags]
   lxm remote set-default <name> [flags]
   lxm remote set-project <remote> <project> [flags]
 ```
 
-`remote add` flags:
+### `lxm remote add`
+
+```
+Usage:
+  lxm remote add <name> <address> [flags]
+```
 
 | Flag | Description |
 |---|---|
 | `-y, --accept-certificate` | Automatically accept the server certificate fingerprint without prompting. |
-| `--insecure` | Disable TLS certificate verification (cannot be combined with certificate or fingerprint pinning). |
+| `--cert-validity string` | Lifetime for a generated per-remote certificate (e.g. `365d`, `8760h`; default `3650d`). Requires `--per-remote-cert`; bounded to 1 day – 3650 days. |
+| `--client-cert string` | Existing client certificate path to use for this remote (requires `--client-key`). |
+| `--client-key string` | Existing client key path to use for this remote (requires `--client-cert`). The key must not be group/other-readable. |
+| `--insecure` | Disable TLS certificate verification (cannot be combined with certificate or fingerprint pinning, `--accept-certificate`, or `--token`). Insecure remotes are recorded in `remotes.yaml` with `insecure: true` and are not otherwise warned about at connect time in this release — audit `lxm remote list`/the file before trusting a host. |
+| `--per-remote-cert` | Generate a dedicated client certificate pair for this remote under `<config>/certs/` (`<remote>.crt`/`<remote>.key`, key mode 0600). |
 | `--project string` | Default project for this remote (default `"default"`). |
 | `--provider string` | Server provider type (`incus`, `lxd`) (default `"incus"`). |
+| `--server-fingerprint string` | Expected server certificate SHA-256 (plain or `:`-separated hex, case-insensitive); a mismatch aborts with exit `4` before anything is saved. Requires an `https://` address and cannot be combined with `--insecure`. |
 | `--token string` | Trust token for remote server authentication. |
+
+**Server trust is fail-closed (issue #74).** For an HTTPS endpoint the server certificate must be
+trusted explicitly, by exactly one of:
+
+1. the interactive `yes/no` prompt (only when stdin is a terminal),
+2. `--server-fingerprint <sha256>` — discover the certificate, compare its SHA-256, abort on
+   mismatch, then save the pinned certificate, or
+3. `--accept-certificate`/`-y` — explicitly trust the discovered certificate.
+
+An invocation **without any of these flags and with a non-interactive stdin fails closed with exit
+`2`** instead of silently trusting whatever certificate answered:
+
+```text
+Error: refusing to trust an unverified server certificate in non-interactive mode; pass --server-fingerprint <sha256> to pin the expected certificate, --accept-certificate to explicitly trust the discovered one, or --insecure (not recommended)
+```
+
+Invalid `--server-fingerprint` values (wrong length, non-hex) are exit `2`; a mismatch against the
+served certificate is exit `4`. `--per-remote-cert`, `--client-cert`/`--client-key`, and
+`--cert-validity` only apply to HTTPS endpoints (exit `2` otherwise), and `--per-remote-cert` cannot
+be combined with `--client-cert`/`--client-key`.
+
+### `lxm remote cert-status`
+
+```
+Usage:
+  lxm remote cert-status [name] [flags]
+```
+
+Reports the client certificate each configured remote uses: path, source (`per-remote` or
+`shared`), subject common name, `NotBefore`/`NotAfter`, days remaining, expired flag, and the pinned
+server fingerprint. With an argument, only that remote (unknown name is exit `5`). **Expiry is
+advisory — the command exits `0` even for an expired certificate** (a warning is emitted and
+`remote_certificates[].expired` is `true`). Text mode prints a table; `--format json` emits one
+envelope with `remote_certificates[]` (see
+[Results & Exit Codes](results-and-exit-codes.md#remote-certificate-fields-issue-74)).
+
+### `lxm remote rotate-cert`
+
+```
+Usage:
+  lxm remote rotate-cert <name> [flags]
+```
+
+| Flag | Description |
+|---|---|
+| `--cert-validity string` | Lifetime for the replacement certificate (e.g. `365d`, `8760h`; default `3650d`). |
+| `--force` | **Required.** Confirm replacing the remote's credential files. |
+
+Rotates **one per-remote** client certificate safely: the current (still trusted) certificate
+enrolls the replacement on the server first — copying its trust record so a restricted credential
+never silently becomes full-admin — and the local pair is swapped only after the server accepted it.
+`--force` is required because the command replaces credential files. The generated pair is
+validated before it is enrolled and before the swap. The previous files are kept next to the new
+pair as `<name>.crt.bak.<unixts>` / `<name>.key.bak.<unixts>` and are reported, so a failed re-trust
+is recoverable. Rotation does **not** revoke the old certificate on the server (see below);
+`lxm remote remove` likewise leaves local certificate/key material in place rather than deleting it.
+
+**Rotating a remote that uses the shared `~/.config/lxm/client.{crt,key}` pair is refused with exit
+`2`** in this release: that pair is used by every remote that has no per-remote pair, so rotating it
+would simultaneously break trust for all of them. Re-add the remote with `--per-remote-cert` to opt
+in. Other failures: a remote whose configured paths do not exist/parse is exit `4` with nothing
+written; a server rejection (or unreachable server) is exit `4` with the local pair unchanged.
+
+After a successful rotation the server still trusts the old certificate: add the new certificate to
+the server's trust store (for example `lxc config trust add <name>.crt` / `incus config trust add
+<name>.crt`), verify `lxm remote cert-status <name>`, then remove the old certificate from the
+server's trust store. lxm never deletes the backup automatically.
 
 ---
 
@@ -915,7 +1060,11 @@ source <(lxm completion bash)
 
 ## `lxm image`
 
-Inspect the managed provider's own image store and seed it from a simplestreams remote. Images listed here are usable offline as `image: local:<fingerprint-or-alias>` ([Image references](manifest.md#image)).
+Inspect the managed provider's own image store, seed it from a simplestreams remote, publish a
+configured instance as a golden image, and delete a superseded image. Every subcommand honours the
+global `--provider/--remote/--project/--target` flags, so image work happens on the same daemon and
+project the next apply targets. Images listed here are usable offline as
+`image: local:<fingerprint-or-alias>` ([Image references](manifest.md#image)).
 
 ```
 Usage:
@@ -923,8 +1072,10 @@ Usage:
   lxm image [command]
 
 Available Commands:
+  delete      Delete an image from the provider's local store
   import      Pull an image from a simplestreams remote into the provider's local store
   list        List images present in the provider's local store
+  publish     Publish a stopped instance as a local image and create/repoint aliases
 ```
 
 ### `lxm image list`
@@ -951,6 +1102,155 @@ Usage:
 | `--remote-url <url>` | Override the simplestreams remote URL (default: the built-in remote named by `<remote>`). |
 
 The image is pulled once by the daemon into the provider's local store; after that the cluster needs no route to the image server. `--dry-run` prints the import that would happen without pulling. Exit codes: `0` success · `3` non-remote/unknown remote · `4` pull failure.
+
+### `lxm image publish`
+
+```
+Usage:
+  lxm image publish <instance> [flags]
+```
+
+| Flag | Description |
+|---|---|
+| `--alias stringArray` | Alias to create or repoint; repeatable (`--alias golden/web`). Names may contain `/` but not `:` or control characters; duplicates are rejected (exit `2`). |
+| `--compression string` | Compression algorithm forwarded to the provider (`none`, `gzip`, `xz`, `zstd`); requires the provider's `image_compression_algorithm` extension (exit `4` otherwise). |
+| `--description string` | Image description, stored as the image property `description`; also used as the alias description when creating or explicitly repointing an alias. |
+| `--force-stop` | Force-stop a running instance before publishing (leaves it stopped); mutually exclusive with `--stop`. |
+| `--format string` | Output format (text\|json) (default `"text"`). |
+| `--property stringArray` | Image property `key=value`; repeatable (standard keys: `os`, `release`, `variant`). Malformed values are exit `2`. |
+| `--replace-alias` | Repoint an existing alias to the published image; requires at least one `--alias`. |
+| `--stop` | Gracefully stop a running instance before publishing; it is left stopped. |
+
+The image is published **by fingerprint first**, and aliases are written only after the publish
+succeeds — so a failed publish never deletes or repoints a working golden-image alias. An existing
+alias without `--replace-alias` is a usage error (exit `2`) detected *before* the publish, and the
+message names the alias's current target. A running instance is refused (exit `2`) unless you pass
+`--stop` or `--force-stop`: the stop is confirmed before publishing, the instance is **left
+stopped**, and the command adds a warning saying so. Publishing an unchanged stopped instance twice
+with the same flags normally returns the **same fingerprint** with `changed: false`; the fingerprint
+is content+metadata-derived, so provider-side metadata (and `--property`/`--description`/
+`--compression`) can produce a new one and `changed` is always computed from the observed result.
+When the daemon refuses a duplicate image, the operation metadata still names the existing
+fingerprint and the publish is an idempotent success. Aliases never participate
+in the fingerprint, but the source instance, its metadata (properties and the `description`
+property) and the compression do — changing `--property`/`--description`/`--compression` can produce
+a new fingerprint, and a repointed alias reports `changed: true`. If the publish succeeds but an
+alias write fails, the command exits `4`, reports the published fingerprint in the error and a
+warning, and never auto-deletes the image.
+
+`--dry-run` stops nothing, publishes nothing, and writes no alias; it reports
+`action: "would-publish"` in JSON. `--format json` puts the **post-alias** view of the published
+image in `images[]` and one `{action: "published", changed, ok, type}` item in `results[]` (see
+[Results & Exit Codes](results-and-exit-codes.md#image-fields-issues-21-66)). Exit codes: `0` success or dry-run ·
+`2` usage (including an existing alias without `--replace-alias` and a running instance without a
+stop choice) · `4` publish/alias/compression failure · `5` instance not found.
+
+### `lxm image delete`
+
+```
+Usage:
+  lxm image delete <fingerprint|prefix|alias> [flags]
+```
+
+| Flag | Description |
+|---|---|
+| `--force` | Delete an image that still has aliases, or that is the base image (`volatile.base_image`) of an existing instance, and report everything that disappears with it. |
+| `--format string` | Output format (text\|json) (default `"text"`). |
+
+The reference may be a full fingerprint, a unique fingerprint prefix, or an exact alias name (the
+alias target is resolved); an optional `local:` prefix is accepted. The provider removes every alias
+pointing at the image together with it, so lxm adds the two safety gates: an image with aliases, and
+an image used as an existing instance's base image, require `--force` (exit `2` with the references
+listed otherwise). Forced cascades and instance usage are reported as warnings; existing instances
+keep running but can no longer be recreated/rebuilt from the image. `--dry-run` resolves and reports
+the deletion (including the alias cascade and instance usage) without deleting and **without
+requiring `--force`**.
+
+`--format json` reports the deleted (or would-be-deleted) image and its cascaded aliases in
+`images[]` and one `{action: "deleted"|"would-delete", changed: true, ok: true}` item in
+`results[]`. Exit codes: `0` success or dry-run · `2` an unforced aliased/in-use delete, or an
+ambiguous fingerprint prefix · `4` provider failure · `5` reference not found.
+
+---
+
+## `lxm file`
+
+Transfer single files between the local host and an instance through the provider file API, without
+shelling out to the `incus`/`lxc` CLI. Both subcommands honour the global targeting flags
+(`--provider`, `--remote`, `--project`, `--target`) and emit the standard `lxm/result/v1` envelope
+with `--format json`.
+
+```
+Usage:
+  lxm file [flags]
+  lxm file [command]
+
+Available Commands:
+  pull        Copy a file from an instance to the local host (or stdout)
+  push        Copy a local file (or stdin) into an instance
+```
+
+The target is always `<instance>:<remote-path>`. It is split on the **first** `:`; the guest path is
+resolved root-relative and normalised with `path.Clean`, so `web:/etc/app.conf` and
+`web:etc/app.conf` address the same file (a path that cleans to `/` is rejected with exit `2`).
+There is no `remote:instance:path` form — select the remote with the global `--remote` flag. The
+instance is pre-checked, so a mistyped name is exit `5` before any file work.
+
+### `lxm file push`
+
+```
+Usage:
+  lxm file push <local-path|-> <instance>:<remote-path> [flags]
+```
+
+| Flag | Description |
+|---|---|
+| `-p, --create-dirs` | Create missing parent directories in the guest (mode `0755`) through the provider directory API. |
+| `--gid int` | Owner gid for a newly created file (default `0`; must be non-negative). |
+| `--mode string` | Permissions for the guest file, octal `0000-0777` (default: the local file's mode; `0644` for stdin). Setuid/setgid/sticky bits cannot be represented through the provider file API and are rejected with exit `2`. |
+| `--uid int` | Owner uid for a newly created file (default `0`; must be non-negative). |
+
+`<local-path>` may be `-` to read the file body from stdin (spooled to a mode-`0600` host temporary
+file, so large streams stay bounded). Push is a direct in-place write — the provider file API has no
+temp+rename primitive, so an interrupted push can leave a truncated guest file. Explicit
+`--mode/--uid/--gid` are applied to a newly created file and, on providers advertising the
+`instances_files_modify_permissions` extension (LXD 5.21+), also to an existing file; elsewhere
+(Incus) they apply only when the file is created and a warning is emitted. A missing guest parent
+directory without `-p` is exit `4` with an actionable hint; `-p` creates the whole missing chain
+idempotently (an existing non-directory ancestor is exit `4`). Text output reports the byte count,
+mode, uid, gid and the full SHA-256 of the transferred bytes.
+
+Exit codes: `0` success · `2` usage (bad/missing target, invalid `--mode`/`--uid`/`--gid`,
+`--create-dirs` conflict, local read error) · `4` provider error (including a missing guest parent
+without `-p`) · `5` instance not found.
+
+### `lxm file pull`
+
+```
+Usage:
+  lxm file pull <instance>:<remote-path> <local-path|-> [flags]
+```
+
+| Flag | Description |
+|---|---|
+| `-p, --create-dirs` | Create missing parent directories of `<local-path>`. |
+
+`<local-path>` may be `-` to stream the raw file bytes to stdout (no text summary and no JSON
+envelope, so `-` with `--format json` is exit `2` before any provider read). A local destination is
+written atomically — a temporary file in the destination directory, synced and renamed into place —
+so a failed or interrupted pull never truncates the existing destination; a **new** local file takes
+the guest file's mode, while an existing local file keeps its mode. Directory and symlink pulls are
+refused with exit `2` (the symlink message names the link target): the provider file API has no
+portable recursive/target representation, and writing a link target as regular file content would
+silently corrupt data.
+
+Exit codes: `0` success · `2` usage or local write error (including directory/symlink pulls and
+`-` with `--format json`) · `4` provider error or missing guest file · `5` instance not found.
+
+JSON output adds `results[].path` (guest path) and `results[].size` (bytes) — see
+[Results & Exit Codes](results-and-exit-codes.md#file-transfer-fields-issue-67). `--dry-run` mutates nothing:
+text mode prints `Dry-run: would push …` / `Dry-run: would pull …`, JSON mode reports
+`action: "would-push"` / `"would-pull"`.
 
 ---
 

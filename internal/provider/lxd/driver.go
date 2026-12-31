@@ -601,6 +601,168 @@ func (d *Driver) CopyRemoteImage(ctx context.Context, remoteURL, alias, imageTyp
 	return common.WaitOpContext(ctx, op)
 }
 
+// WriteInstanceFile writes a file, directory or symlink with explicit options
+// (issue #67). LXD can apply mode/uid/gid to an existing file when the
+// instances_files_modify_permissions extension is present (5.21+).
+func (d *Driver) WriteInstanceFile(ctx context.Context, name string, path string, content io.Reader, opts provider.InstanceFileWriteOptions) error {
+	var readSeeker io.ReadSeeker
+	if rs, ok := content.(io.ReadSeeker); ok {
+		readSeeker = rs
+	} else if content != nil {
+		b, err := io.ReadAll(content)
+		if err != nil {
+			return err
+		}
+		readSeeker = bytes.NewReader(b)
+	}
+
+	fileType := opts.Type
+	if fileType == "" {
+		fileType = "file"
+	}
+	mode := opts.Mode
+	if mode < 0 {
+		if fileType == "directory" {
+			mode = 0o755
+		} else {
+			mode = 0o644
+		}
+	}
+	uid, gid := opts.UID, opts.GID
+	if uid < 0 {
+		uid = 0
+	}
+	if gid < 0 {
+		gid = 0
+	}
+	args := lxd_client.InstanceFileArgs{
+		Content:   readSeeker,
+		UID:       uid,
+		GID:       gid,
+		Mode:      mode,
+		Type:      fileType,
+		WriteMode: "overwrite",
+	}
+	if opts.ModifyExisting {
+		args.UIDModifyExisting = true
+		args.GIDModifyExisting = true
+		args.ModeModifyExisting = true
+	}
+	return d.client.CreateInstanceFile(name, path, args)
+}
+
+// PublishImage turns a stopped instance into a local image (issue #66). The
+// alias is deliberately not part of the request: LXD creates the image before
+// inserting aliases, so a collision would otherwise leave an orphan image and
+// possibly replace the previous golden image.
+func (d *Driver) PublishImage(ctx context.Context, req provider.ImagePublishRequest) (*provider.Image, error) {
+	post := api.ImagesPost{
+		Source: &api.ImagesPostSource{
+			Type: api.SourceType("instance"),
+			Name: req.Instance,
+		},
+		CompressionAlgorithm: req.Compression,
+	}
+	if len(req.Properties) > 0 {
+		post.ImagePut = api.ImagePut{Properties: req.Properties}
+	}
+	op, err := d.client.CreateImage(post, nil)
+	if err != nil {
+		return nil, err
+	}
+	waitErr := common.WaitOpContext(ctx, op)
+	// Metadata (including the produced fingerprint) is only populated once the
+	// operation has settled, so read it after the wait — on success and on the
+	// duplicate-image failure path alike.
+	var metadata map[string]any
+	if op != nil {
+		metadata = op.Get().Metadata
+	}
+	fingerprint, _ := metadata["fingerprint"].(string)
+	if waitErr != nil && fingerprint != "" {
+		// The daemon can refuse to create an image that already exists (for
+		// example a second publish of an unchanged instance). The operation
+		// metadata still names the fingerprint: when that image is readable,
+		// treat the publish as the idempotent success it is (the command layer
+		// reports changed=false because the fingerprint was already present).
+		if img, _, getErr := d.client.GetImage(fingerprint); getErr == nil && img != nil {
+			return &provider.Image{
+				Fingerprint:  img.Fingerprint,
+				Type:         provider.InstanceType(img.Type),
+				Architecture: img.Architecture,
+				Properties:   img.Properties,
+			}, nil
+		}
+		return nil, waitErr
+	}
+	if waitErr != nil {
+		return nil, waitErr
+	}
+	if fingerprint == "" {
+		return nil, fmt.Errorf("publish succeeded but the daemon returned no image fingerprint")
+	}
+	img, _, err := d.client.GetImage(fingerprint)
+	if err != nil {
+		return nil, fmt.Errorf("published image %s could not be read back: %w", fingerprint, err)
+	}
+	return &provider.Image{
+		Fingerprint:  img.Fingerprint,
+		Type:         provider.InstanceType(img.Type),
+		Architecture: img.Architecture,
+		Properties:   img.Properties,
+	}, nil
+}
+
+// SetImageAlias creates or repoints an image alias (issue #66). The update is a
+// single ETag-checked write; an existing alias is preserved unless Replace is
+// set.
+func (d *Driver) SetImageAlias(ctx context.Context, req provider.ImageAliasRequest) (provider.ImageAlias, bool, error) {
+	existing, etag, err := d.client.GetImageAlias(req.Name)
+	if err != nil {
+		if !api.StatusErrorCheck(err, http.StatusNotFound) {
+			return provider.ImageAlias{}, false, err
+		}
+		aliasType := req.Type
+		if aliasType == "" {
+			aliasType = string(provider.InstanceTypeContainer)
+		}
+		if err := d.client.CreateImageAlias(api.ImageAliasesPost{
+			ImageAliasesEntry: api.ImageAliasesEntry{
+				Name:        req.Name,
+				Description: req.Description,
+				Type:        aliasType,
+				Target:      req.Target,
+			},
+		}); err != nil {
+			return provider.ImageAlias{}, false, err
+		}
+		return provider.ImageAlias{Name: req.Name, Description: req.Description, Target: req.Target}, true, nil
+	}
+	if !req.Replace {
+		return provider.ImageAlias{}, false, provider.ErrImageAliasExists
+	}
+	if existing.Target == req.Target && existing.Description == req.Description {
+		return provider.ImageAlias{Name: req.Name, Description: existing.Description, Target: existing.Target}, false, nil
+	}
+	if err := d.client.UpdateImageAlias(req.Name, api.ImageAliasesEntryPut{
+		Description: req.Description,
+		Target:      req.Target,
+	}, etag); err != nil {
+		return provider.ImageAlias{}, false, err
+	}
+	return provider.ImageAlias{Name: req.Name, Description: req.Description, Target: req.Target}, true, nil
+}
+
+// DeleteImage deletes a local image by fingerprint (issue #66). The daemon
+// cascades aliases pointing at it, which the command layer reports.
+func (d *Driver) DeleteImage(ctx context.Context, fingerprint string) error {
+	op, err := d.client.DeleteImage(fingerprint)
+	if err != nil {
+		return err
+	}
+	return common.WaitOpContext(ctx, op)
+}
+
 func (d *Driver) IsClustered(ctx context.Context) (bool, error) {
 	server, _, err := d.client.GetServer()
 	if err != nil {
@@ -701,6 +863,18 @@ func (d *Driver) ResolveUserEnv(ctx context.Context, name string, username strin
 }
 
 func (d *Driver) ExecInstance(ctx context.Context, name string, cmd []string, uid uint32, env map[string]string) (provider.ExecResult, error) {
+	return d.execInstance(ctx, name, cmd, uid, env, nil)
+}
+
+// ExecInstanceWithInput runs a command with streamed stdin (issue #68). Script
+// bodies are delivered here instead of in argv: the command line is then tiny
+// (no MAX_ARG_STRLEN ceiling) and script contents never appear in the guest's
+// /proc/<pid>/cmdline.
+func (d *Driver) ExecInstanceWithInput(ctx context.Context, name string, cmd []string, uid uint32, env map[string]string, stdin io.Reader) (provider.ExecResult, error) {
+	return d.execInstance(ctx, name, cmd, uid, env, stdin)
+}
+
+func (d *Driver) execInstance(ctx context.Context, name string, cmd []string, uid uint32, env map[string]string, stdin io.Reader) (provider.ExecResult, error) {
 	var stdout, stderr bytes.Buffer
 
 	execReq := api.InstanceExecPost{
@@ -711,8 +885,15 @@ func (d *Driver) ExecInstance(ctx context.Context, name string, cmd []string, ui
 		Environment: env,
 	}
 
+	var stdinPipe io.ReadCloser
+	if stdin != nil {
+		stdinPipe = io.NopCloser(stdin)
+	} else {
+		stdinPipe = io.NopCloser(bytes.NewReader(nil))
+	}
+
 	execArgs := &lxd_client.InstanceExecArgs{
-		Stdin:  io.NopCloser(bytes.NewReader(nil)),
+		Stdin:  stdinPipe,
 		Stdout: &stdout,
 		Stderr: &stderr,
 	}
@@ -794,6 +975,46 @@ func (d *Driver) CreateInstanceFile(ctx context.Context, name string, path strin
 
 func (d *Driver) DeleteInstanceFile(ctx context.Context, name string, path string) error {
 	return d.client.DeleteInstanceFile(name, path)
+}
+
+// ReadInstanceFile opens a guest file for reading through the provider file API
+// (issue #67). The caller owns the returned ReadCloser.
+func (d *Driver) ReadInstanceFile(ctx context.Context, name string, path string) (io.ReadCloser, provider.FileInfo, error) {
+	content, resp, err := d.client.GetInstanceFile(name, path)
+	if err != nil {
+		return nil, provider.FileInfo{}, err
+	}
+	info := provider.FileInfo{}
+	if resp != nil {
+		info = provider.FileInfo{
+			//nolint:gosec // G115: the provider file API reports trusted permission bits (bounded to 0777)
+			Mode: os.FileMode(resp.Mode),
+			UID:  resp.UID,
+			GID:  resp.GID,
+			Type: resp.Type,
+		}
+	}
+	return content, info, nil
+}
+
+// GetServerInfo returns the daemon's own version/kernel identity facts
+// (issue #73). Values are read from the server environment and may be empty on
+// daemons that predate the corresponding API fields.
+func (d *Driver) GetServerInfo(ctx context.Context) (*provider.ServerInfo, error) {
+	server, _, err := d.client.GetServer()
+	if err != nil {
+		return nil, err
+	}
+	env := server.Environment
+	return &provider.ServerInfo{
+		Provider:      provider.ProviderTypeLXD,
+		ServerVersion: env.ServerVersion,
+		Kernel:        env.Kernel,
+		KernelVersion: env.KernelVersion,
+		Driver:        env.Driver,
+		ServerName:    env.ServerName,
+		Clustered:     env.ServerClustered,
+	}, nil
 }
 
 func (d *Driver) GetIP(ctx context.Context, name string) (string, error) {

@@ -134,6 +134,28 @@ func Compile(f *Fleet) []*CompiledACL {
 			}
 		}
 
+		// G12 — scoped external egress grants (issue #75): permit this
+		// vswitch's instances to reach specific external IPv4 CIDRs/ports even
+		// though the ACL's default egress action is reject. LXD bridge ACLs are
+		// stateful (the chain starts with `ct state established,related accept`)
+		// and OVN maps allow to allow-related, so the return traffic needs no
+		// separate ingress rule (live-verified on LXD 5.21.11). Rules aimed at
+		// an internet: true vswitch are skipped: the wildcard allow plus the G8
+		// internal rejects would outrank them, and Union already warns.
+		for _, rule := range f.EgressAllow {
+			if rule.From != vs.Group || vs.EffectiveInternet() {
+				continue
+			}
+			acl.Rules = append(acl.Rules, Rule{
+				Direction:       "egress",
+				Action:          "allow",
+				Source:          src,
+				Destination:     rule.Destination,
+				Protocol:        rule.Protocol,
+				DestinationPort: strings.Join(rule.Ports, ","),
+			})
+		}
+
 		// G11 — external-source ingress grants (issue #14): admit selected
 		// source CIDRs (e.g. a tailnet client) to this group's instances.
 		for _, rule := range f.IngressAllow {

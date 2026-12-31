@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -50,6 +49,7 @@ func registerCommands(rootCmd *cobra.Command, opts *cmdOptions, ctx context.Cont
 	rootCmd.AddCommand(newVSwitchCmd(opts, ctx, stdout, stderr, getSvc, logger))
 	rootCmd.AddCommand(newRemoteCmd(opts, ctx, stdout, stderr, logger))
 	rootCmd.AddCommand(newImageCmd(opts, ctx, stdout, stderr, getSvc, logger))
+	rootCmd.AddCommand(newFileCmd(opts, ctx, stdout, stderr, getSvc, logger))
 	rootCmd.AddCommand(newVerifyCmd(opts, ctx, stdout, stderr, getSvc, logger))
 	rootCmd.AddCommand(newOvsCmd(opts, ctx, stdout, stderr, logger))
 }
@@ -270,6 +270,28 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 			lastPlanDetails = finalizePlanSummary(combinedPlan)
 			lastComputedPlan = combinedPlan
 
+			combinedPlan.Targeting = effectivePlanTargeting(opts, selectedConfigs)
+			combinedPlan.Force = opts != nil && opts.force
+			// Plan-digest binding (issue #71): compute the digest of the plan
+			// apply is about to execute, and — when the caller passed
+			// --expect-plan-sha256 — refuse to mutate anything unless it
+			// matches the reviewed plan.
+			if err := finalizePlanDigest(combinedPlan); err != nil {
+				return err
+			}
+			if opts.expectPlanSHA256 != "" {
+				// --no-start has no plan-side equivalent (plan cannot preview a
+				// post-apply power suppression), so binding it would be a silent
+				// bypass: a reviewed "start" digest would execute without the
+				// start. Refuse the combination instead of guessing.
+				if opts.noStart {
+					return &exitError{code: 2, err: fmt.Errorf("--expect-plan-sha256 cannot be combined with --no-start: the reviewed plan cannot express the post-apply power suppression; re-run without --no-start or without the digest")}
+				}
+				if err := checkExpectedPlanDigest(opts.expectPlanSHA256, combinedPlan); err != nil {
+					return err
+				}
+			}
+
 			// Interactive safety gate for destructive plans (issue #25). It
 			// runs after every plan step (including prune-orphan deletes) is
 			// counted and before the executor mutates anything; scripts and
@@ -337,6 +359,7 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 					fmt.Fprintln(stdout, "Checks:")
 					printChecks(stdout, combinedPlan.Checks)
 				}
+				fmt.Fprintf(stdout, "Plan SHA-256: %s\n", combinedPlan.SHA256)
 			}
 
 			// Live data-plane assertions (ROUTING-SPEC §5.2): run once the
@@ -361,6 +384,7 @@ func newApplyCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer
 	cmd.Flags().IntVarP(&opts.jobs, "jobs", "j", 5, "Number of concurrent instance operations")
 	cmd.Flags().BoolVarP(&opts.autoApprove, "yes", "y", false, "Approve the plan without the interactive confirmation gate (destructive plans only); equivalent to --auto-approve")
 	cmd.Flags().BoolVar(&opts.autoApprove, "auto-approve", false, "Approve the plan without the interactive confirmation gate (alias of --yes)")
+	cmd.Flags().StringVar(&opts.expectPlanSHA256, "expect-plan-sha256", "", "Abort before mutating unless the fresh plan's SHA-256 matches this reviewed digest")
 	return cmd
 }
 
@@ -431,36 +455,19 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 				return &exitError{code: 3, err: err}
 			}
 
-			liveSnapshots := make(map[string]*plan.InstanceSnapshot)
-			liveVolumes := make(map[string]map[string]*provider.StorageVolume)
-			hasRebuild := false
-
-			svc, err := resolveFleetService(getSvc, selectedConfigs, opts, remote.ResolveDriver)
+			preview, err := preparePreviewLiveState(ctx, getSvc, selectedConfigs, opts, remote.ResolveDriver, 2)
 			if err != nil {
-				if isFleetConflict(err) {
-					return &exitError{code: 3, err: err}
-				}
-				hasTargeting := (opts != nil && (opts.provider != "" || opts.remote != "" || opts.target != "" || opts.project != ""))
-				if !hasTargeting {
-					for _, c := range selectedConfigs {
-						if c.Remote != "" || c.Provider != "" || c.Target != "" || c.Project != "" {
-							hasTargeting = true
-							break
-						}
-					}
-				}
-				if hasTargeting {
-					return &exitError{code: 2, err: err}
-				}
-			} else if svc != nil {
-				if err := checkDiskExtensions(svc, selectedConfigs); err != nil {
-					return err
-				}
-				if err := checkSocketExtensions(svc, selectedConfigs); err != nil {
-					return err
-				}
-				liveSnapshots, liveVolumes, _ = fetchLiveSnapshots(ctx, svc, selectedConfigs)
-				hasRebuild = svc.HasExtension("instances_rebuild")
+				return err
+			}
+			svc := preview.svc
+			liveSnapshots := preview.liveSnapshots
+			liveVolumes := preview.liveVolumes
+			hasRebuild := preview.hasRebuild
+			if liveSnapshots == nil {
+				liveSnapshots = make(map[string]*plan.InstanceSnapshot)
+			}
+			if liveVolumes == nil {
+				liveVolumes = make(map[string]map[string]*provider.StorageVolume)
 			}
 
 			// Mount sources are member-relative (issue #53): validate locally
@@ -489,10 +496,11 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 			if err != nil {
 				return &exitError{code: 3, err: err}
 			}
-			// Plan is a preview: a probe failure degrades to an empty
-			// inventory (every remote reference plans a fetch) rather than
-			// aborting the offline-capable plan command.
-			imageAliases, _ := fetchImageAliases(ctx, svc)
+			// A reached provider whose alias inventory cannot be read is a hard
+			// error (issue #71); only an explicitly/latently offline preview
+			// plans remote references as uncached.
+			imageAliases, aliasWarnings := fetchPreviewImageAliases(ctx, svc)
+			combinedPlan.Warnings = append(combinedPlan.Warnings, aliasWarnings...)
 
 			for _, conf := range selectedConfigs {
 				p, err := reconciler.Compute(conf, liveSnapshots, liveVolumes, imageAliases, imageRemotes, hasRebuild)
@@ -580,9 +588,25 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 			lastPlanDetails = finalizePlanSummary(combinedPlan)
 			lastComputedPlan = combinedPlan
 
+			combinedPlan.Targeting = effectivePlanTargeting(opts, selectedConfigs)
+			combinedPlan.Force = opts != nil && opts.force
+			// Offline marking (issue #71): a daemon-less preview must be
+			// unmistakable in both text and JSON.
+			combinedPlan.Offline = preview.offline
+			if combinedPlan.Offline {
+				combinedPlan.Warnings = append(combinedPlan.Warnings, offlinePreviewWarning())
+			}
+			if err := finalizePlanDigest(combinedPlan); err != nil {
+				return err
+			}
+
 			if opts.format == "text" {
+				if combinedPlan.Offline {
+					fmt.Fprintln(stdout, "Offline plan: live provider state was not read; existing instances are treated as absent")
+				}
 				fmt.Fprintln(stdout, formatPlanSummaryLine(combinedPlan.Summary, len(selectedConfigs)))
 				printRecipeSection(stdout, combinedPlan.Steps)
+				printTransitionsSection(stdout, combinedPlan.Steps)
 				if len(combinedPlan.NetworkSteps) > 0 {
 					fmt.Fprintf(stdout, "Network: %d step(s)\n", len(combinedPlan.NetworkSteps))
 					for _, step := range combinedPlan.NetworkSteps {
@@ -606,6 +630,7 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 					fmt.Fprintf(stdout, "Checks: %d static\n", len(combinedPlan.Checks))
 					printChecks(stdout, combinedPlan.Checks)
 				}
+				fmt.Fprintf(stdout, "Plan SHA-256: %s\n", combinedPlan.SHA256)
 			}
 
 			return nil
@@ -615,6 +640,7 @@ func newPlanCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 	cmd.Flags().StringVar(&opts.nameFilter, "name", "", "Filter instance name")
 	cmd.Flags().BoolVar(&opts.prune, "prune", false, "Garbage-collect orphaned managed instances (deletes instances with user.lxm.managed=true missing from target dir)")
 	cmd.Flags().StringVar(&opts.format, "format", "text", "Output format (text|json)")
+	cmd.Flags().BoolVar(&opts.offline, "offline", false, "Compute a daemon-less preview from manifests only (marks the plan offline)")
 	return cmd
 }
 
@@ -636,28 +662,19 @@ func newDiffCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 			}
 			conf.Name = instanceName
 
-			liveSnapshots := make(map[string]*plan.InstanceSnapshot)
-			liveVolumes := make(map[string]map[string]*provider.StorageVolume)
-			hasRebuild := false
-
-			svc, err := resolveFleetService(getSvc, []*config.Config{conf}, opts, remote.ResolveDriver)
+			preview, err := preparePreviewLiveState(ctx, getSvc, []*config.Config{conf}, opts, remote.ResolveDriver, 4)
 			if err != nil {
-				if isFleetConflict(err) {
-					return &exitError{code: 3, err: err}
-				}
-				hasTargeting := conf.Remote != "" || conf.Provider != "" || conf.Target != "" || conf.Project != "" || (opts != nil && (opts.provider != "" || opts.remote != "" || opts.target != "" || opts.project != ""))
-				if hasTargeting {
-					return &exitError{code: 4, err: err}
-				}
-			} else if svc != nil {
-				if err := checkDiskExtensions(svc, []*config.Config{conf}); err != nil {
-					return err
-				}
-				if err := checkSocketExtensions(svc, []*config.Config{conf}); err != nil {
-					return err
-				}
-				liveSnapshots, liveVolumes, _ = fetchLiveSnapshots(ctx, svc, []*config.Config{conf})
-				hasRebuild = svc.HasExtension("instances_rebuild")
+				return err
+			}
+			svc := preview.svc
+			liveSnapshots := preview.liveSnapshots
+			liveVolumes := preview.liveVolumes
+			hasRebuild := preview.hasRebuild
+			if liveSnapshots == nil {
+				liveSnapshots = make(map[string]*plan.InstanceSnapshot)
+			}
+			if liveVolumes == nil {
+				liveVolumes = make(map[string]map[string]*provider.StorageVolume)
 			}
 
 			// Mount sources are member-relative (issue #53): validate locally
@@ -678,15 +695,29 @@ func newDiffCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 			if err != nil {
 				return &exitError{code: 3, err: err}
 			}
-			imageAliases, _ := fetchImageAliases(ctx, svc)
+			imageAliases, aliasWarnings := fetchPreviewImageAliases(ctx, svc)
 			p, err := reconciler.Compute(conf, liveSnapshots, liveVolumes, imageAliases, imageRemotes, hasRebuild)
 			if err != nil {
 				return planComputeError(err)
 			}
 			p.Warnings = append(p.Warnings, mountWarnings...)
+			p.Warnings = append(p.Warnings, aliasWarnings...)
 			lastComputedPlan = p
 
+			p.Targeting = effectivePlanTargeting(opts, []*config.Config{conf})
+			p.Force = opts != nil && opts.force
+			p.Offline = preview.offline
+			if p.Offline {
+				p.Warnings = append(p.Warnings, offlinePreviewWarning())
+			}
+			if err := finalizePlanDigest(p); err != nil {
+				return err
+			}
+
 			if opts.format == "text" {
+				if p.Offline {
+					fmt.Fprintln(stdout, "Offline plan: live provider state was not read; existing instances are treated as absent")
+				}
 				if len(p.Steps) > 0 {
 					step := p.Steps[0]
 					fmt.Fprintf(stdout, "Diff for instance %s (action: %s, changed: %v):\n", instanceName, step.Action, step.Changed)
@@ -698,7 +729,9 @@ func newDiffCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 					// the instance action is noop (issue #48 R1).
 					printRecipeSection(stdout, p.Steps)
 				}
+				printTransitionsSection(stdout, p.Steps)
 				printWarnings(stderr, p.Warnings, opts.quietWarnings)
+				fmt.Fprintf(stdout, "Plan SHA-256: %s\n", p.SHA256)
 			}
 
 			return nil
@@ -706,6 +739,7 @@ func newDiffCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer,
 	}
 
 	cmd.Flags().StringVar(&opts.format, "format", "text", "Output format (text|json)")
+	cmd.Flags().BoolVar(&opts.offline, "offline", false, "Compute a daemon-less preview from manifests only (marks the plan offline)")
 	return cmd
 }
 
@@ -940,6 +974,27 @@ func parseEnvVars(envSlice []string) (map[string]string, error) {
 	return m, nil
 }
 
+// commandResultItem maps an exec-style command result into the additive
+// lxm/result/v1 results[] entry (issue #68). Stdout/Stderr are surfaced even
+// on failure so machine callers can diagnose the failure without falling back
+// to text mode; CommandExitCode is omitted for a successful (0) exit so the
+// JSON of downstream callers that never ran a script stays unchanged.
+func commandResultItem(instance, action string, res provider.ExecResult, execErr error) output.ResultItem {
+	ok := execErr == nil && res.ExitCode == 0
+	item := output.ResultItem{
+		Container:       instance,
+		Action:          action,
+		OK:              ok,
+		Stdout:          res.Stdout,
+		Stderr:          res.Stderr,
+		CommandExitCode: res.ExitCode,
+	}
+	if !ok && item.Stderr == "" && execErr != nil {
+		item.Stderr = execErr.Error()
+	}
+	return item
+}
+
 func newRunCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, getSvc serviceGetter, logger *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "run <target> <script>",
@@ -974,6 +1029,7 @@ func newRunCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, 
 			inst, _, err := svc.GetInstance(cmd.Context(), target)
 			if err == nil && inst != nil {
 				res, _, execErr := recipe.ExecuteRecipeScriptContext(cmd.Context(), svc, target, scriptPath, "", runAs, envMap, 0)
+				lastCommandResults = append(lastCommandResults, commandResultItem(target, "run", res, execErr))
 				if execErr != nil || res.ExitCode != 0 {
 					errMsg := res.Stderr
 					if errMsg == "" && execErr != nil {
@@ -1023,6 +1079,7 @@ func newRunCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, 
 			for _, conf := range selectedConfigs {
 				// H5 Fix: Pass conf.ConfigBaseDir directly (not filepath.Dir)
 				res, _, execErr := recipe.ExecuteRecipeScriptContext(cmd.Context(), svc, conf.Name, scriptPath, conf.ConfigBaseDir, runAs, envMap, 0)
+				lastCommandResults = append(lastCommandResults, commandResultItem(conf.Name, "run", res, execErr))
 				if execErr != nil || res.ExitCode != 0 {
 					errs = append(errs, fmt.Sprintf("%s: exit %d", conf.Name, res.ExitCode))
 				}
@@ -1036,7 +1093,7 @@ func newRunCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, 
 		},
 	}
 	cmd.Flags().StringVar(&opts.runAs, "run-as", "root", "User to run script as")
-	cmd.Flags().StringSliceVar(&opts.envVars, "env", nil, "Environment variables")
+	cmd.Flags().StringArrayVar(&opts.envVars, "env", nil, "Environment variables (KEY=VAL; repeatable, values may contain commas)")
 	cmd.Flags().StringVar(&opts.format, "format", "text", "Output format (text|json)")
 	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Preview execution without modifying instances")
 	return cmd
@@ -1081,6 +1138,7 @@ func newScriptCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 			}
 
 			res, _, err := recipe.ExecuteRecipeScriptContext(cmd.Context(), svc, name, scriptPath, "", runAs, envMap, 0)
+			lastCommandResults = append(lastCommandResults, commandResultItem(name, "script", res, err))
 			if err != nil || res.ExitCode != 0 {
 				errMsg := res.Stderr
 				if errMsg == "" && err != nil {
@@ -1096,7 +1154,7 @@ func newScriptCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 		},
 	}
 	cmd.Flags().StringVar(&opts.runAs, "run-as", "root", "User to run script as")
-	cmd.Flags().StringSliceVar(&opts.envVars, "env", nil, "Environment variables")
+	cmd.Flags().StringArrayVar(&opts.envVars, "env", nil, "Environment variables (KEY=VAL; repeatable, values may contain commas)")
 	cmd.Flags().StringVar(&opts.format, "format", "text", "Output format (text|json)")
 	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Preview execution without modifying the instance")
 	return cmd
@@ -1969,6 +2027,16 @@ func newCompileCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writ
 
 				totalWarnings = append(totalWarnings, warnings...)
 
+				// Enforce the same semantic validation plan/apply use (for
+				// example the container-disk guards): compile must not emit a
+				// manifest that the reconciler would reject. The migrated bytes
+				// are validated from a hidden temporary file in the manifest's
+				// own directory so relative includes/bases still resolve.
+				validateErr := validateCompiledManifest(file, migratedBytes)
+				if validateErr != nil {
+					return &exitError{code: 3, err: fmt.Errorf("compiled manifest %q fails validation: %w", file, validateErr)}
+				}
+
 				savedPath, err := config.SaveMigratedFile(file, migratedBytes, opts.inPlace)
 				if err != nil {
 					return &exitError{code: 3, err: fmt.Errorf("saving compiled manifest %q: %w", file, err)}
@@ -2005,13 +2073,24 @@ func newDoctorCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 			var checks []string
 			var warnings []string
 
+			// Provider-awareness facts for the issue #73 diagnostics. They are
+			// populated only when a provider connection exists.
+			doctorProv := provider.ProviderType("")
+			doctorLocal := true
+			var doctorServerFacts *provider.ServerInfo
 			if !opts.skipRemote {
 				svc, err := getSvc()
 				if err != nil {
 					return err
 				}
-				_ = svc
-				checks = append(checks, "[OK] LXD socket reachable")
+				doctorProv = svc.ProviderType()
+				doctorLocal = svc.IsLocalEndpoint()
+				checks = append(checks, fmt.Sprintf("[OK] %s socket reachable", doctorProviderName(doctorProv)))
+				if info, infoErr := svc.GetServerInfo(ctx); infoErr == nil {
+					doctorServerFacts = info
+				} else {
+					checks = append(checks, "[INFO] Provider server environment unavailable for AppArmor diagnostics")
+				}
 
 				// Bridge network-ACL capability probe (§7.5): the network_acl
 				// extension's 4.10 floor reflects its OVN origin; bridge ACL
@@ -2121,34 +2200,39 @@ func newDoctorCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 				if ovsCfg, ovsLoadErr := ovsConfigFromDir(targetDir, logger); ovsLoadErr == nil && ovsCfg != nil && len(ovsCfg.Bridges) > 0 {
 					runOvsDoctor(ctx, svc, ovsCfg, &checks, &warnings)
 				}
-			} else {
-				checks = append(checks, "[SKIP] Remote LXD socket check skipped")
-			}
-
-			// Check lxd group membership
-			currentUser, uErr := user.Current()
-			if uErr == nil {
-				lxdGroup, gErr := user.LookupGroup("lxd")
-				if gErr == nil {
-					gids, _ := currentUser.GroupIds()
-					inGroup := false
-					for _, gid := range gids {
-						if gid == lxdGroup.Gid {
-							inGroup = true
-							break
-						}
-					}
-					if inGroup || currentUser.Uid == "0" {
-						checks = append(checks, "[OK] lxd group membership")
-					} else {
-						warnings = append(warnings, fmt.Sprintf("User %s is not in 'lxd' group (gid %s)", currentUser.Username, lxdGroup.Gid))
-						checks = append(checks, "[WARN] lxd group membership")
-					}
+				// Incus 6.0.x + Linux 7.0+ AppArmor label-stacking advisory
+				// (issue #73). No false positives for LXD, older kernels,
+				// fixed Incus versions or disabled AppArmor.
+				facts := doctorFacts{
+					ProviderType: doctorProv,
+					Local:        doctorLocal,
+				}
+				if doctorServerFacts != nil {
+					facts.ServerVersion = doctorServerFacts.ServerVersion
+					facts.KernelVersion = doctorServerFacts.KernelVersion
+				}
+				if doctorLocal {
+					facts.AppArmorEnabled, facts.AppArmorKnown = doctorAppArmorEnabled()
 				} else {
-					checks = append(checks, "[SKIP] Group 'lxd' not found on host system")
+					facts.AppArmorKnown = false
+				}
+				if advCheck, advWarning := appArmorStackingAdvisory(facts); advCheck != "" {
+					checks = append(checks, advCheck)
+					if advWarning != "" {
+						warnings = append(warnings, advWarning)
+					}
 				}
 			} else {
-				checks = append(checks, "[SKIP] Unable to inspect current user group membership")
+				checks = append(checks, "[SKIP] Remote provider socket check skipped")
+			}
+
+			// Provider-aware host group membership (issue #73): lxd on LXD,
+			// incus-admin on Incus. Host-local by nature, so a remote invocation
+			// reports SKIP with the reason instead of a wrong warning.
+			groupCheck, groupWarning := checkProviderGroup(doctorProv, doctorLocal)
+			checks = append(checks, groupCheck)
+			if groupWarning != "" {
+				warnings = append(warnings, groupWarning)
 			}
 
 			// Check kernel idmapped mounts
@@ -2204,6 +2288,12 @@ func newDoctorCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Write
 					checks = append(checks, "[OK] All discovered configs migrated to lxm/config/v2")
 				}
 			}
+
+			// Machine interface (issue #73): checks[] + warnings[] are emitted
+			// by main.go for --format json; text keeps the historical line
+			// format byte-for-byte.
+			lastDoctorChecks = parseDoctorChecks(checks)
+			lastCommandWarnings = append(lastCommandWarnings, warnings...)
 
 			if opts.format == "text" {
 				fmt.Fprintln(stdout, "Running lxm doctor diagnostic checks...")
@@ -2355,11 +2445,13 @@ func fetchLiveSnapshots(ctx context.Context, svc provider.Driver, configs []*con
 			}
 			seenPool[d.Pool] = true
 			poolVols := make(map[string]*provider.StorageVolume)
-			if vols, err := svc.GetStoragePoolVolumes(ctx, d.Pool); err == nil {
-				for i := range vols {
-					if vols[i].Type == "custom" {
-						poolVols[vols[i].Name] = &vols[i]
-					}
+			vols, err := svc.GetStoragePoolVolumes(ctx, d.Pool)
+			if err != nil {
+				return nil, nil, fmt.Errorf("reading storage volumes in pool %q: %w", d.Pool, err)
+			}
+			for i := range vols {
+				if vols[i].Type == "custom" {
+					poolVols[vols[i].Name] = &vols[i]
 				}
 			}
 			volumes[d.Pool] = poolVols
@@ -2376,9 +2468,10 @@ func fetchLiveSnapshots(ctx context.Context, svc provider.Driver, configs []*con
 		etag := full.ETag
 		if etag == "" {
 			_, liveETag, err := svc.GetInstance(ctx, instName)
-			if err == nil {
-				etag = liveETag
+			if err != nil {
+				return nil, nil, fmt.Errorf("reading instance %q: %w", instName, err)
 			}
+			etag = liveETag
 		}
 		result[instName] = &plan.InstanceSnapshot{
 			Name:            full.Name,

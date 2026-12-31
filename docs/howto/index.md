@@ -19,6 +19,8 @@ Task-oriented guides for getting a specific job done. Each guide is modular and 
 | Run on a disconnected cluster | [Running on an airgapped cluster](airgapped-images.md) |
 | Upgrade legacy configs | [Migrating from lxm v1](migrate-v1.md) |
 | Diagnose host and fleet health | [Diagnosing with doctor](diagnose-with-doctor.md) |
+| Secure remote endpoints and client certificates | [Securing Remote Trust](remote-trust.md) |
+| Attach storage volumes to containers and VMs | [Attaching Storage Volumes](storage-volumes.md) |
 | Get a shell or SSH into a container | [Interactive Shell & SSH](interact-shell-ssh.md) |
 | Run scripts ad hoc | [Running Scripts](run-scripts.md) |
 | Verify routing and data-plane health | [Verifying the Data Plane](verify-data-plane.md) |

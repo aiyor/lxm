@@ -22,14 +22,42 @@ type Envelope struct {
 	Images         []ImageInfo     `json:"images,omitempty"`
 	OVSResults     []OVSResult     `json:"ovs_results,omitempty"`
 	RouteResults   []RouteResult   `json:"route_results,omitempty"`
-	Warnings       []string        `json:"warnings"`
-	Errors         []ErrorInfo     `json:"errors"`
-	ExitCode       int             `json:"exit_code"`
+	// Remotes is the configured remote-endpoint map for `lxm remote list`
+	// (issue #70). Additive: omitted for every other command. It replaces the
+	// former raw `encoding/json` document that was written before the
+	// envelope, which produced two concatenated JSON documents.
+	Remotes map[string]RemoteInfo `json:"remotes,omitempty"`
+	// DefaultRemote is the configured default remote name, additive alongside
+	// Remotes (issue #70).
+	DefaultRemote string `json:"default_remote,omitempty"`
+	// RemoteCertificates reports client-certificate facts per remote for
+	// `lxm remote cert-status` (issue #74). Additive.
+	RemoteCertificates []RemoteCertInfo `json:"remote_certificates,omitempty"`
+	// Checks is the additive diagnostic-check list for `lxm doctor --format
+	// json` (issue #73): text output keeps the existing line format, machine
+	// callers get status + message.
+	Checks   []DoctorCheck `json:"checks,omitempty"`
+	Warnings []string      `json:"warnings"`
+	Errors   []ErrorInfo   `json:"errors"`
+	ExitCode int           `json:"exit_code"`
 }
 
 // PlanSummary represents the plan summary structure within the envelope.
 type PlanSummary struct {
 	Summary map[string]int `json:"summary"`
+	// SHA256 is the deterministic plan digest (issue #71), emitted by
+	// plan/diff/apply so a reviewed plan can be bound to `apply
+	// --expect-plan-sha256`. Additive.
+	SHA256 string `json:"sha256,omitempty"`
+	// Offline marks a plan computed without reading live provider state
+	// (issue #71). Additive; omitted for live plans.
+	Offline bool `json:"offline,omitempty"`
+	// Targeting is the provider plane the digest was computed against
+	// (issue #71); included in `sha256`. Additive.
+	Targeting any `json:"targeting,omitempty"`
+	// Force records that the plan was computed with --force (issue #71);
+	// included in `sha256`. Additive.
+	Force bool `json:"force,omitempty"`
 	// SummaryDetails is the additive per-plane breakdown of Summary
 	// (instance/network/raw-OVS counters, issue #47 D2). Omitted for fleets
 	// with no network or raw-OVS steps so their envelopes stay byte-identical.
@@ -62,6 +90,20 @@ type ResultItem struct {
 	// results (issue #48 R2). Additive: omitted when no recipe work happened.
 	RecipesRun     []string `json:"recipes_run,omitempty"`
 	RecipesSkipped int      `json:"recipes_skipped,omitempty"`
+	// Stdout / Stderr / CommandExitCode expose command output for exec-style
+	// results (`lxm script`, `lxm run`; issue #68). Additive: omitted when
+	// empty, so every pre-existing command's JSON stays byte-identical.
+	Stdout          string `json:"stdout,omitempty"`
+	Stderr          string `json:"stderr,omitempty"`
+	CommandExitCode int    `json:"command_exit_code,omitempty"`
+	// Path / Size describe the guest file of a `lxm file push|pull` result
+	// (issue #67). Additive.
+	Path string `json:"path,omitempty"`
+	Size int64  `json:"size,omitempty"`
+	// PowerTransition mirrors the plan step's power transition for apply
+	// results, so a restart scheduled for a restart-required config change is
+	// visible to machine callers (issue #69). Additive.
+	PowerTransition string `json:"power_transition,omitempty"`
 }
 
 // OVSResult is one executed raw-Open vSwitch reconciliation step (OVS-SPEC §9).
@@ -95,6 +137,39 @@ type ImageInfo struct {
 	Aliases      []string `json:"aliases,omitempty"`
 	OS           string   `json:"os,omitempty"`
 	Release      string   `json:"release,omitempty"`
+}
+
+// RemoteInfo describes one configured remote endpoint (`lxm remote list`,
+// issue #70). Certificate material is intentionally limited to the public
+// server fingerprint; client key paths are not part of the list surface.
+type RemoteInfo struct {
+	Address     string `json:"address"`
+	Provider    string `json:"provider,omitempty"`
+	Project     string `json:"project,omitempty"`
+	Protocol    string `json:"protocol,omitempty"`
+	Default     bool   `json:"default,omitempty"`
+	Fingerprint string `json:"server_fingerprint,omitempty"`
+}
+
+// DoctorCheck is one diagnostic line reported by `lxm doctor` (issue #73).
+type DoctorCheck struct {
+	Status  string `json:"status"` // OK | WARN | SKIP | INFO
+	Message string `json:"message"`
+}
+
+// RemoteCertInfo describes one remote's client-certificate state
+// (`lxm remote cert-status`, issue #74).
+type RemoteCertInfo struct {
+	Remote            string `json:"remote"`
+	Certificate       string `json:"certificate"`
+	Key               string `json:"key,omitempty"`
+	Source            string `json:"source"` // per-remote | shared
+	CommonName        string `json:"common_name,omitempty"`
+	NotBefore         string `json:"not_before,omitempty"`
+	NotAfter          string `json:"not_after,omitempty"`
+	DaysRemaining     int    `json:"days_remaining"`
+	Expired           bool   `json:"expired"`
+	ServerFingerprint string `json:"server_fingerprint,omitempty"`
 }
 
 // NetworkResult represents an individual network-step operation result.

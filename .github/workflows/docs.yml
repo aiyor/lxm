@@ -67,10 +67,25 @@ jobs:
           # Every non-interactive command prints a "Usage:" line; the reference
           # page must contain it byte-for-byte. `ssh` disables flag parsing so
           # its --help never prints a usage line; it is checked manually below.
-          for cmd in apply plan diff list status init run script snapshot rollback shell include compile doctor completion; do
+          for cmd in apply plan diff list status init run script snapshot rollback shell include compile doctor completion file; do
             usage="$(./lxm "$cmd" --help 2>&1 | sed -n '/^Usage:/{n;p;}' || true)"
             if [ -z "$usage" ]; then
               echo "::error::no Usage line from 'lxm $cmd --help'" >&2
+              fail=1
+              continue
+            fi
+            if ! grep -qF -- "$usage" "$doc"; then
+              echo "::error::$doc is missing the usage line: $usage" >&2
+              fail=1
+            fi
+          done
+          # Nested subcommands have their own Usage lines (issue #66/#67/#74).
+          nested_cmds=("file push" "file pull" "image publish" "image delete" "remote add" "remote cert-status" "remote rotate-cert")
+          for cmdline in "${nested_cmds[@]}"; do
+            read -r -a parts <<< "$cmdline"
+            usage="$(./lxm "${parts[@]}" --help 2>&1 | sed -n '/^Usage:/{n;p;}' || true)"
+            if [ -z "$usage" ]; then
+              echo "::error::no Usage line from 'lxm $cmdline --help'" >&2
               fail=1
               continue
             fi
@@ -117,17 +132,16 @@ jobs:
 
       - name: Verify example manifests plan cleanly
         run: |
-          # dev-station.yaml declares a mount. When a local daemon is available
-          # this gate exercises local placement validation (issue #53); without
-          # one the plan is offline and the mount is reported as unverified.
-          # Either way the gate only requires exit 0 after creating the dir.
+          # These gates run on a daemon-less runner, so the preview must be
+          # explicit (--offline, issue #71). dev-station.yaml declares a mount;
+          # an offline plan reports the placement as unverified.
           mkdir -p /tmp/projects
           # `_`-prefixed base files are skipped by directory discovery; compile
           # the new volume-registry example explicitly so its schema is gated.
           ./lxm compile docs/examples/_volumes-base.yaml
-          ./lxm plan docs/examples/dev-station.yaml
+          ./lxm plan --offline docs/examples/dev-station.yaml
           # Feature example: must stay plan-clean offline (no daemon required).
-          ./lxm plan docs/examples/sockets-demo.yaml
+          ./lxm plan --offline docs/examples/sockets-demo.yaml
 
       - name: Smoke-check doctor against examples
         run: ./lxm doctor --skip-remote docs/examples/

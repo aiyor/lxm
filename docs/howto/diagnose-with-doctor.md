@@ -26,10 +26,10 @@ $ echo $?
 0
 ```
 
-* **LXD/Incus socket reachable** — lxm can talk to the provider daemon.
+* **LXD/Incus socket reachable** — lxm can talk to the provider daemon. The line names the provider lxm resolved (`[OK] LXD socket reachable` or `[OK] Incus socket reachable`, issue #73).
 * **provider network_acl extension** — the daemon supports network ACLs. `lxm` also runs a live, non-destructive probe creating and deleting a temporary throwaway ACL to verify bridge ACL support.
 * **provider reports OVN support** — the daemon binary was built with OVN. This is informational (`[INFO]`, not `[OK]`): it does not mean a chassis is configured or running. Doctor only runs a functional OVN probe when it has positive chassis evidence — an existing network of type `ovn`, or an active `ovn-controller` on this host when the provider is local. Without that evidence it prints `[SKIP] provider OVN chassis capability (OVN not installed or no chassis detected)` and leaves OVS/OVN alone. With evidence, and when an active IPv4-bearing uplink bridge (e.g. `lxdbr0`/`incusbr0`) exists, it creates and deletes a throwaway OVN switch to verify OVS/OVN database connectivity and chassis health without leaving dangling resources; that check passes as `[OK] provider OVN network capability (probe create/delete)`.
-* **lxd / incus-admin group membership** — your user is in the required group (or is root), so the daemon accepts your requests.
+* **lxd / incus-admin group membership** — your user is in the group that grants daemon access for the *resolved* provider: `lxd` for LXD, `incus-admin` for Incus (or is root). On an invocation that targets a remote endpoint the check is host-local, so it reports `[SKIP] Provider group membership (host-local check; this invocation targets a remote endpoint)` instead of a misleading warning.
 * **Kernel idmapped mounts support** — `/proc/self/uid_map` exists, which idmapped host mounts need.
 * **KVM hardware virtualization** — `/dev/kvm` is accessible for hardware-accelerated VMs (`type: vm`). Doctor separates the two failure modes instead of lumping them together: `/dev/kvm` missing (`[WARN] KVM hardware virtualization (/dev/kvm missing)`) points at the kvm kernel module and VT-x/AMD-V, while a device that exists but cannot be opened (`[WARN] KVM hardware virtualization (permission denied)`) points at kvm group membership.
 
@@ -50,14 +50,18 @@ Point doctor at a fleet directory to check that every manifest is on the v2 sche
 ```text
 $ lxm doctor --skip-remote docs/examples/
 Running lxm doctor diagnostic checks...
-[SKIP] Remote LXD socket check skipped
-[OK] lxd group membership
+[SKIP] Remote provider socket check skipped
+[SKIP] Provider group membership (provider type unknown)
 [OK] Kernel idmapped mounts support
-[OK] KVM hardware virtualization (/dev/kvm accessible)
+[WARN] KVM hardware virtualization (permission denied)
 [OK] All discovered configs migrated to lxm/config/v2
+Warning: /dev/kvm is present but not accessible — add your user to the kvm group: sudo usermod -aG kvm $USER (then log in again)
 ```
 
-Use `--skip-remote` when you only want the local checks (for example, on a CI runner with no LXD socket). It replaces the socket check with `[SKIP] Remote LXD socket check skipped`.
+Use `--skip-remote` when you only want the local checks (for example, on a CI runner with no LXD
+socket). It replaces the socket check with `[SKIP] Remote provider socket check skipped`; because no
+provider was resolved, the group check reports `[SKIP] Provider group membership (provider type
+unknown)`.
 
 ## 3. Read the warnings
 
@@ -71,8 +75,27 @@ The warning shapes you will see, and what they actually mean:
 * **`[WARN] KVM hardware virtualization (/dev/kvm missing)`** — `/dev/kvm` does not exist. Load the kvm module for your CPU (`kvm_intel` or `kvm_amd`) and make sure VT-x/AMD-V is enabled in BIOS.
 * **`[WARN] KVM hardware virtualization (permission denied)`** — `/dev/kvm` exists but your user cannot open it. Add yourself to the `kvm` group: `sudo usermod -aG kvm $USER`, then log in again.
 * **`[WARN] provider network_acl extension`** — provider daemon lacks the `network_acl` extension; `network_policy` (vswitches groups) will be unavailable.
+* **`[WARN] Incus 6.0.x on Linux 7.0+ AppArmor label stacking`** — the connected Incus 6.0.x server runs on a Linux 7+ host with AppArmor enabled, and its container profiles can deny intra-container `signal(2)`/`ptrace(2)` peer checks with `EACCES` (issue #73). The warning names the scoped `raw.apparmor` mitigation; see [Troubleshooting](../troubleshooting.md#incus-60x-on-linux-7-apparmor-eacces-issue-73). On a remote endpoint, where AppArmor state cannot be inspected, the same combination prints `[INFO] … (AppArmor state cannot be verified on a remote endpoint)` instead.
 * **`Un-migrated config (missing schema: lxm/config/v2): <file>`** — a manifest with no `schema:` field (v1 or legacy). It loads on the v1-compat surface but skips v2 validation. Fix with `lxm compile` (see [Migrating from lxm v1](migrate-v1.md)).
 * **`Config <file> fails to load: ...`** — a manifest that declares `schema: lxm/config/v2` but does not load cleanly. The message carries the real load error.
+
+## 4. Drive doctor from automation
+
+`lxm doctor --format json` keeps the same checks but exposes them as data. The envelope carries one
+`checks[]` entry per line — `{"status": "OK"|"WARN"|"SKIP"|"INFO", "message": "…"}` — and actionable
+findings also land in `warnings[]`:
+
+```bash
+# fail a pipeline if any warning-level check fired
+lxm doctor --format json | jq -e '[.checks[] | select(.status == "WARN")] | length == 0'
+
+# list what could not be checked
+lxm doctor --format json | jq -r '.checks[] | select(.status == "SKIP") | .message'
+```
+
+Text output keeps the historical `[OK] …` line format; JSON consumers should read `checks[]`, not
+parse text. Warnings and `SKIP`/`INFO` lines never change the exit code (`0` unless the provider
+socket is unreachable when `--skip-remote` is not set).
 
 What doctor deliberately does **not** warn about:
 
@@ -85,6 +108,8 @@ What doctor deliberately does **not** warn about:
 |---|---|---|
 | `Error: Failed to connect to LXD: ...` (exit 4) | LXD/Incus daemon not running or socket missing | Start provider (`snap start lxd` or `systemctl start incus`), or set `LXD_SOCKET`/`INCUS_SOCKET` if non-standard. |
 | `[WARN] lxd group membership` | Your user is not in the provider group | `sudo usermod -aG lxd "$USER"` (or `incus-admin`), then log out/in. |
+| `[SKIP] Provider group membership …` | The group is host-local, and this invocation targets a remote endpoint (or `--skip-remote` left the provider unresolved) | Run doctor on the server host for the group check; this SKIP is not a failure. |
+| `[WARN] Incus 6.0.x on Linux 7.0+ AppArmor label stacking` | Incus 6.0.x + Linux 7+ + AppArmor; container peer checks can hit `EACCES` | Add the scoped `raw.apparmor` rules the warning names (see [Troubleshooting](../troubleshooting.md#incus-60x-on-linux-7-apparmor-eacces-issue-73)). |
 | `[WARN] Kernel idmapped mounts support` | `/proc/self/uid_map` absent | Kernel does not support idmapped mounts; older kernels (pre-5.12) are affected. |
 | `[WARN] provider OVN chassis capability (no chassis detected)` | OVN is compiled in but no chassis serves the uplink | Check OVN services and chassis registration (`systemctl status ovn-controller`), or switch to `type: bridge` if you do not need OVN. |
 | `[WARN] provider OVN chassis capability (probe failed)` | OVS/OVN service or database unreachable | Check Open vSwitch and OVN services (`systemctl status ovn-controller ovs-vswitchd`). |

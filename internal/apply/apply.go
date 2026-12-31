@@ -44,6 +44,11 @@ type ContainerResult struct {
 	// RecipesSkipped counts declared recipes that did not execute (unchanged
 	// digest, noop plan action, or deferred on a stopped instance).
 	RecipesSkipped int `json:"recipes_skipped,omitempty"`
+	// PowerTransition mirrors the plan step's power transition (start/stop/
+	// restart) so machine callers can see that apply restarted the instance
+	// for a restart-required config change (issue #69). Additive: omitted when
+	// the step has no transition.
+	PowerTransition string `json:"power_transition,omitempty"`
 }
 
 // NetworkResult records the execution outcome for a single network step
@@ -603,10 +608,11 @@ func (e *defaultExecutor) isNotFound(err error) bool {
 
 func (e *defaultExecutor) executeStep(ctx context.Context, step plan.Step, opts ApplyOpts) (ContainerResult, *ErrorInfo, []string) {
 	res := ContainerResult{
-		Container: step.Container,
-		Action:    step.Action,
-		Changed:   step.Changed,
-		OK:        true,
+		Container:       step.Container,
+		Action:          step.Action,
+		Changed:         step.Changed,
+		OK:              true,
+		PowerTransition: step.PowerTransition,
 	}
 
 	select {
@@ -805,9 +811,25 @@ func (e *defaultExecutor) executeStep(ctx context.Context, step plan.Step, opts 
 			if step.RebuildPost != nil {
 				req = *step.RebuildPost
 			}
-			opErr = e.driver.RebuildInstance(ctx, step.Container, req)
+			// In-place rebuild requires a stopped instance on LXD/Incus
+			// ("Instance must be stopped to be rebuilt"), and a container
+			// rebuild does not boot the guest afterwards. Honor the plan's
+			// power transition around the rebuild so a running instance ends
+			// up running again (pre-existing gap found by the #72 live gate).
+			if inst, _, gerr := e.driver.GetInstance(ctx, step.Container); gerr == nil && inst != nil &&
+				(inst.Status == "Running" || inst.StatusCode == 103) {
+				if stopErr := e.driver.UpdateInstanceState(ctx, step.Container, "stop", false); stopErr != nil {
+					opErr = stopErr
+				}
+			}
+			if opErr == nil {
+				opErr = e.driver.RebuildInstance(ctx, step.Container, req)
+			}
 			if opErr == nil {
 				opErr = e.refreshImageRecord(ctx, step)
+			}
+			if opErr == nil && !opts.NoStart && step.PowerTransition == "start" {
+				opErr = e.driver.UpdateInstanceState(ctx, step.Container, "start", false)
 			}
 		}
 
@@ -980,10 +1002,11 @@ func (e *defaultExecutor) dryRunGuestRunning(ctx context.Context, step plan.Step
 	case "create", "start":
 		return !opts.NoStart
 	case "recreate":
-		if step.RebuildFallback {
-			return !opts.NoStart && step.PowerTransition == "start"
-		}
-		// In-place rebuild: fall through to the live power state.
+		// Both the delete+create fallback and the in-place rebuild leave the
+		// guest stopped: an in-place rebuild requires a stopped instance on
+		// LXD/Incus. The guest is running again only when the plan's start
+		// transition executes (i.e. not --no-start).
+		return !opts.NoStart && step.PowerTransition == "start"
 	case "update":
 		if step.PowerTransition == "start" || step.PowerTransition == "restart" {
 			return true

@@ -50,18 +50,31 @@ func newRunningRecipeBox(t *testing.T, driver *fake.FakeDriver, name string) {
 }
 
 // captureRecipeExecs records the script body of every recipe execution the
-// executor performs.
+// executor performs. Recipe scripts are delivered as a mode-0700 temporary file
+// since issue #68, so the body is read from the fake driver's in-memory file at
+// the path the executor passes to bash.
 func captureRecipeExecs(driver *fake.FakeDriver) *recipeExecRecorder {
 	rec := &recipeExecRecorder{}
 	driver.ExecInstanceFunc = func(name string, cmd []string, uid uint32, env map[string]string) (provider.ExecResult, error) {
-		if len(cmd) >= 4 && cmd[0] == "/bin/bash" && cmd[2] == "-c" {
+		if body, ok := fakeRecipeScriptBody(driver, name, cmd); ok {
 			rec.mu.Lock()
-			rec.executed = append(rec.executed, cmd[3])
+			rec.executed = append(rec.executed, body)
 			rec.mu.Unlock()
 		}
 		return provider.ExecResult{ExitCode: 0, Stdout: "ok"}, nil
 	}
 	return rec
+}
+
+// fakeRecipeScriptBody returns the in-memory content of the temporary script the
+// executor is running, or ok=false when the command is not a recipe script
+// (readiness probes, sudoers helpers, ...). The fake driver invokes exec hooks
+// while holding its lock, so reading the exported Files map directly is safe.
+func fakeRecipeScriptBody(driver *fake.FakeDriver, instance string, cmd []string) (string, bool) {
+	if len(cmd) != 3 || cmd[0] != "/bin/bash" || cmd[1] != "-l" || !strings.Contains(cmd[2], "/tmp/.lxm-script-") {
+		return "", false
+	}
+	return string(driver.Files[instance][cmd[2]]), true
 }
 
 type recipeExecRecorder struct {
@@ -569,8 +582,7 @@ type failingRecipeExecRecorder struct {
 
 func (r *failingRecipeExecRecorder) install(driver *fake.FakeDriver) {
 	driver.ExecInstanceFunc = func(name string, cmd []string, uid uint32, env map[string]string) (provider.ExecResult, error) {
-		if len(cmd) >= 4 && cmd[0] == "/bin/bash" && cmd[2] == "-c" {
-			body := cmd[3]
+		if body, ok := fakeRecipeScriptBody(driver, name, cmd); ok {
 			r.mu.Lock()
 			r.executed = append(r.executed, body)
 			fail := r.failOn != "" && strings.Contains(body, r.failOn)
@@ -1240,7 +1252,7 @@ func TestRecipeApply_InterruptedRecipeClearsDigest(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	driver.ExecInstanceFunc = func(name string, cmd []string, uid uint32, env map[string]string) (provider.ExecResult, error) {
-		if len(cmd) >= 4 && cmd[0] == "/bin/bash" {
+		if _, ok := fakeRecipeScriptBody(driver, name, cmd); ok {
 			cancel() // simulate the user interrupt while the recipe runs
 			return provider.ExecResult{ExitCode: 1}, context.Canceled
 		}
@@ -1293,24 +1305,30 @@ func TestRecipeApply_DryRunRecreateNoStartRunningPredictsRun(t *testing.T) {
 	if got := rec.take(); len(got) != 0 {
 		t.Fatalf("dry run executed recipes: %v", got)
 	}
-	if len(dry.RecipesRun) != 1 || dry.RecipesRun[0] != "a" || dry.RecipesSkipped != 0 {
-		t.Fatalf("dry-run recreate --no-start prediction = run %v skipped %d, want [a]/0", dry.RecipesRun, dry.RecipesSkipped)
+	if len(dry.RecipesRun) != 0 || dry.RecipesSkipped != 1 {
+		t.Fatalf("dry-run recreate --no-start prediction = run %v skipped %d, want none/1", dry.RecipesRun, dry.RecipesSkipped)
 	}
 
+	// An in-place rebuild requires a stopped guest and --no-start suppresses the
+	// restart, so the recipe phase must skip (and say so) on both dry and real
+	// runs.
 	real := runApply(t, driver, p, apply.ApplyOpts{NoStart: true})
-	if got := rec.take(); len(got) != 1 {
-		t.Fatalf("real recreate --no-start executed %v, want the recipe (running guest stays running)", got)
+	if got := rec.take(); len(got) != 0 {
+		t.Fatalf("real recreate --no-start executed %v, want no recipe (guest is stopped)", got)
 	}
 	if strings.Join(dry.RecipesRun, ",") != strings.Join(real.RecipesRun, ",") || dry.RecipesSkipped != real.RecipesSkipped {
 		t.Errorf("dry/real mismatch: dry run %v skipped %d, real run %v skipped %d",
 			dry.RecipesRun, dry.RecipesSkipped, real.RecipesRun, real.RecipesSkipped)
 	}
+	if !hasWarning(real, "is not running; skipping 1 recipe(s)") {
+		t.Errorf("real recreate --no-start did not warn about the skipped recipe: %v", real.Warnings)
+	}
 }
 
-// TestRecipeApply_DryRunRecreateStoppedTargetPredictsSkip covers the other half
-// of round-2 N1: an in-place recreate of a stopped guest leaves it stopped (the
-// real recipe phase skips), so dry-run must predict a skip with the same count
-// and warning.
+// TestRecipeApply_DryRunRecreateStoppedTargetPredictsStart covers the other
+// half of round-2 N1: an in-place recreate of a stopped guest whose manifest
+// wants it running executes the start transition, so the real recipe phase runs
+// and dry-run must predict the same run.
 func TestRecipeApply_DryRunRecreateStoppedTargetPredictsSkip(t *testing.T) {
 	dir := t.TempDir()
 	a := writeApplyScript(t, dir, "a.sh", "echo a\n")
@@ -1334,28 +1352,27 @@ func TestRecipeApply_DryRunRecreateStoppedTargetPredictsSkip(t *testing.T) {
 	if got := rec.take(); len(got) != 0 {
 		t.Fatalf("dry run executed recipes: %v", got)
 	}
-	if len(dry.RecipesRun) != 0 || dry.RecipesSkipped != 1 {
-		t.Fatalf("dry-run recreate on a stopped target = run %v skipped %d, want none/1", dry.RecipesRun, dry.RecipesSkipped)
-	}
-	if !hasWarning(dry, `is not running; skipping 1 recipe(s)`) {
-		t.Errorf("dry-run did not warn about the skipped recipe: %v", dry.Warnings)
+	if len(dry.RecipesRun) != 1 || dry.RecipesSkipped != 0 {
+		t.Fatalf("dry-run recreate on a stopped target = run %v skipped %d, want [a]/0", dry.RecipesRun, dry.RecipesSkipped)
 	}
 
+	// The manifest wants the instance running, so the recreate's start
+	// transition boots the guest and the recipe phase runs the recipe.
 	real := runApply(t, driver, p, apply.ApplyOpts{})
-	if got := rec.take(); len(got) != 0 {
-		t.Fatalf("real recreate on a stopped target executed recipes: %v", got)
+	if got := rec.take(); len(got) != 1 {
+		t.Fatalf("real recreate on a stopped target executed %v, want the recipe (start transition)", got)
 	}
-	if !hasWarning(real, `is not running; skipping 1 recipe(s)`) {
-		t.Errorf("real apply did not warn about the skipped recipe: %v", real.Warnings)
+	if hasWarning(real, `is not running; skipping 1 recipe(s)`) {
+		t.Errorf("real apply warned about a skipped recipe although the guest starts: %v", real.Warnings)
 	}
 	if strings.Join(dry.RecipesRun, ",") != strings.Join(real.RecipesRun, ",") || dry.RecipesSkipped != real.RecipesSkipped {
 		t.Errorf("dry/real mismatch: dry run %v skipped %d, real run %v skipped %d",
 			dry.RecipesRun, dry.RecipesSkipped, real.RecipesRun, real.RecipesSkipped)
 	}
-	// The skipped recreate replaced the root filesystem: its digest must be
-	// cleared so the next plan retries the recipe (P1-2 rationale).
-	if _, ok := instanceConfig(t, driver, "box")[key]; ok {
-		t.Errorf("skipped recreate kept the old digest")
+	// The recreate replaced the root filesystem; the recipe ran and stored its
+	// digest again.
+	if instanceConfig(t, driver, "box")[key] == "" {
+		t.Errorf("recreate did not record the re-run recipe digest")
 	}
 }
 

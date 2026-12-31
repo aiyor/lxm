@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"os"
 	"strings"
 	"time"
 )
@@ -176,6 +177,69 @@ type ExecResult struct {
 	ExitCode int    `json:"exit_code"`
 	Stdout   string `json:"stdout"`
 	Stderr   string `json:"stderr"`
+}
+
+// FileInfo describes one file inside an instance as reported by the provider
+// file API (issue #67). Mode uses os.FileMode bits (permission bits are what
+// the provider exposes); Type is "file", "directory" or "symlink" — a symlink
+// pull must not silently materialise the link target as regular file content.
+type FileInfo struct {
+	Mode os.FileMode `json:"mode"`
+	UID  int64       `json:"uid"`
+	GID  int64       `json:"gid"`
+	Type string      `json:"type"`
+}
+
+// InstanceFileWriteOptions controls one provider file write (issue #67). A
+// zero Mode/UID/GID (-1) means "provider default"; ModifyExisting requests
+// applying them to an already-existing file where the provider supports it
+// (LXD's instances_files_modify_permissions; Incus honours them on create only).
+type InstanceFileWriteOptions struct {
+	Type           string // "" / "file" (default) | "directory" | "symlink"
+	Mode           int    // -1 = provider default
+	UID            int64  // -1 = provider default
+	GID            int64  // -1 = provider default
+	ModifyExisting bool
+}
+
+// ImagePublishRequest describes publishing one stopped instance as a local
+// image (issue #66). Aliases are deliberately not part of the publish request:
+// they are written separately after the publish succeeds so a failed alias
+// write can never orphan or replace the previous golden image.
+type ImagePublishRequest struct {
+	Instance    string
+	Properties  map[string]string
+	Compression string
+}
+
+// ImageAliasRequest creates or repoints an image alias (issue #66).
+type ImageAliasRequest struct {
+	Name        string
+	Target      string // full fingerprint
+	Description string
+	// Type is the image type the alias is created for ("container" |
+	// "virtual-machine"); it is ignored when the alias already exists.
+	Type    string
+	Replace bool
+}
+
+// ServerInfo describes the connected daemon's identity and version facts
+// (issue #73). Values come from the provider's server environment and may be
+// empty on older daemons; callers must treat empty fields as unknown.
+type ServerInfo struct {
+	// Provider is the resolved provider type reporting the environment.
+	Provider ProviderType `json:"provider,omitempty"`
+	// ServerVersion is the daemon version string (e.g. "5.21.11", "6.0.5").
+	ServerVersion string `json:"server_version,omitempty"`
+	// Kernel and KernelVersion describe the daemon host's kernel.
+	Kernel        string `json:"kernel,omitempty"`
+	KernelVersion string `json:"kernel_version,omitempty"`
+	// Driver is the instance driver string (e.g. "lxc | qemu").
+	Driver string `json:"driver,omitempty"`
+	// ServerName is the daemon's own name (cluster member name when clustered).
+	ServerName string `json:"server_name,omitempty"`
+	// Clustered reports whether the daemon is part of a cluster.
+	Clustered bool `json:"clustered,omitempty"`
 }
 
 // Combined returns stdout and stderr formatted into a single string.

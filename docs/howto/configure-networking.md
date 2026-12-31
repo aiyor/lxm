@@ -182,6 +182,9 @@ Open Virtual Network (OVN) brings software-defined networking (SDN) and multi-no
   * On an **OVN Virtual Switch (`type: ovn`)**, OVN evaluates ACLs at every logical switch port under a default-reject policy. `lxm` automatically generates **G0** intra-switch allow rules (`allow S_V → S_V`) so instances on the same OVN switch communicate freely.
 * **Intra-group** — vswitches sharing a `group` may communicate freely, mutually.
 * **Inter-group** — **denied (reject) by default** in both directions unless an `allow` matches.
+* **External egress** — a group's outbound traffic to networks outside the managed subnets is
+  **denied** when `internet: false` (apart from guest DNS carve-outs); grant specific external
+  destinations and ports with `egress_allow` (below).
 * **`direction: both`** (default) — mutual communication.
 * **`direction: egress`** — the `from` group may initiate toward `to`; the `to` group may not
   initiate back. Reply traffic of established flows is handled by stateful allows.
@@ -251,6 +254,58 @@ lxm plan --format json | jq '.plan.network_steps[] | select(.kind == "update_acl
 ```
 
 A complete manifest is [`lab-ingress-demo.yaml`](../examples/lab-ingress/lab-ingress-demo.yaml).
+
+### Scoped external egress grants (`egress_allow`)
+
+An `internet: false` group is sealed off from everything outside its managed subnets. To let it
+reach **one** external service — a package mirror, a license server, a database endpoint — declare
+`network_policy.egress_allow` (issue #75) instead of turning the internet on:
+
+```yaml
+# _base.yaml (fragment)
+vswitches:
+  - name: isolatedbr0
+    ipv4: 10.210.0.1/24
+    group: isolated
+    internet: false           # no unrestricted egress
+
+network_policy:
+  allow: []
+  egress_allow:
+    - from: isolated          # source group (every vswitch in it)
+      destination: 192.0.2.10/32   # explicit external IPv4 CIDR
+      protocol: tcp                # tcp (default) | udp
+      ports: ["443"]               # single ports, ranges, comma lists; omitted = all
+```
+
+Validated behavior:
+
+* `from` must name a declared group with at least one present vswitch; an unknown group exits `3`.
+* `destination` must be an **explicit IPv4 CIDR**. A bare address exits `3` and suggests `/32`;
+  hostnames, IPv6, and 4-in-6 forms exit `3`; a wildcard (`0.0.0.0/0`) or any prefix shorter than
+  `/8` is rejected with a pointer to `internet: true` — scoped egress must name real destinations.
+  A destination overlapping a managed vswitch subnet exits `3` (use a group-to-group `allow`
+  instead); one that falls inside the internal CIDR set adds a warning.
+* `protocol` is `tcp` or `udp`; `ports` are canonicalized, sorted, and deduplicated exactly like
+  `ingress_allow` (single ports, `a-b` ranges, comma lists; `1`–`65535`; `start < end`).
+* Duplicate normalized rules fail with exit `3`; identical rules declared by several manifests are
+  deduplicated.
+* A rule on a group whose vswitches are all `internet: true` is accepted but reported as
+  ineffective (all egress is already allowed). Destinations overlapping `169.254.0.0/16` (cloud
+  metadata) add an advisory warning.
+* **Compilation:** one egress allow rule per vswitch of the group (`G12`), sourced from that
+  vswitch's subnet. No ingress counterpart is needed — LXD bridge ACLs are stateful
+  (`ct state established,related accept`) and OVN maps allow to allow-related, so reply traffic is
+  permitted automatically.
+* **Removal:** deleting or narrowing a rule produces an `update_acl` step, marked `tightened: true`
+  when it removes coverage. New connections are refused after apply; established flows persist
+  until conntrack expiry (see [Conntrack lifecycle](../reference/conntrack-lifecycle.md)).
+
+Preview the egress delta:
+
+```bash
+lxm plan --format json | jq '.plan.network_steps[] | select(.diff) | {name, diff}'
+```
 
 ### `internal_cidrs` — declaring more "internal" space
 
