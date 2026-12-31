@@ -36,7 +36,7 @@ func registerCommands(rootCmd *cobra.Command, opts *cmdOptions, ctx context.Cont
 	rootCmd.AddCommand(newListCmd(opts, ctx, stdout, stderr, getSvc, logger))
 	rootCmd.AddCommand(newStatusCmd(opts, ctx, stdout, stderr, getSvc, logger))
 	rootCmd.AddCommand(newInitCmd(opts, ctx, stdout, stderr, logger))
-	rootCmd.AddCommand(newRunCmd(opts, ctx, stdout, stderr, getSvc, logger))
+	rootCmd.AddCommand(newRunCmd(opts, stdout, getSvc, logger, remote.ResolveDriver))
 	rootCmd.AddCommand(newScriptCmd(opts, ctx, stdout, stderr, getSvc, logger))
 	rootCmd.AddCommand(newSnapshotCmd(opts, ctx, stdout, stderr, getSvc, logger))
 	rootCmd.AddCommand(newRollbackCmd(opts, ctx, stdout, stderr, getSvc, logger))
@@ -995,16 +995,12 @@ func commandResultItem(instance, action string, res provider.ExecResult, execErr
 	return item
 }
 
-func newRunCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, getSvc serviceGetter, logger *slog.Logger) *cobra.Command {
+func newRunCmd(opts *cmdOptions, stdout io.Writer, getSvc serviceGetter, logger *slog.Logger, resolve resolveDriverFunc) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "run <target> <script>",
 		Short: "Run a script across targeted fleet instances",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			svc, err := getSvc()
-			if err != nil {
-				return err
-			}
 			target := args[0]
 			scriptPath := args[1]
 
@@ -1025,9 +1021,17 @@ func newRunCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, 
 				return nil
 			}
 
-			// If target is a single container name
-			inst, _, err := svc.GetInstance(cmd.Context(), target)
-			if err == nil && inst != nil {
+			// Resolve local manifests before contacting the default provider.
+			configFiles, err := discoverYAMLFiles(target, opts.includeHidden, logger)
+			if errors.Is(err, os.ErrNotExist) {
+				svc, err := getSvc()
+				if err != nil {
+					return err
+				}
+				inst, _, err := svc.GetInstance(cmd.Context(), target)
+				if err != nil || inst == nil {
+					return &exitError{code: 5, err: fmt.Errorf("target instance or directory %q not found", target)}
+				}
 				res, _, execErr := recipe.ExecuteRecipeScriptContext(cmd.Context(), svc, target, scriptPath, "", runAs, envMap, 0)
 				lastCommandResults = append(lastCommandResults, commandResultItem(target, "run", res, execErr))
 				if execErr != nil || res.ExitCode != 0 {
@@ -1043,8 +1047,6 @@ func newRunCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, 
 				return nil
 			}
 
-			// Target is a directory or fleet target
-			configFiles, err := discoverYAMLFiles(target, opts.includeHidden, logger)
 			if err != nil || len(configFiles) == 0 {
 				return &exitError{code: 5, err: fmt.Errorf("target instance or directory %q not found", target)}
 			}
@@ -1073,6 +1075,14 @@ func newRunCmd(opts *cmdOptions, ctx context.Context, stdout, stderr io.Writer, 
 			selectedConfigs, err := sel.FilterConfigs(loaded)
 			if err != nil {
 				return &exitError{code: 5, err: err}
+			}
+
+			svc, err := resolveFleetService(getSvc, selectedConfigs, opts, resolve)
+			if err != nil {
+				if isFleetConflict(err) {
+					return &exitError{code: 3, err: err}
+				}
+				return &exitError{code: 4, err: err}
 			}
 
 			var errs []string
