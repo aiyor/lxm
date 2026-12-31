@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -67,17 +69,35 @@ func TestRemoteCLI_Lifecycle(t *testing.T) {
 		t.Fatalf("remote set-project failed: %v", err)
 	}
 
-	// 5. Verify list in JSON format
+	// 5. Verify list in JSON format. This must go through run() (not
+	// rootCmd.Execute) so the envelope emitter participates: the regression
+	// from issue #70 was that `remote list --format json` wrote the registry
+	// document directly and then main.go appended a second JSON document.
 	stdout.Reset()
 	stderr.Reset()
-	rootCmd, _ = newRootCmd(ctx, &stdout, &stderr, mockGetter, logger)
-	rootCmd.SetArgs([]string{"--format", "json", "remote", "list"})
-	if err := rootCmd.Execute(); err != nil {
-		t.Fatalf("remote list json failed: %v", err)
+	if code := run([]string{"--format", "json", "remote", "list"}, &stdout, &stderr, fake.New()); code != 0 {
+		t.Fatalf("remote list json failed: exit %d, stderr: %s", code, stderr.String())
 	}
 	jsonOut := stdout.String()
 	if !strings.Contains(jsonOut, `"default_remote": "lab-socket"`) || !strings.Contains(jsonOut, `"project": "production"`) {
 		t.Errorf("expected json with updated default and project, got: %s", jsonOut)
+	}
+
+	// Exactly one JSON document, parseable by a single-document decoder.
+	dec := json.NewDecoder(strings.NewReader(jsonOut))
+	var doc map[string]any
+	if err := dec.Decode(&doc); err != nil {
+		t.Fatalf("remote list --format json is not valid JSON: %v\n%s", err, jsonOut)
+	}
+	if err := dec.Decode(new(map[string]any)); err != io.EOF {
+		t.Fatalf("remote list --format json emitted more than one JSON document (issue #70): got %v", err)
+	}
+	remotes, ok := doc["remotes"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected remotes map in envelope, got: %v", doc["remotes"])
+	}
+	if _, ok := remotes["lab-socket"]; !ok {
+		t.Fatalf("expected lab-socket remote in envelope remotes, got: %v", remotes)
 	}
 
 	// 6. Remove remote

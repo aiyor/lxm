@@ -35,6 +35,8 @@ var (
 	lastCommandResults  []output.ResultItem
 	lastImageResults    []output.ImageInfo
 	lastOvsResults      []output.OVSResult
+	lastRemoteList      map[string]output.RemoteInfo
+	lastDefaultRemote   string
 )
 
 type exitError struct {
@@ -71,6 +73,8 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 	lastCommandResults = nil
 	lastImageResults = nil
 	lastOvsResults = nil
+	lastRemoteList = nil
+	lastDefaultRemote = ""
 
 	var opts *cmdOptions
 
@@ -242,6 +246,14 @@ func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer
 		}
 		env.Images = append(env.Images, lastImageResults...)
 		env.OVSResults = append(env.OVSResults, lastOvsResults...)
+		// Remote registry (issue #70): `remote list` used to encode the config
+		// document directly to stdout before this envelope was emitted,
+		// producing two concatenated JSON documents. The data now rides in the
+		// envelope's additive remotes/default_remote fields instead.
+		if len(lastRemoteList) > 0 {
+			env.Remotes = lastRemoteList
+			env.DefaultRemote = lastDefaultRemote
+		}
 
 		if lastComputedPlan != nil && len(lastComputedPlan.Warnings) > 0 {
 			env.Warnings = append(env.Warnings, lastComputedPlan.Warnings...)

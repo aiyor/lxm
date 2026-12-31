@@ -22,9 +22,17 @@ type Envelope struct {
 	Images         []ImageInfo     `json:"images,omitempty"`
 	OVSResults     []OVSResult     `json:"ovs_results,omitempty"`
 	RouteResults   []RouteResult   `json:"route_results,omitempty"`
-	Warnings       []string        `json:"warnings"`
-	Errors         []ErrorInfo     `json:"errors"`
-	ExitCode       int             `json:"exit_code"`
+	// Remotes is the configured remote-endpoint map for `lxm remote list`
+	// (issue #70). Additive: omitted for every other command. It replaces the
+	// former raw `encoding/json` document that was written before the
+	// envelope, which produced two concatenated JSON documents.
+	Remotes map[string]RemoteInfo `json:"remotes,omitempty"`
+	// DefaultRemote is the configured default remote name, additive alongside
+	// Remotes (issue #70).
+	DefaultRemote string      `json:"default_remote,omitempty"`
+	Warnings      []string    `json:"warnings"`
+	Errors        []ErrorInfo `json:"errors"`
+	ExitCode      int         `json:"exit_code"`
 }
 
 // PlanSummary represents the plan summary structure within the envelope.
@@ -95,6 +103,18 @@ type ImageInfo struct {
 	Aliases      []string `json:"aliases,omitempty"`
 	OS           string   `json:"os,omitempty"`
 	Release      string   `json:"release,omitempty"`
+}
+
+// RemoteInfo describes one configured remote endpoint (`lxm remote list`,
+// issue #70). Certificate material is intentionally limited to the public
+// server fingerprint; client key paths are not part of the list surface.
+type RemoteInfo struct {
+	Address     string `json:"address"`
+	Provider    string `json:"provider,omitempty"`
+	Project     string `json:"project,omitempty"`
+	Protocol    string `json:"protocol,omitempty"`
+	Default     bool   `json:"default,omitempty"`
+	Fingerprint string `json:"server_fingerprint,omitempty"`
 }
 
 // NetworkResult represents an individual network-step operation result.

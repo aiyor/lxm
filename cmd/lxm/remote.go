@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
+	"github.com/aiyor/lxm/internal/output"
 	"github.com/aiyor/lxm/internal/provider"
 	"github.com/aiyor/lxm/internal/provider/remote"
 )
@@ -56,9 +56,25 @@ func newRemoteListCmd(opts *cmdOptions, stdout, stderr io.Writer, logger *slog.L
 			}
 
 			if opts.format == "json" {
-				enc := json.NewEncoder(stdout)
-				enc.SetIndent("", "  ")
-				return enc.Encode(cfg)
+				// Fold the registry into the standard lxm/result/v1 envelope
+				// (issue #70): emitting the config document here and letting
+				// main.go emit the envelope afterwards produced two
+				// concatenated JSON documents that no single-document parser
+				// accepts. lastRemoteList is consumed by the envelope emitter.
+				infos := make(map[string]output.RemoteInfo, len(cfg.Remotes))
+				for name, r := range cfg.Remotes {
+					infos[name] = output.RemoteInfo{
+						Address:     r.Address,
+						Provider:    string(r.Provider),
+						Project:     r.Project,
+						Protocol:    r.Protocol,
+						Default:     name == cfg.DefaultRemote,
+						Fingerprint: r.ServerFingerprint,
+					}
+				}
+				lastRemoteList = infos
+				lastDefaultRemote = cfg.DefaultRemote
+				return nil
 			}
 
 			w := tabwriter.NewWriter(stdout, 0, 8, 2, ' ', 0)
