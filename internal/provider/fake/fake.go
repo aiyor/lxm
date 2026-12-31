@@ -3,9 +3,13 @@ package fake
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -56,6 +60,14 @@ type FakeDriver struct {
 	ServerVersionValue string
 	KernelVersionValue string
 
+	// File metadata (issue #67): instance -> path -> info. Files holds content;
+	// directories are represented by an entry in FileMetas with Type
+	// "directory" and no Files entry.
+	FileMetas map[string]map[string]provider.FileInfo
+	// Image publish/alias accounting (issue #66).
+	PublishRecords []provider.ImagePublishRequest
+	AliasCalls     []provider.ImageAliasRequest
+
 	// Cluster
 	Clustered bool
 	Members   map[string]*provider.ClusterMember
@@ -85,7 +97,11 @@ type FakeDriver struct {
 	ExecInstanceFunc            func(name string, cmd []string, uid uint32, env map[string]string) (provider.ExecResult, error)
 	ExecInstanceInputFunc       func(name string, cmd []string, uid uint32, env map[string]string, stdin []byte) (provider.ExecResult, error)
 	ReadInstanceFileFunc        func(name, path string) (io.ReadCloser, provider.FileInfo, error)
+	WriteInstanceFileFunc       func(name, path string, content io.Reader, opts provider.InstanceFileWriteOptions) error
 	GetServerInfoFunc           func() (*provider.ServerInfo, error)
+	PublishImageFunc            func(req provider.ImagePublishRequest) (*provider.Image, error)
+	SetImageAliasFunc           func(req provider.ImageAliasRequest) (provider.ImageAlias, bool, error)
+	DeleteImageFunc             func(fingerprint string) error
 	CreateNetworkFunc           func(req provider.NetworkCreateRequest) error
 	UpdateNetworkFunc           func(name string, req provider.NetworkUpdateRequest, etag string) error
 	DeleteNetworkFunc           func(name string) error
@@ -111,6 +127,7 @@ func New() *FakeDriver {
 		Instances:       make(map[string]*provider.Instance),
 		ETags:           make(map[string]string),
 		Files:           make(map[string]map[string][]byte),
+		FileMetas:       make(map[string]map[string]provider.FileInfo),
 		IPs:             make(map[string]string),
 		Extensions: map[string]bool{
 			"instances_rebuild":         true,
@@ -998,7 +1015,11 @@ func (f *FakeDriver) ReadInstanceFile(ctx context.Context, name string, path str
 	if !ok {
 		return nil, provider.FileInfo{}, fmt.Errorf("file %q not found in instance %q", path, name)
 	}
-	return io.NopCloser(bytes.NewReader(content)), provider.FileInfo{Mode: 0o644, UID: 0, GID: 0, Size: int64(len(content))}, nil
+	info := provider.FileInfo{Mode: 0o644, UID: 0, GID: 0, Type: "file"}
+	if meta, ok := f.FileMetas[name][path]; ok {
+		info = meta
+	}
+	return io.NopCloser(bytes.NewReader(content)), info, nil
 }
 
 // GetServerInfo reports configurable daemon facts (issue #73).
@@ -1087,4 +1108,173 @@ func (f *FakeDriver) GetInstanceAddresses(ctx context.Context, name string) ([]p
 
 func (f *FakeDriver) ClassifyError(err error, intent string) (int, bool) {
 	return common.ClassifyError(err, intent)
+}
+
+// WriteInstanceFile stores a file/directory/symlink in memory (issue #67). It
+// models the daemon's parent-directory rule for regular files: the parent must
+// already exist as a directory (the CLI creates it with --create-dirs).
+func (f *FakeDriver) WriteInstanceFile(ctx context.Context, name string, path string, content io.Reader, opts provider.InstanceFileWriteOptions) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.WriteInstanceFileFunc != nil {
+		return f.WriteInstanceFileFunc(name, path, content, opts)
+	}
+	if f.Instances[name] == nil {
+		return fmt.Errorf("instance %q not found", name)
+	}
+	if f.FileMetas[name] == nil {
+		f.FileMetas[name] = make(map[string]provider.FileInfo)
+	}
+	fileType := opts.Type
+	if fileType == "" {
+		fileType = "file"
+	}
+	mode := opts.Mode
+	if mode < 0 {
+		if fileType == "directory" {
+			mode = 0o755
+		} else {
+			mode = 0o644
+		}
+	}
+	uid, gid := opts.UID, opts.GID
+	if uid < 0 {
+		uid = 0
+	}
+	if gid < 0 {
+		gid = 0
+	}
+
+	if fileType == "directory" {
+		f.FileMetas[name][path] = provider.FileInfo{Mode: os.FileMode(mode), UID: uid, GID: gid, Type: "directory"}
+		return nil
+	}
+
+	if parent := guestParent(path); parent != "/" {
+		meta, ok := f.FileMetas[name][parent]
+		if !ok || meta.Type != "directory" {
+			return fmt.Errorf("parent directory %q of %q does not exist", parent, path)
+		}
+	}
+	if _, exists := f.Files[name][path]; exists && !opts.ModifyExisting {
+		// The daemon overwrites content; explicit metadata changes only apply
+		// with modify-existing support. Keep the existing metadata.
+		if f.Files[name] == nil {
+			f.Files[name] = make(map[string][]byte)
+		}
+	} else if f.Files[name] == nil {
+		f.Files[name] = make(map[string][]byte)
+	}
+	if content != nil {
+		b, err := io.ReadAll(content)
+		if err != nil {
+			return err
+		}
+		f.Files[name][path] = b
+	} else {
+		f.Files[name][path] = []byte{}
+	}
+	f.FileMetas[name][path] = provider.FileInfo{Mode: os.FileMode(mode), UID: uid, GID: gid, Type: "file"}
+	return nil
+}
+
+// guestParent returns the parent directory of a cleaned guest path.
+func guestParent(p string) string {
+	if p == "" || p == "/" {
+		return "/"
+	}
+	if i := strings.LastIndex(p, "/"); i > 0 {
+		return p[:i]
+	}
+	return "/"
+}
+
+// PublishImage records the request and registers a deterministic image
+// (issue #66): the fingerprint is derived from the instance, properties and
+// compression, matching the daemon's "unchanged instance publishes the same
+// fingerprint" property.
+func (f *FakeDriver) PublishImage(ctx context.Context, req provider.ImagePublishRequest) (*provider.Image, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.PublishImageFunc != nil {
+		return f.PublishImageFunc(req)
+	}
+	if f.Instances[req.Instance] == nil {
+		return nil, fmt.Errorf("instance %q not found", req.Instance)
+	}
+	inst := f.Instances[req.Instance]
+	if inst.Status == "Running" || inst.StatusCode == 103 {
+		return nil, fmt.Errorf("cannot publish a running instance as an image")
+	}
+	f.PublishRecords = append(f.PublishRecords, req)
+	props := make(map[string]string, len(req.Properties))
+	keys := make([]string, 0, len(req.Properties))
+	for k, v := range req.Properties {
+		props[k] = v
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	h := sha256.New()
+	fmt.Fprintf(h, "%s\x00%s\x00", req.Instance, req.Compression)
+	for _, k := range keys {
+		fmt.Fprintf(h, "%s=%s\x00", k, props[k])
+	}
+	fp := hex.EncodeToString(h.Sum(nil))
+	imageType := inst.Type
+	if imageType == "" {
+		imageType = provider.InstanceTypeContainer
+	}
+	img := &provider.Image{Fingerprint: fp, Type: imageType, Architecture: "x86_64", Properties: props}
+	if f.Images == nil {
+		f.Images = make(map[string]*provider.Image)
+	}
+	f.Images[fp] = img
+	return img, nil
+}
+
+// SetImageAlias creates or repoints an alias in memory (issue #66).
+func (f *FakeDriver) SetImageAlias(ctx context.Context, req provider.ImageAliasRequest) (provider.ImageAlias, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.SetImageAliasFunc != nil {
+		return f.SetImageAliasFunc(req)
+	}
+	f.AliasCalls = append(f.AliasCalls, req)
+	existing, ok := f.Aliases[req.Name]
+	if ok && !req.Replace {
+		return provider.ImageAlias{}, false, provider.ErrImageAliasExists
+	}
+	if ok && existing.Target == req.Target && existing.Description == req.Description {
+		return provider.ImageAlias{Name: req.Name, Description: existing.Description, Target: existing.Target}, false, nil
+	}
+	if f.Aliases == nil {
+		f.Aliases = make(map[string]*provider.ImageAlias)
+	}
+	f.Aliases[req.Name] = &provider.ImageAlias{Name: req.Name, Description: req.Description, Target: req.Target}
+	return provider.ImageAlias{Name: req.Name, Description: req.Description, Target: req.Target}, true, nil
+}
+
+// DeleteImage removes an image and cascades its aliases (issue #66), matching
+// the daemon's behaviour.
+func (f *FakeDriver) DeleteImage(ctx context.Context, fingerprint string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.DeleteImageFunc != nil {
+		return f.DeleteImageFunc(fingerprint)
+	}
+	img, ok := f.Images[fingerprint]
+	if !ok {
+		return fmt.Errorf("image %q not found", fingerprint)
+	}
+	delete(f.Images, fingerprint)
+	for name, alias := range f.Aliases {
+		if alias.Target == img.Fingerprint {
+			delete(f.Aliases, name)
+		}
+	}
+	return nil
 }

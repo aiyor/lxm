@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"io"
 )
 
@@ -27,6 +28,10 @@ type InstanceService interface {
 	ExecInstanceWithInput(ctx context.Context, name string, cmd []string, uid uint32, env map[string]string, stdin io.Reader) (ExecResult, error)
 	InteractiveExecInstance(ctx context.Context, name string, cmd []string, uid uint32, env map[string]string) error
 	CreateInstanceFile(ctx context.Context, name string, path string, content io.Reader, mode int, uid, gid int64) error
+	// WriteInstanceFile writes a file, directory or symlink with explicit
+	// options (issue #67). CreateInstanceFile remains the simple file-only
+	// wrapper used by recipes and apply.
+	WriteInstanceFile(ctx context.Context, name string, path string, content io.Reader, opts InstanceFileWriteOptions) error
 	// ReadInstanceFile opens a file inside an instance for reading (issue #67).
 	// The returned FileInfo carries the provider-reported ownership/mode so
 	// callers can preserve it on a pull-to-file.
@@ -80,7 +85,21 @@ type ImageService interface {
 	GetImages(ctx context.Context) ([]Image, error)
 	GetImageAliases(ctx context.Context) ([]ImageAlias, error)
 	CopyRemoteImage(ctx context.Context, remoteURL, alias, imageType, localAlias string) error
+	// PublishImage turns a stopped instance into a local image and returns the
+	// published image (fingerprint/type/architecture/properties). Issue #66.
+	PublishImage(ctx context.Context, req ImagePublishRequest) (*Image, error)
+	// SetImageAlias creates an alias or repoints an existing one. A duplicate
+	// name without Replace returns ErrImageAliasExists. The bool reports
+	// whether anything changed (issue #66).
+	SetImageAlias(ctx context.Context, req ImageAliasRequest) (ImageAlias, bool, error)
+	// DeleteImage deletes a local image by full fingerprint. The daemon
+	// cascades any aliases pointing at it; callers surface what disappears.
+	DeleteImage(ctx context.Context, fingerprint string) error
 }
+
+// ErrImageAliasExists is returned by ImageService.SetImageAlias when the alias
+// already exists and the request did not ask to replace it (issue #66).
+var ErrImageAliasExists = errors.New("image alias already exists")
 
 // ClusterService defines operations for cluster discovery and member management.
 type ClusterService interface {

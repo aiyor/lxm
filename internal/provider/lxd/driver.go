@@ -601,6 +601,148 @@ func (d *Driver) CopyRemoteImage(ctx context.Context, remoteURL, alias, imageTyp
 	return common.WaitOpContext(ctx, op)
 }
 
+// WriteInstanceFile writes a file, directory or symlink with explicit options
+// (issue #67). LXD can apply mode/uid/gid to an existing file when the
+// instances_files_modify_permissions extension is present (5.21+).
+func (d *Driver) WriteInstanceFile(ctx context.Context, name string, path string, content io.Reader, opts provider.InstanceFileWriteOptions) error {
+	var readSeeker io.ReadSeeker
+	if rs, ok := content.(io.ReadSeeker); ok {
+		readSeeker = rs
+	} else if content != nil {
+		b, err := io.ReadAll(content)
+		if err != nil {
+			return err
+		}
+		readSeeker = bytes.NewReader(b)
+	}
+
+	fileType := opts.Type
+	if fileType == "" {
+		fileType = "file"
+	}
+	mode := opts.Mode
+	if mode < 0 {
+		if fileType == "directory" {
+			mode = 0o755
+		} else {
+			mode = 0o644
+		}
+	}
+	uid, gid := opts.UID, opts.GID
+	if uid < 0 {
+		uid = 0
+	}
+	if gid < 0 {
+		gid = 0
+	}
+	args := lxd_client.InstanceFileArgs{
+		Content:   readSeeker,
+		UID:       uid,
+		GID:       gid,
+		Mode:      mode,
+		Type:      fileType,
+		WriteMode: "overwrite",
+	}
+	if opts.ModifyExisting {
+		args.UIDModifyExisting = true
+		args.GIDModifyExisting = true
+		args.ModeModifyExisting = true
+	}
+	return d.client.CreateInstanceFile(name, path, args)
+}
+
+// PublishImage turns a stopped instance into a local image (issue #66). The
+// alias is deliberately not part of the request: LXD creates the image before
+// inserting aliases, so a collision would otherwise leave an orphan image and
+// possibly replace the previous golden image.
+func (d *Driver) PublishImage(ctx context.Context, req provider.ImagePublishRequest) (*provider.Image, error) {
+	post := api.ImagesPost{
+		Source: &api.ImagesPostSource{
+			Type: api.SourceType("instance"),
+			Name: req.Instance,
+		},
+		CompressionAlgorithm: req.Compression,
+	}
+	if len(req.Properties) > 0 {
+		post.ImagePut = api.ImagePut{Properties: req.Properties}
+	}
+	op, err := d.client.CreateImage(post, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := common.WaitOpContext(ctx, op); err != nil {
+		return nil, err
+	}
+	var metadata map[string]any
+	if op != nil {
+		metadata = op.Get().Metadata
+	}
+	fingerprint, _ := metadata["fingerprint"].(string)
+	if fingerprint == "" {
+		return nil, fmt.Errorf("publish succeeded but the daemon returned no image fingerprint")
+	}
+	img, _, err := d.client.GetImage(fingerprint)
+	if err != nil {
+		return nil, fmt.Errorf("published image %s could not be read back: %w", fingerprint, err)
+	}
+	return &provider.Image{
+		Fingerprint:  img.Fingerprint,
+		Type:         provider.InstanceType(img.Type),
+		Architecture: img.Architecture,
+		Properties:   img.Properties,
+	}, nil
+}
+
+// SetImageAlias creates or repoints an image alias (issue #66). The update is a
+// single ETag-checked write; an existing alias is preserved unless Replace is
+// set.
+func (d *Driver) SetImageAlias(ctx context.Context, req provider.ImageAliasRequest) (provider.ImageAlias, bool, error) {
+	existing, etag, err := d.client.GetImageAlias(req.Name)
+	if err != nil {
+		if !api.StatusErrorCheck(err, http.StatusNotFound) {
+			return provider.ImageAlias{}, false, err
+		}
+		aliasType := req.Type
+		if aliasType == "" {
+			aliasType = string(provider.InstanceTypeContainer)
+		}
+		if err := d.client.CreateImageAlias(api.ImageAliasesPost{
+			ImageAliasesEntry: api.ImageAliasesEntry{
+				Name:        req.Name,
+				Description: req.Description,
+				Type:        aliasType,
+				Target:      req.Target,
+			},
+		}); err != nil {
+			return provider.ImageAlias{}, false, err
+		}
+		return provider.ImageAlias{Name: req.Name, Description: req.Description, Target: req.Target}, true, nil
+	}
+	if !req.Replace {
+		return provider.ImageAlias{}, false, provider.ErrImageAliasExists
+	}
+	if existing.Target == req.Target && existing.Description == req.Description {
+		return provider.ImageAlias{Name: req.Name, Description: existing.Description, Target: existing.Target}, false, nil
+	}
+	if err := d.client.UpdateImageAlias(req.Name, api.ImageAliasesEntryPut{
+		Description: req.Description,
+		Target:      req.Target,
+	}, etag); err != nil {
+		return provider.ImageAlias{}, false, err
+	}
+	return provider.ImageAlias{Name: req.Name, Description: req.Description, Target: req.Target}, true, nil
+}
+
+// DeleteImage deletes a local image by fingerprint (issue #66). The daemon
+// cascades aliases pointing at it, which the command layer reports.
+func (d *Driver) DeleteImage(ctx context.Context, fingerprint string) error {
+	op, err := d.client.DeleteImage(fingerprint)
+	if err != nil {
+		return err
+	}
+	return common.WaitOpContext(ctx, op)
+}
+
 func (d *Driver) IsClustered(ctx context.Context) (bool, error) {
 	server, _, err := d.client.GetServer()
 	if err != nil {
@@ -825,10 +967,10 @@ func (d *Driver) ReadInstanceFile(ctx context.Context, name string, path string)
 	info := provider.FileInfo{}
 	if resp != nil {
 		info = provider.FileInfo{
-			Mode:  os.FileMode(resp.Mode),
-			UID:   resp.UID,
-			GID:   resp.GID,
-			IsDir: resp.Type == "directory",
+			Mode: os.FileMode(resp.Mode),
+			UID:  resp.UID,
+			GID:  resp.GID,
+			Type: resp.Type,
 		}
 	}
 	return content, info, nil
